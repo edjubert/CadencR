@@ -17,6 +17,8 @@ pub struct BranchContext {
     /// Worktree the session runs in. Both the provider transcript location and
     /// the (unchanged) code live here.
     pub cwd: PathBuf,
+    /// Persisted provider profile which owns the source session's state.
+    pub profile: Option<String>,
     /// The provider session being branched from.
     pub source_runtime_session_id: String,
     /// The cut message's own provider id (Claude `uuid`), when known. Preferred
@@ -46,6 +48,9 @@ pub enum BranchError {
     Unsupported(String),
     /// The transcript surgery itself failed (parse error, format drift, I/O).
     Surgery(String),
+    /// The provider no longer has the source conversation (its history was
+    /// deleted, or never saved), so there is nothing left to branch from.
+    ConversationMissing(String),
 }
 
 impl std::fmt::Display for BranchError {
@@ -53,6 +58,7 @@ impl std::fmt::Display for BranchError {
         match self {
             BranchError::Unsupported(msg) => write!(f, "branching unsupported: {msg}"),
             BranchError::Surgery(msg) => write!(f, "transcript surgery failed: {msg}"),
+            BranchError::ConversationMissing(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -64,4 +70,12 @@ pub trait SessionBranching: Send + Sync {
     /// Produce a NEW provider session id whose context ends immediately before
     /// the cut point described by `ctx`. Used by both rewind and fork.
     async fn truncate_before(&self, ctx: &BranchContext) -> Result<BranchResult, BranchError>;
+
+    /// Whether the session can still be branched under its stored `profile`.
+    /// Checked before any mutation, also for a cut that needs no surgery (the
+    /// first message), so such a branch fails like any other instead of
+    /// creating a session that only fails on its first prompt.
+    async fn check_profile(&self, _profile: Option<&str>) -> Result<(), BranchError> {
+        Ok(())
+    }
 }

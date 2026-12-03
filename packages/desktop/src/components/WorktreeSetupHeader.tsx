@@ -1,3 +1,4 @@
+import { type UiTranslator, useUiTranslation } from "@/lib/i18n/ui";
 import type { ReactElement } from "react";
 import {
   AlertCircleIcon,
@@ -11,12 +12,15 @@ import { Badge } from "@/components/ui/badge";
 import { CopyButton } from "@/components/CopyButton";
 import { cn } from "@/lib/utils";
 
-interface WorktreeSetupHeaderProps {
+export interface WorktreeSetupHeaderProps {
   branch: string;
   branchExists: boolean | null;
   status: WorktreeSetupDisplayStatus;
+  /** Shown as the status badge tooltip while setup has failed. */
+  setupError?: string;
   isOpen: boolean;
   onToggle: () => void;
+  className?: string;
 }
 
 export type WorktreeSetupDisplayStatus =
@@ -27,26 +31,81 @@ export type WorktreeSetupDisplayStatus =
   | "health-error"
   | "setup-error";
 
-export function WorktreeSetupHeader(props: WorktreeSetupHeaderProps): ReactElement {
+/**
+ * One-line worktree summary on a two-column grid: the chevron in a leading
+ * column, the branch row beside it. Unpadded — the feature header joins the
+ * grid as a subgrid so the chevron shares its project-badge column.
+ */
+export function WorktreeSetupHeader({
+  branch,
+  branchExists,
+  status,
+  setupError,
+  isOpen,
+  onToggle,
+  className,
+}: WorktreeSetupHeaderProps): ReactElement {
+  const { t } = useUiTranslation();
+  const missing = status === "removed" ? missingSummary(branchExists, t) : null;
   return (
     <div
-      className="flex min-w-0 cursor-pointer items-center gap-2 px-3 py-1.5 hover:bg-muted/70 md:px-6"
-      onClick={props.onToggle}
+      className={cn(
+        "grid min-h-5 min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 text-xs",
+        className,
+      )}
     >
-      <ChevronRightIcon
-        className={cn(
-          "size-3.5 shrink-0 text-foreground/40 transition-transform duration-200",
-          props.isOpen && "rotate-90",
+      {/* Pointer twin of the branch toggle; its negative margins keep the
+          leading column as narrow as the badge it sits under. */}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-hidden
+        onClick={onToggle}
+        className="-mx-0.5 flex justify-self-center text-foreground/40 hover:text-foreground/70"
+      >
+        <ChevronRightIcon
+          className={cn("size-3.5 transition-transform duration-200", isOpen && "rotate-90")}
+        />
+      </button>
+      <div className="flex min-w-0 items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={isOpen}
+          title={branch || undefined}
+          onClick={onToggle}
+          className="flex min-w-0 items-center gap-1.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          <GitBranchIcon className="size-3.5 shrink-0" />
+          {branch ? (
+            <>
+              <span className="sr-only">
+                {t("conversation.worktreeSetupHeader.worktreeSetup", "Worktree setup")}
+              </span>
+              <span className="truncate font-mono">{branch}</span>
+            </>
+          ) : (
+            <span className="truncate">
+              {t("conversation.worktreeSetupHeader.worktreeSetup", "Worktree setup")}
+            </span>
+          )}
+        </button>
+        {branch && (
+          <CopyButton
+            text={branch}
+            label={t("conversation.worktreeSetupHeader.copyBranchName", "Copy branch name")}
+            copiedLabel={t(
+              "conversation.worktreeSetupHeader.copiedBranchName",
+              "Copied branch name",
+            )}
+            idleClassName="text-muted-foreground opacity-70"
+            iconClassName="size-3"
+            className="shrink-0 hover:text-foreground"
+          />
         )}
-      />
-      <GitBranchIcon className="size-3.5 shrink-0" />
-      <span className="shrink-0 text-xs font-medium">Worktree Setup</span>
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        {props.branch && <WorktreeBranchChip branch={props.branch} />}
-        <WorktreeSetupBadge {...props} />
-        {props.status === "removed" && (
-          <span className="min-w-0 truncate text-xs text-destructive">
-            {missingSummary(props.branchExists)}
+        <WorktreeSetupBadge status={status} setupError={setupError} />
+        {missing && (
+          <span className="min-w-0 truncate text-destructive" title={missing}>
+            {missing}
           </span>
         )}
       </div>
@@ -54,27 +113,16 @@ export function WorktreeSetupHeader(props: WorktreeSetupHeaderProps): ReactEleme
   );
 }
 
-function WorktreeBranchChip({ branch }: { branch: string }): ReactElement {
-  return (
-    <div className="flex min-w-0 items-center gap-1.5">
-      <span className="truncate font-mono text-xs text-muted-foreground">{branch}</span>
-      <CopyButton
-        text={branch}
-        label="Copy branch name"
-        copiedLabel="Copied branch name"
-        idleClassName="text-muted-foreground opacity-70"
-        iconClassName="size-3"
-        className="shrink-0 hover:text-foreground"
-      />
-    </div>
-  );
-}
-
-function WorktreeSetupBadge(props: WorktreeSetupHeaderProps): ReactElement {
-  const badge = badgeContent(props.status);
+export function WorktreeSetupBadge({
+  status,
+  setupError,
+}: Pick<WorktreeSetupHeaderProps, "status" | "setupError">): ReactElement {
+  const { t } = useUiTranslation();
+  const badge = badgeContent(status, t);
   return (
     <Badge
       variant="secondary"
+      title={status === "setup-error" && setupError ? setupError : undefined}
       className={cn("shrink-0 gap-1 px-1.5 py-0 text-[10px]", badge.style)}
     >
       {badge.content}
@@ -82,7 +130,10 @@ function WorktreeSetupBadge(props: WorktreeSetupHeaderProps): ReactElement {
   );
 }
 
-function badgeContent(status: WorktreeSetupDisplayStatus): {
+function badgeContent(
+  status: WorktreeSetupDisplayStatus,
+  t: UiTranslator,
+): {
   content: ReactElement;
   style: string;
 } {
@@ -90,7 +141,8 @@ function badgeContent(status: WorktreeSetupDisplayStatus): {
     return {
       content: (
         <>
-          <AlertTriangleIcon className="size-2.5" /> removed
+          <AlertTriangleIcon className="size-2.5" />{" "}
+          {t("conversation.worktreeSetupHeader.removed", "removed")}
         </>
       ),
       style: "bg-destructive/15 text-destructive",
@@ -100,7 +152,8 @@ function badgeContent(status: WorktreeSetupDisplayStatus): {
     return {
       content: (
         <>
-          <AlertCircleIcon className="size-2.5" /> check failed
+          <AlertCircleIcon className="size-2.5" />{" "}
+          {t("conversation.worktreeSetupHeader.checkFailed", "check failed")}
         </>
       ),
       style: "bg-destructive/15 text-destructive",
@@ -110,7 +163,8 @@ function badgeContent(status: WorktreeSetupDisplayStatus): {
     return {
       content: (
         <>
-          <Loader2Icon className="size-2.5 animate-spin" /> checking
+          <Loader2Icon className="size-2.5 animate-spin" />{" "}
+          {t("conversation.worktreeSetupHeader.checking", "checking")}
         </>
       ),
       style: "bg-muted text-muted-foreground",
@@ -120,7 +174,8 @@ function badgeContent(status: WorktreeSetupDisplayStatus): {
     return {
       content: (
         <>
-          <CheckCircle2Icon className="size-2.5" /> ready
+          <CheckCircle2Icon className="size-2.5" />{" "}
+          {t("conversation.worktreeSetupHeader.ready", "ready")}
         </>
       ),
       style: "bg-green-500/15 text-green-400",
@@ -130,7 +185,8 @@ function badgeContent(status: WorktreeSetupDisplayStatus): {
     return {
       content: (
         <>
-          <Loader2Icon className="size-2.5 animate-spin" /> running
+          <Loader2Icon className="size-2.5 animate-spin" />{" "}
+          {t("conversation.worktreeSetupHeader.running", "running")}
         </>
       ),
       style: "bg-blue-500/15 text-blue-400",
@@ -139,15 +195,27 @@ function badgeContent(status: WorktreeSetupDisplayStatus): {
   return {
     content: (
       <>
-        <AlertCircleIcon className="size-2.5" /> error
+        <AlertCircleIcon className="size-2.5" />{" "}
+        {t("conversation.worktreeSetupHeader.error", "error")}
       </>
     ),
     style: "bg-red-500/15 text-red-400",
   };
 }
 
-function missingSummary(branchExists: boolean | null): string {
-  if (branchExists === true) return "Folder removed; branch still exists";
-  if (branchExists === false) return "Folder and branch removed";
-  return "Folder removed; branch status unknown";
+export function missingSummary(branchExists: boolean | null, t: UiTranslator): string {
+  if (branchExists === true)
+    return t(
+      "conversation.worktreeSetupHeader.folderRemovedBranchStillExists",
+      "Folder removed; branch still exists",
+    );
+  if (branchExists === false)
+    return t(
+      "conversation.worktreeSetupHeader.folderAndBranchRemoved",
+      "Folder and branch removed",
+    );
+  return t(
+    "conversation.worktreeSetupHeader.folderRemovedBranchStatusUnknown",
+    "Folder removed; branch status unknown",
+  );
 }

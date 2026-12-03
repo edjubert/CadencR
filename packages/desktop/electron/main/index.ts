@@ -1,36 +1,60 @@
+import { translateUi as t } from "../../src/shared/ui-i18n";
 import path from "node:path";
-import { app, BrowserWindow, dialog } from "electron";
+import { installMainTelemetry } from "./main-telemetry";
+import { closeAllWindowsForQuit, reportShutdownFailure } from "./window-shutdown";
+import { app, BrowserWindow, dialog, protocol } from "electron";
 import { loadDevEnv } from "./env";
 import { clearRegisteredFilePaths, registerIpc, registerThemeEvents } from "./ipc";
-import { installApplicationMenu } from "./menu";
+import { startApplicationMenu } from "./menu";
 import { registerPower, shutdownPower } from "./power";
-import { setRuntimeConfig } from "./runtime-config";
+import { refreshBrowserOriginPolicy, setRuntimeConfig } from "./runtime-config";
+import { installServiceTransport } from "./service-transport";
 import { initAutoUpdater, registerAutoUpdaterIpc, shutdownAutoUpdater } from "./updater";
 import {
   createDevSidecarHandle,
   productionDbPath,
-  spawnProductionSidecar,
   waitForDevSidecar,
   type SidecarHandle,
   type SidecarStatusUpdate,
 } from "./sidecar";
-import { createSplashWindow, type SplashHandle } from "./splash";
+import { createSplashWindow, initializeStartupLanguage, type SplashHandle } from "./splash";
 import { installContextMenu } from "./context-menu";
 import { resolveDevProfile, type DevProfile } from "./dev-user-data";
 import { sendToWindow } from "./safe-send";
+import {
+  registerBrowserBridgeWithService,
+  startAgentBrowserBridge,
+} from "./service-browser-bridge";
+import { registerAppLifecycleIpc } from "./app-lifecycle-ipc";
+import { registerCliIpc, type CliController } from "./cli-ipc";
+import { focusForCliRequest, registerSecondInstance } from "./second-instance";
+import { createCloseCoordinator, windowCloseQuits } from "./close-coordinator";
+import { VoluntaryQuit, waitForStartupBeforeQuit } from "./shutdown-intent";
+import { createPackagedService } from "./packaged-service";
+import { RendererHealth } from "./renderer-health";
 import { registerBrowserIpc } from "./browser-ipc";
-import { startBrowserBridgeServer, type BrowserBridgeHandle } from "./browser-bridge-server";
-import { dispatchBrowserMcpTool } from "./browser-mcp-dispatch";
+import type { BrowserBridgeHandle } from "./browser-bridge-server";
 import type { BrowserManager } from "./browser-manager";
 import { handleStartupRecoveryAction } from "./startup-recovery-actions";
 import { buildStartupRecovery, type StartupRecoveryState } from "./startup-recovery";
 import { installDefaultRendererCrashRecovery } from "./renderer-crash-recovery";
+import { configureLinuxOzonePlatform } from "./linux-ozone-platform";
 import { installCsp, rendererLoadTarget, secureWebContents } from "./renderer-window-security";
+import { registerNotchIpc } from "./notch-ipc";
+import type { NotchController } from "./notch-window";
+import { PLUGIN_TAB_PRIVILEGED_SCHEME } from "./plugin-tabs/plugin-tab-ids";
+import { registerPluginTabIpc } from "./plugin-tabs/plugin-tab-ipc";
+import type { PluginTabManager } from "./plugin-tabs/plugin-tab-manager";
+import { windowIconOption } from "./app-icon";
+import { readStoredAppZoom } from "./app-zoom";
+import type { AppCloseRequest } from "../../src/shared/app-close";
 let mainWindow: BrowserWindow | null = null;
 let splash: SplashHandle | null = null;
 let sidecar: SidecarHandle | null = null;
 let allowClose = false;
-let pendingQuit = false;
+const voluntaryQuit = new VoluntaryQuit();
+let preparingUpdate = false;
+let runtimeStarting: Promise<void> | null = null;
 let ipcRegistered = false;
 let themeEventsRegistered = false;
 let powerRegistered = false;
@@ -39,9 +63,16 @@ let sidecarStopPromise: Promise<void> | null = null;
 let browserIpcRegistered = false;
 let browserManager: BrowserManager | null = null;
 let browserBridge: BrowserBridgeHandle | null = null;
+let notch: NotchController | null = null;
+let pluginTabs: PluginTabManager | null = null;
+let shutdownReady = false;
 /** Dev-env load result from module scope; the failure is re-raised by `bootstrap()`. */
 let devProfile: DevProfile | null = null;
 let startupRecovery: StartupRecoveryState | null = null;
+let cliController: CliController | null = null;
+/** The `cadencr` command's requests; registered on first use (it may beat `ready`). */
+const cli = (): CliController =>
+  (cliController ??= registerCliIpc({ getMainWindow: () => mainWindow }));
 
 function startupRecoveryDbPath(): string {
   if (app.isPackaged) return productionDbPath();
@@ -49,68 +80,52 @@ function startupRecoveryDbPath(): string {
 }
 
 async function prepareRuntime(): Promise<void> {
+  const onStatus = (update: SidecarStatusUpdate): void =>
+    splash?.setPhase(update.phase, update.detail);
   if (app.isPackaged) {
-    sidecar = await spawnProductionSidecar({
-      appVersion: app.getVersion(),
-      browserBridge: browserBridge
-        ? { url: browserBridge.url, token: browserBridge.token }
-        : undefined,
-      onStatus: (update: SidecarStatusUpdate) => splash?.setPhase(update.phase, update.detail),
-    });
-  } else {
-    sidecar = createDevSidecarHandle();
-    await waitForDevSidecar(sidecar, (update) => splash?.setPhase(update.phase, update.detail));
+    await adoptSidecar(await packagedService.spawn(onStatus));
+    return;
   }
-  if (!app.isPackaged && browserBridge)
-    await registerBrowserBridgeWithService(sidecar, browserBridge);
-  setRuntimeConfig({ baseUrl: sidecar.baseUrl, authToken: sidecar.authToken });
+  const devSidecar = createDevSidecarHandle();
+  await waitForDevSidecar(devSidecar, onStatus);
+  if (browserBridge) await registerBrowserBridgeWithService(devSidecar, browserBridge);
+  await adoptSidecar(devSidecar);
 }
 
-async function registerBrowserBridgeWithService(
-  handle: SidecarHandle,
-  bridge: BrowserBridgeHandle,
-): Promise<void> {
-  if (!handle.authToken) {
-    throw new Error("Cannot register Browser bridge: service auth token is missing.");
-  }
-  const response = await retryBrowserBridgeRegistration(handle, bridge);
-  if (!response.ok) {
-    throw new Error(
-      `Cannot register Browser bridge: service returned ${response.status} ${await response.text()}`,
-    );
-  }
+async function adoptSidecar(handle: SidecarHandle): Promise<void> {
+  sidecar = handle;
+  setRuntimeConfig({ baseUrl: handle.baseUrl, authToken: handle.authToken });
+  await Promise.all([refreshBrowserOriginPolicy(), readStoredAppZoom()]);
 }
 
-async function retryBrowserBridgeRegistration(
-  handle: SidecarHandle,
-  bridge: BrowserBridgeHandle,
-): Promise<Response> {
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    try {
-      return await fetch(`${handle.baseUrl}/api/browser-bridge`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          "x-cadencr-token": handle.authToken ?? "",
-        },
-        body: JSON.stringify({ url: bridge.url, token: bridge.token }),
-      });
-    } catch (error) {
-      lastError = error;
-      if (attempt < 59) await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-  throw new Error(`Cannot register Browser bridge: ${String(lastError)}`);
-}
+const packagedService = createPackagedService({
+  appVersion: app.getVersion(),
+  browserBridge: () =>
+    browserBridge ? { url: browserBridge.url, token: browserBridge.token } : undefined,
+  shuttingDown: () => voluntaryQuit.inProgress || preparingUpdate || sidecarStopPromise !== null,
+  adopt: adoptSidecar,
+  publish: (status) => sendToWindow(mainWindow, "service:status", status),
+});
+const serviceSupervisor = packagedService.supervisor;
 
-function sendCloseRequest(): void {
-  sendToWindow(mainWindow, "app:close-requested");
-}
+const closeCoordinator = createCloseCoordinator({
+  renderer: {
+    canAnswer: () => rendererHealth.canAnswer(mainWindow),
+    ask: (request) => sendToWindow(mainWindow, "app:close-requested", request),
+  },
+  finish: finishClose,
+  reportUnanswered: (request, reason) =>
+    console.warn(
+      `${request.quitting ? "Quitting" : "Closing the window"} without confirmation: ${reason}.`,
+    ),
+});
+
+// A crashed or hung renderer cannot confirm a close; a waiting one goes ahead.
+const rendererHealth = new RendererHealth(() => closeCoordinator.rendererLost());
 
 function requestQuit(): void {
-  pendingQuit = true;
-  sendCloseRequest();
+  if (voluntaryQuit.inProgress || preparingUpdate || shutdownReady) return;
+  closeCoordinator.request(true);
 }
 
 function createWindow(): BrowserWindow {
@@ -118,7 +133,14 @@ function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1200,
     height: 800,
-    titleBarStyle: "hiddenInset",
+    ...(process.platform === "linux"
+      ? { frame: false }
+      : { titleBarStyle: "hiddenInset" as const }),
+    ...windowIconOption({
+      appPath: app.getAppPath(),
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+    }),
     webPreferences: {
       preload: path.join(__dirname, "../preload/index.js"),
       contextIsolation: true,
@@ -126,20 +148,39 @@ function createWindow(): BrowserWindow {
       sandbox: true,
     },
   });
+  installServiceTransport(win.webContents.session, () => mainWindow);
   secureWebContents(win.webContents);
   installContextMenu(win, win.webContents);
   installDefaultRendererCrashRecovery(win);
 
   win.on("close", (event) => {
-    if (allowClose) return;
+    if (allowClose || shutdownReady) return;
     event.preventDefault();
-    pendingQuit = false;
-    sendToWindow(win, "app:close-requested");
+    if (windowCloseQuits(process.platform)) requestQuit();
+    else if (!voluntaryQuit.inProgress && !preparingUpdate) closeCoordinator.request(false);
   });
+  rendererHealth.watch(win);
+  // The window's own focus, which stays put while a guest view (a custom tab,
+  // a browser pane) has it; the renderer's document reports that as a blur.
+  win.on("focus", () => sendToWindow(win, "window:focus-changed", true));
+  win.on("blur", () => sendToWindow(win, "window:focus-changed", false));
   win.on("closed", () => {
     if (mainWindow === win) mainWindow = null;
+    // Guests belong to this window's placeholders; the window (and so the
+    // views' parent) is already gone, so they are only closed here.
+    pluginTabs?.destroyAll();
+    // The island mirrors this window's state; without it there is nothing to show.
+    void notch?.setEnabled(false);
   });
-  win.webContents.on("did-start-navigation", () => clearRegisteredFilePaths());
+  win.webContents.on("did-start-navigation", (details) => {
+    clearRegisteredFilePaths();
+    // A renderer reload drops every placeholder; orphaned guests would paint over the new UI.
+    if (details.isMainFrame && !details.isSameDocument) {
+      pluginTabs?.destroyAll();
+      // A reload took any open confirmation with it.
+      closeCoordinator.rendererReset();
+    }
+  });
 
   const loadTarget = rendererLoadTarget();
   if (loadTarget.kind === "url") void win.loadURL(loadTarget.value);
@@ -147,19 +188,46 @@ function createWindow(): BrowserWindow {
   return win;
 }
 
-function confirmClose(): void {
-  allowClose = true;
-  if (pendingQuit) app.quit();
-  else mainWindow?.close();
+function finishClose(request: AppCloseRequest): Promise<void> | void {
+  if (voluntaryQuit.inProgress || preparingUpdate || shutdownReady) return;
+  if (request.quitting) {
+    return voluntaryQuit.run(quitVoluntarily).catch(handleShutdownFailure);
+  }
+  const closingWindow = mainWindow;
+  return Promise.resolve(browserManager?.prepareForWindowClose())
+    .then(() => {
+      if (voluntaryQuit.inProgress || preparingUpdate) return;
+      allowClose = true;
+      rendererHealth.closeNow(closingWindow);
+    })
+    .catch(handleShutdownFailure);
 }
 
 function wireMainProcess(): void {
   if (!ipcRegistered) {
-    registerIpc({ getMainWindow: () => mainWindow, confirmClose, requestQuit });
+    registerIpc({ getMainWindow: () => mainWindow });
+    registerAppLifecycleIpc({
+      getMainWindow: () => mainWindow,
+      appClose: {
+        confirm: closeCoordinator.confirm,
+        acknowledge: closeCoordinator.acknowledge,
+        cancel: closeCoordinator.cancel,
+        requestQuit,
+      },
+      service: { status: serviceSupervisor.status, restart: serviceSupervisor.restart },
+    });
     ipcRegistered = true;
   }
+  notch ??= registerNotchIpc(() => mainWindow);
+  pluginTabs ??= registerPluginTabIpc({
+    getMainWindow: () => mainWindow,
+    preloadPath: path.join(__dirname, "../preload/plugin-tab.js"),
+  });
   if (!browserIpcRegistered) {
-    browserManager = registerBrowserIpc({ getMainWindow: () => mainWindow });
+    browserManager = registerBrowserIpc({
+      getMainWindow: () => mainWindow,
+      onSuppressed: (value) => pluginTabs?.setSuppressed(value),
+    });
     browserIpcRegistered = true;
   }
   if (!themeEventsRegistered) {
@@ -181,6 +249,8 @@ function wireMainProcess(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  await initializeStartupLanguage();
+  if (voluntaryQuit.inProgress || shutdownReady) return;
   if (!app.isPackaged) {
     // Already loaded at module scope (see the `userData` block below); this is
     // where a failure becomes reportable. Throwing at module scope would land
@@ -190,18 +260,12 @@ async function bootstrap(): Promise<void> {
     console.info(`Loaded env from ${devProfile?.envPath}`);
   }
   installCsp();
-  browserBridge = await startBrowserBridgeServer({
-    dispatch: (toolName, args, featureId) => {
-      if (!browserManager) throw new Error("Browser manager is not ready.");
-      // Shield the renderer's focus (most visibly the agent prompt) from being
-      // stolen by the guest page while the agent drives the browser.
-      const manager = browserManager;
-      return manager.focusGuard.run(() =>
-        dispatchBrowserMcpTool(manager, toolName, args, featureId),
-      );
-    },
-  });
-  installApplicationMenu(requestQuit);
+  browserBridge = await startAgentBrowserBridge(
+    () => browserManager,
+    () => mainWindow,
+  );
+  if (voluntaryQuit.inProgress || shutdownReady) return;
+  startApplicationMenu(requestQuit);
   splash = createSplashWindow(app.getVersion());
   splash.setPhase("starting");
   // Cmd+W (or any user-driven close on the splash) means "I want out" — the
@@ -216,16 +280,23 @@ async function bootstrap(): Promise<void> {
       action,
       recovery: startupRecovery,
       splash,
-      quit: () => {
-        allowClose = true;
-        app.quit();
-      },
+      quit: () => app.quit(),
     });
   });
-  await prepareRuntime();
+  const runtime = prepareRuntime();
+  // The bootstrap reports a failed startup. Quit still waits for it to
+  // finish so a sidecar cannot come up behind the quit.
+  runtimeStarting = runtime.then(
+    () => undefined,
+    () => undefined,
+  );
+  await runtime;
+  if (shutdownReady) return;
   mainWindow = createWindow();
   mainWindow.webContents.once("did-finish-load", closeSplash);
   wireMainProcess();
+  void cli().handleArgv(process.argv).then(focusForCliRequest);
+  void cli().refreshInstalledCommand();
 }
 
 function closeSplash(): void {
@@ -233,6 +304,8 @@ function closeSplash(): void {
   splash.close();
   splash = null;
 }
+
+installMainTelemetry();
 
 app.setAppUserModelId(app.isPackaged ? "com.cadencr.desktop" : "com.cadencr.desktop.dev");
 
@@ -246,22 +319,26 @@ if (!app.isPackaged) {
   app.setPath("userData", devProfile.userDataPath);
 }
 
-if (!app.requestSingleInstanceLock()) {
-  app.quit();
-  throw new Error("second instance — exiting");
-}
-app.on("second-instance", () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  } else if (splash) {
-    splash.window.focus();
-  }
+// Electron accepts exactly one privileged-scheme registration, before `ready`:
+// every privileged scheme belongs in this single call.
+protocol.registerSchemesAsPrivileged([PLUGIN_TAB_PRIVILEGED_SCHEME]);
+
+configureLinuxOzonePlatform(app.commandLine, process.platform);
+
+// A second launch has already handed its argv to the running app inside
+// `requestSingleInstanceLock`: leave at once (a throw opened a blocking dialog).
+const primaryInstance = app.requestSingleInstanceLock();
+if (!primaryInstance) app.exit(0);
+registerSecondInstance({
+  getMainWindow: () => mainWindow,
+  getSplashWindow: () => splash?.window ?? null,
+  reopenWindow: () => ipcRegistered && sidecarStopPromise === null && reopenMainWindow(),
+  handleCliArgv: (argv) => cli().handleArgv(argv),
 });
 
 app
   .whenReady()
-  .then(() => bootstrap())
+  .then(() => (primaryInstance ? bootstrap() : undefined))
   .catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     startupRecovery = buildStartupRecovery({
@@ -280,31 +357,65 @@ app
   });
 
 app.on("before-quit", (event) => {
-  if (!allowClose && mainWindow) {
-    event.preventDefault();
-    requestQuit();
-    return;
-  }
-  if (sidecar) {
-    event.preventDefault();
-    void stopSidecarThenQuit();
-  }
+  if (shutdownReady) return;
+  event.preventDefault();
+  requestQuit();
 });
 
 async function prepareForUpdateInstall(): Promise<void> {
+  if (voluntaryQuit.inProgress || preparingUpdate) {
+    throw new Error(t("system.shutdown.alreadyClosing", "Cadencr is already preparing to close."));
+  }
+  preparingUpdate = true;
+  try {
+    await browserManager?.prepareForShutdown();
+    closeCoordinator.cancel();
+    await finishExit();
+  } finally {
+    preparingUpdate = false;
+  }
+}
+
+async function quitVoluntarily(): Promise<void> {
+  await waitForStartupBeforeQuit(runtimeStarting);
+  if (serviceSupervisor.status().state === "restarting") {
+    throw new Error(
+      t(
+        "system.shutdown.serviceRestarting",
+        "Cadencr is restarting its service. Try quitting again when it is ready.",
+      ),
+    );
+  }
+  await voluntaryQuit.prepare({
+    service: app.isPackaged ? packagedService : sidecar,
+    prepareBrowser: async () => browserManager?.saveWorkspaceForQuit(),
+    resumeBrowser: () => browserManager?.resumeAfterShutdownAbort(),
+  });
+  await browserManager
+    ?.finishVoluntaryQuit()
+    .catch((error: unknown) =>
+      console.warn("Could not close Browser downloads while exiting", error),
+    );
+  await finishExit();
+  app.quit();
+}
+
+async function finishExit(): Promise<void> {
   allowClose = true;
-  pendingQuit = false;
+  serviceSupervisor.stopSupervising();
   shutdownPower();
   powerRegistered = false;
   shutdownAutoUpdater();
   await stopSidecarForExit();
-  await stopBrowserBridge();
+  await stopBrowserBridge().catch((error: unknown) => {
+    console.warn("Could not close the browser bridge while exiting", error);
+  });
+  shutdownReady = true;
 }
 
-async function stopSidecarThenQuit(): Promise<void> {
-  await stopSidecarForExit();
-  await stopBrowserBridge();
-  app.quit();
+function handleShutdownFailure(error: unknown): void {
+  allowClose = false;
+  reportShutdownFailure(error);
 }
 
 async function stopBrowserBridge(): Promise<void> {
@@ -318,13 +429,7 @@ async function stopSidecarForExit(): Promise<void> {
     const currentSidecar = sidecar;
     if (!currentSidecar) return;
     sidecar = null;
-    closeAllWindowsForQuit();
-    // Release any held power-save-blocker and unwire power listeners before
-    // the sidecar stop awaits, so quit cleans up the OS-level state even
-    // if the sidecar takes a moment to shut down.
-    shutdownPower();
-    powerRegistered = false;
-    shutdownAutoUpdater();
+    closeAllWindowsForQuit((win) => win === mainWindow && !rendererHealth.canAnswer(win));
     sidecarStopPromise = currentSidecar.stop().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`Failed to stop cadencr-service cleanly: ${message}`);
@@ -333,20 +438,19 @@ async function stopSidecarForExit(): Promise<void> {
   await sidecarStopPromise;
 }
 
-function closeAllWindowsForQuit(): void {
-  allowClose = true;
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.close();
-  }
-}
-
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    mainWindow = createWindow();
-    wireMainProcess();
-  }
-});
+/** No app window left (macOS keeps running): open one, as the Dock icon does. */
+function reopenMainWindow(): void {
+  if (voluntaryQuit.inProgress || preparingUpdate || shutdownReady || sidecarStopPromise) return;
+  // The notch island is a window too, but never a reason not to reopen the app.
+  const appWindows = BrowserWindow.getAllWindows().filter(
+    (win) => notch?.windowForSender(win.webContents.id) !== win,
+  );
+  if (appWindows.length > 0) return;
+  mainWindow = createWindow();
+  wireMainProcess();
+}
+app.on("activate", reopenMainWindow);

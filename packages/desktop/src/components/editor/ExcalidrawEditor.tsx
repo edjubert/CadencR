@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 /**
  * In-editor canvas editor for `.excalidraw` scene files. Instead of showing
  * the raw JSON in CodeMirror, this mounts the embedded Excalidraw component so
@@ -29,12 +30,13 @@ import { Loader2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { useReadFile } from "@/api/generated";
 import { useEditorStore } from "@/stores/editor-store";
-import { useDebouncedSetting } from "@/hooks/useDebouncedSetting";
+import { useSetting } from "@/hooks/useSetting";
 import { useScopedGlobalShortcutById } from "@/hooks/useShortcut";
 import { getFileName } from "@/lib/file-language";
 import { registerSave, unregisterSave } from "./editorSaveRegistry";
 import { useExcalidrawSave } from "./useExcalidrawSave";
 import { parseScene, type ParsedScene } from "./excalidraw-scene";
+import { displayGitPath } from "@/lib/git-display-path";
 
 interface ExcalidrawEditorProps {
   filePath: string;
@@ -188,6 +190,7 @@ function ExcalidrawEditorView({
   onApi,
   onChange,
 }: ExcalidrawEditorViewProps) {
+  const { t } = useUiTranslation();
   return (
     <div className="h-full flex flex-col">
       <div className="flex-1 min-h-0 relative">
@@ -204,8 +207,10 @@ function ExcalidrawEditorView({
         )}
       </div>
       <div className="flex items-center justify-between px-3 py-0.5 border-t border-border bg-card text-xs text-muted-foreground shrink-0">
-        <span className="truncate">{fileName}</span>
-        {autoSavedVisible ? <span>Auto-saved</span> : null}
+        <span className="truncate">{displayGitPath(fileName)}</span>
+        {autoSavedVisible ? (
+          <span>{t("workspace.editor.excalidrawEditor.autoSaved", "Auto-saved")}</span>
+        ) : null}
       </div>
     </div>
   );
@@ -224,7 +229,7 @@ function ExcalidrawEditorImpl({ filePath, projectId, featureId, paneId }: Excali
   const setDirty = useEditorStore((s) => s.setDirty);
   const isFocusedPane = useEditorStore((s) => s.features[featureId]?.activePaneId === paneId);
 
-  const { value: autoSaveSetting } = useDebouncedSetting("editor_auto_save");
+  const { value: autoSaveSetting } = useSetting("editor_auto_save");
   const isAutoSaveEnabledRef = useRef(false);
   isAutoSaveEnabledRef.current = (autoSaveSetting ?? "false") === "true";
 

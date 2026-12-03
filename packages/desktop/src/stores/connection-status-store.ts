@@ -5,7 +5,8 @@
  *  - Each long-lived WebSocket (`ws-session`, terminal, workflow, session-
  *    status) reports its own state as a "source" via `reportSource`.
  *  - A periodic `/api/health` probe (every 15 s, plus on-demand via the
- *    watchdog) reports under the `health` source. The probe catches the
+ *    watchdog, and at once when a socket reconnects while health is down)
+ *    reports under the `health` source. The probe catches the
  *    "service hung but socket still open" case that WS events alone can't.
  *
  * Aggregation:
@@ -23,10 +24,15 @@
 
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { toast } from "sonner";
+import { shallow } from "zustand/shallow";
 import { pingHealth } from "@/api/client";
+import type { ConnectionReason } from "@/lib/connection-reason";
 import {
-  AUTO_RECONNECT_TIMEOUT_SECONDS,
+  dismissReconnectPausedToast,
+  showBackendReconnectedToast,
+  showReconnectPausedToast,
+} from "@/lib/connection-status-toast";
+import {
   clearRateLimit,
   forceReconnectAll as forceReconnectAllWs,
   notifyRateLimited,
@@ -40,17 +46,22 @@ export type ConnectionStatus =
 
 interface SourceState {
   status: ConnectionStatus;
-  reason: string | null;
+  reason: ConnectionReason | null;
 }
 
 interface ConnectionStatusState {
   status: ConnectionStatus;
-  reason: string | null;
+  reason: ConnectionReason | null;
   /** Wall-clock millis of the last time we observed a healthy `connected`. */
   lastConnectedAt: number | null;
   /** Internal: per-source latest report so we can recompute on changes. */
   sources: Record<string, SourceState>;
-  reportSource: (key: string, status: ConnectionStatus, reason?: string | null) => void;
+  /**
+   * Internal: a source reported `connected` since global last left `connected`.
+   * Clearing a failing source (pane closed mid-reconnect) is not a recovery.
+   */
+  recoveredSinceOutage: boolean;
+  reportSource: (key: string, status: ConnectionStatus, reason?: ConnectionReason | null) => void;
   clearSource: (key: string) => void;
   /** Force every registered WS reconnector + a fresh health probe. */
   forceReconnectAll: (options?: { bypassManualPause?: boolean }) => void;
@@ -60,9 +71,14 @@ interface ConnectionStatusState {
 
 /** Health-probe source key. The aggregator treats this one specially. */
 const HEALTH_KEY = "health";
+
+/** Only the newest probe reports: one started before an outage ended must not land last. */
+let latestProbe = 0;
+/** The probe a reconnect started; a burst of sockets reopening together shares it. */
+let recoveryProbe: Promise<void> | null = null;
 function aggregate(sources: Record<string, SourceState>): {
   status: ConnectionStatus;
-  reason: string | null;
+  reason: ConnectionReason | null;
 } {
   let reconnecting: SourceState | null = null;
   for (const [key, src] of Object.entries(sources)) {
@@ -86,11 +102,7 @@ function aggregate(sources: Record<string, SourceState>): {
 export function reportManualReconnectRequired(key: string): void {
   useConnectionStatusStore
     .getState()
-    .reportSource(
-      key,
-      "manual_reconnect_required",
-      `Backend WebSocket failed to reconnect for ${AUTO_RECONNECT_TIMEOUT_SECONDS} seconds`,
-    );
+    .reportSource(key, "manual_reconnect_required", { kind: "reconnectTimeout" });
 }
 
 export const useConnectionStatusStore = create<ConnectionStatusState>((set, get) => ({
@@ -101,20 +113,34 @@ export const useConnectionStatusStore = create<ConnectionStatusState>((set, get)
   // !connected -> connected will set this.
   lastConnectedAt: null,
   sources: {},
+  recoveredSinceOutage: false,
 
   reportSource(key, status, reason = null) {
     const prev = get().sources[key];
-    if (prev?.status === status && (prev.reason ?? null) === reason) return;
+    if (prev?.status === status && shallow(prev.reason, reason)) return;
     const sources = { ...get().sources, [key]: { status, reason } };
     const agg = aggregate(sources);
     const wasConnected = get().status === "connected";
+    // A fresh source counts too: a forced reconnect clears the old socket's
+    // source before the new one opens.
+    const isRecovery = status === "connected" && prev?.status !== "connected";
     set({
       sources,
       status: agg.status,
       reason: agg.reason,
       lastConnectedAt:
         agg.status === "connected" && !wasConnected ? Date.now() : get().lastConnectedAt,
+      recoveredSinceOutage: wasConnected ? false : get().recoveredSinceOutage || isRecovery,
     });
+    // A socket reopened while the last probe said the backend was down: probe
+    // now rather than showing "Disconnected" until the next poll.
+    if (key !== HEALTH_KEY && isRecovery && sources[HEALTH_KEY]?.status === "disconnected") {
+      recoveryProbe ??= get()
+        .probeHealth()
+        .finally(() => {
+          recoveryProbe = null;
+        });
+    }
   },
 
   clearSource(key) {
@@ -133,13 +159,16 @@ export const useConnectionStatusStore = create<ConnectionStatusState>((set, get)
   },
 
   async probeHealth(): Promise<void> {
+    const probe = ++latestProbe;
     const result = await pingHealth();
+    // A 429 tells every socket to hold off until the rate-limit window clears,
+    // however late it answers.
+    if (!result.ok && result.retryAfterMs != null) notifyRateLimited(result.retryAfterMs);
+    if (probe !== latestProbe) return;
     if (result.ok) {
       clearRateLimit();
       get().reportSource(HEALTH_KEY, "connected");
     } else {
-      // A 429 tells every socket to hold off until the rate-limit window clears.
-      if (result.retryAfterMs != null) notifyRateLimited(result.retryAfterMs);
       get().reportSource(HEALTH_KEY, "disconnected", result.reason);
     }
   },
@@ -151,7 +180,10 @@ export const useConnectionStatusStore = create<ConnectionStatusState>((set, get)
       let changed = false;
       for (const [key, src] of Object.entries(sources)) {
         if (src.status !== "manual_reconnect_required") continue;
-        sources[key] = { status: "reconnecting", reason: "Retrying backend connection" };
+        sources[key] = {
+          status: "reconnecting",
+          reason: { kind: "retrying" },
+        };
         changed = true;
       }
       if (changed) {
@@ -168,38 +200,20 @@ export const useConnectionStatusStore = create<ConnectionStatusState>((set, get)
 //
 // One module-level subscription so transitions fire exactly once. Component
 // subscribers would multiply per mount and double-toast.
-const MANUAL_RECONNECT_TOAST_ID = "backend-manual-reconnect-required";
-const RECONNECTED_TOAST_ID = "backend-reconnected";
-
 useConnectionStatusStore.subscribe((state, prev) => {
   if (state.status === prev.status) return;
 
   if (state.status === "manual_reconnect_required") {
-    toast.error("Backend reconnect paused", {
-      id: MANUAL_RECONNECT_TOAST_ID,
-      description: `${
-        state.reason ?? "Cadencr could not reconnect to the local backend."
-      } Automatic retries are paused after ${AUTO_RECONNECT_TIMEOUT_SECONDS} seconds.`,
-      duration: Infinity,
-      action: {
-        label: "Retry now",
-        onClick: () =>
-          useConnectionStatusStore.getState().forceReconnectAll({ bypassManualPause: true }),
-      },
-    });
+    showReconnectPausedToast(state.reason, () =>
+      useConnectionStatusStore.getState().forceReconnectAll({ bypassManualPause: true }),
+    );
     return;
   }
 
-  toast.dismiss(MANUAL_RECONNECT_TOAST_ID);
+  dismissReconnectPausedToast();
 
-  if (state.status === "connected") {
-    if (
-      prev.status === "disconnected" ||
-      prev.status === "reconnecting" ||
-      prev.status === "manual_reconnect_required"
-    ) {
-      toast.success("Reconnected to backend", { id: RECONNECTED_TOAST_ID, duration: 3000 });
-    }
+  if (state.status === "connected" && state.recoveredSinceOutage) {
+    showBackendReconnectedToast();
   }
 });
 
@@ -236,11 +250,11 @@ export function stopHealthPolling(): void {
 /**
  * Narrow selector for the indicator UI; never subscribes to `sources`.
  * Wrapped in `useShallow` so the consumer only re-renders when one of
- * the three primitive fields actually changes.
+ * the three selected fields actually changes.
  */
 export function useConnectionStatus(): {
   status: ConnectionStatus;
-  reason: string | null;
+  reason: ConnectionReason | null;
   lastConnectedAt: number | null;
 } {
   return useConnectionStatusStore(

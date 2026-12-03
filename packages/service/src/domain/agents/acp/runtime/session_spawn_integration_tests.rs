@@ -6,9 +6,12 @@ use super::server_requests::{spawn_event_loop, EventLoopConfig};
 use super::session::AcpRuntimeSession;
 use super::session_permissions::SessionPermissions;
 use super::terminal_registry::TerminalRegistry;
-use super::test_support::{build_in_memory_client, read_request, send_response, write_json_frame};
+use super::test_support::{
+    build_in_memory_client, read_request, send_response, spawn_event_barrier_acker,
+    write_json_frame,
+};
 use super::{spawn_acp_runtime_session, AcpRuntimeSpawnArgs};
-use crate::domain::agents::acp::AcpClientInfo;
+use crate::domain::agents::acp::{AcpClientInfo, AcpProcessTreePolicy, AcpStderrPolicy};
 use crate::domain::agents::adapter::{
     AgentRuntimeSession, RuntimePermissionMode, RuntimeSpawnConfig,
 };
@@ -43,7 +46,7 @@ impl AcpProviderHooks for SpawnHooks {
             .to_string(),
         )
     }
-    fn model_config_id(&self) -> Option<&'static str> {
+    fn model_config_id(&self) -> Option<&str> {
         Some("model")
     }
     fn thinking_effort_config_id(&self) -> Option<String> {
@@ -73,17 +76,22 @@ async fn spawn_runs_handshake_initial_config_and_prompt() {
     };
     let mut session = spawn_acp_runtime_session(AcpRuntimeSpawnArgs {
         command,
+        child_session: None,
         spawn_guard: None,
         client_info: AcpClientInfo::default(),
+        stderr_policy: AcpStderrPolicy::Log,
+        process_tree_policy: AcpProcessTreePolicy::Inherit,
         config,
         initial_content: Value::String("hello".to_string()),
         context_window: Some(1000),
         hooks: Arc::new(SpawnHooks),
+        wire_transform: None,
     })
     .await
     .unwrap();
 
     let mut rx = session.take_message_rx();
+    assert_eq!(session.negotiated_prompt_steering(), None);
     let init = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
@@ -102,7 +110,7 @@ async fn spawn_runs_handshake_initial_config_and_prompt() {
     .await
     .unwrap();
     assert!(result, "initial prompt should complete");
-    session.close().await;
+    session.close().await.unwrap();
 
     let log = fs::read_to_string(log).unwrap();
     assert!(log.contains("initialize"));
@@ -114,8 +122,85 @@ async fn spawn_runs_handshake_initial_config_and_prompt() {
 }
 
 #[tokio::test]
-async fn stream_input_steers_immediately_and_cancel_is_non_error() {
-    let (client, _agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+async fn close_during_initial_prompt_closes_stream_with_runtime_retained() {
+    let temp = TempDir::new().unwrap();
+    let log = temp.path().join("hanging-acp.log");
+    let script = temp.path().join("hanging_acp.py");
+    fs::write(&script, hanging_prompt_agent_script(&log)).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut command = Command::new("python3");
+    command.arg(&script).kill_on_drop(true);
+    let mut session = spawn_acp_runtime_session(AcpRuntimeSpawnArgs {
+        command,
+        child_session: None,
+        spawn_guard: None,
+        client_info: AcpClientInfo::default(),
+        stderr_policy: AcpStderrPolicy::Log,
+        process_tree_policy: AcpProcessTreePolicy::Inherit,
+        config: RuntimeSpawnConfig {
+            cwd: temp.path().to_path_buf(),
+            ..RuntimeSpawnConfig::default()
+        },
+        initial_content: Value::String("remain in flight".to_string()),
+        context_window: None,
+        hooks: Arc::new(SpawnHooks),
+        wire_transform: None,
+    })
+    .await
+    .unwrap();
+
+    let mut runtime_rx = session.take_message_rx();
+    let init = tokio::time::timeout(std::time::Duration::from_secs(2), runtime_rx.recv())
+        .await
+        .expect("initialization event timed out")
+        .expect("runtime stream closed before initialization")
+        .expect("initialization failed");
+    assert!(init.init().is_some());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if fs::read_to_string(&log)
+                .is_ok_and(|contents| contents.lines().any(|line| line == "session/prompt"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial prompt did not start");
+
+    // The agent never answers `session/close`: close gives it 1 s, then the
+    // client waits up to 2 s for each of its three tasks. Under load that
+    // passes the 2 s stream-reader deadline, which production tolerates (it
+    // retries the close); that the 1 s stays below it is checked at compile
+    // time in `session/close.rs`. Waiting on the silent agent would never end.
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.close())
+        .await
+        .expect("runtime close waited on the silent agent")
+        .unwrap();
+    // The runtime dropped its sender: only buffered events remain to drain.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while runtime_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("runtime stream remained pending after close");
+
+    assert_eq!(
+        session.session_id().await.as_deref(),
+        Some("ses_hanging"),
+        "closed runtime should remain available for resume metadata"
+    );
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.lines().any(|line| line == "session/close"));
+    // The fallback cancel is verified by the in-memory close test. This peer
+    // may be killed before it reads that notification; EOF is the contract here.
+}
+
+#[tokio::test]
+async fn stream_input_waits_for_active_turn_and_cancel_emits_terminal_result() {
+    let (client, mut agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+    spawn_event_barrier_acker(&client);
     let negotiated = NegotiatedSession {
         session_id: "s-steer".to_string(),
         model: None,
@@ -123,105 +208,271 @@ async fn stream_input_steers_immediately_and_cancel_is_non_error() {
         context_window: None,
         current_mode: Some("build".to_string()),
         session_config: Default::default(),
+        supports_session_close: false,
+        supports_prompt_steering: false,
+        may_replay_history: false,
     };
     let (tx, rx) = mpsc::channel(8);
-    let mut session = AcpRuntimeSession::assemble(
-        &client,
-        &negotiated,
-        std::env::temp_dir(),
-        None,
-        rx,
-        tx,
-        Arc::new(SpawnHooks),
-        Arc::new(StdMutex::new(EventIndexer::default())),
-    );
+    let mut session = AcpRuntimeSession::assemble()
+        .client(&client)
+        .negotiated(&negotiated)
+        .cwd(std::env::temp_dir())
+        .rx(rx)
+        .local_tx(tx)
+        .hooks(Arc::new(SpawnHooks))
+        .indexer(Arc::new(StdMutex::new(EventIndexer::default())))
+        .call();
     let mut runtime_rx = session.take_message_rx();
     let prompt_turn_lock = Arc::clone(&session.prompt_turn_lock);
-    let _active_turn = prompt_turn_lock.lock().await;
+    let active_turn = prompt_turn_lock.lock().await;
     let session = Arc::new(session);
 
     let steer = tokio::spawn({
         let session = Arc::clone(&session);
         async move { session.stream_input(json!("steer then stop")).await }
     });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            read_request(&mut agent_stdin),
+        )
+        .await
+        .is_err(),
+        "ACP v1 follow-up must wait for the active prompt turn"
+    );
+    drop(active_turn);
     let prompt = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(500),
         read_request(&mut agent_stdin),
     )
     .await
-    .expect("steering prompt should not wait behind the full-turn lock");
+    .expect("queued prompt should start after the active turn ends");
     assert_eq!(prompt["method"], "session/prompt");
 
     session.interrupt().await.unwrap();
     let cancel = read_request(&mut agent_stdin).await;
     assert_eq!(cancel["method"], "session/cancel");
+    send_response(
+        &mut agent_stdout,
+        prompt["id"].clone(),
+        json!({"stopReason": "cancelled"}),
+    )
+    .await;
     tokio::time::timeout(std::time::Duration::from_millis(500), steer)
         .await
         .expect("cancel should unblock steering prompt")
         .unwrap()
         .unwrap();
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), runtime_rx.recv())
-            .await
-            .is_err(),
-        "cancelled steering prompt must not emit an error or turn result"
-    );
+    let result = tokio::time::timeout(std::time::Duration::from_millis(500), runtime_rx.recv())
+        .await
+        .expect("cancelled prompt should emit a terminal result")
+        .expect("runtime event")
+        .expect("ok");
+    assert!(result.is_result());
+    assert_eq!(result.raw_json()["stop_reason"], "cancelled");
 }
 
 #[tokio::test]
-async fn provider_followup_waits_for_current_prompt_completion() {
-    let (client, mut agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+async fn negotiated_steering_submits_before_the_earlier_response_and_finishes_once() {
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    let (client, mut stdout, mut stdin) = build_in_memory_client().await;
+    spawn_event_barrier_acker(&client);
     let negotiated = NegotiatedSession {
-        session_id: "s-followup".to_string(),
+        session_id: "s-steer".into(),
         model: None,
         mcp_servers: Vec::new(),
         context_window: None,
-        current_mode: Some("build".to_string()),
+        current_mode: None,
         session_config: Default::default(),
+        supports_session_close: false,
+        supports_prompt_steering: true,
+        may_replay_history: false,
     };
-    let (tx, rx) = mpsc::channel(8);
-    let session = Arc::new(AcpRuntimeSession::assemble(
-        &client,
-        &negotiated,
-        std::env::temp_dir(),
-        None,
-        rx,
-        tx,
-        Arc::new(SpawnHooks),
-        Arc::new(StdMutex::new(EventIndexer::default())),
-    ));
-    session
-        .pending_followups
-        .write()
-        .await
-        .push_back(("plan-1".to_string(), json!("execute approved plan")));
-
-    let turn = tokio::spawn({
+    let (tx, rx) = mpsc::channel(16);
+    let mut session = AcpRuntimeSession::assemble()
+        .client(&client)
+        .negotiated(&negotiated)
+        .cwd(std::env::temp_dir())
+        .rx(rx)
+        .local_tx(tx)
+        .hooks(Arc::new(SpawnHooks))
+        .indexer(Arc::new(StdMutex::new(EventIndexer::default())))
+        .call();
+    session.prompt_cancel = session
+        .prompt_cancel
+        .with_cancel_grace(Duration::from_secs(1));
+    let mut events = session.take_message_rx();
+    let session = Arc::new(session);
+    let delivery_order = Arc::new(Mutex::new(()));
+    let submit = |id: &'static str| {
         let session = Arc::clone(&session);
-        async move { session.stream_input(json!("create plan")).await }
-    });
-    let first = read_request(&mut agent_stdin).await;
-    assert_eq!(first["method"], "session/prompt");
-    assert!(first["params"].to_string().contains("create plan"));
-    send_response(
-        &mut agent_stdout,
-        first["id"].clone(),
-        json!({ "stopReason": "end_turn" }),
-    )
-    .await;
+        let delivery_order = Arc::clone(&delivery_order);
+        tokio::spawn(async move {
+            let mut order = Some(delivery_order.lock_owned().await);
+            session
+                .stream_input_with_delivery_order(json!(id), Some(id.into()), &mut order, &mut None)
+                .await
+        })
+    };
+    for stop_reason in ["end_turn", "cancelled"] {
+        let mut outstanding = Vec::new();
+        // Read every request before replying to any of them. No second or
+        // third request could get here if dispatch still held the host order.
+        for id in ["first", "second", "third"] {
+            let task = submit(id);
+            let request = tokio::time::timeout(Duration::from_secs(3), read_request(&mut stdin))
+                .await
+                .unwrap();
+            assert_eq!(request["method"], "session/prompt");
+            assert_eq!(request["params"]["sessionId"], "s-steer");
+            assert_eq!(request["params"]["messageId"], id);
+            outstanding.push((id, request["id"].clone(), task));
+        }
+        if stop_reason == "cancelled" {
+            let confirmed = session
+                .pending_prompt_receipts
+                .acknowledge_from_session_update(&json!({
+                    "update":{"sessionUpdate":"user_message_chunk","messageId":"third",
+                        "content":{"type":"text","text":"third"}}
+                }))
+                .unwrap();
+            assert_eq!(confirmed.prompt_received_client_message_id(), Some("third"));
+            session.interrupt().await.unwrap();
+            let cancel = read_request(&mut stdin).await;
+            assert_eq!(cancel["method"], "session/cancel");
+        }
+        for (id, rpc_id, task) in outstanding {
+            assert!(!task.is_finished());
+            send_response(
+                &mut stdout,
+                rpc_id,
+                json!({
+                    "stopReason":stop_reason, "usage":{"inputTokens":10,"outputTokens":1},
+                }),
+            )
+            .await;
+            let delivery = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            if stop_reason == "cancelled" && id == "second" {
+                assert!(
+                    delivery.is_err(),
+                    "unconfirmed cancellation must fail delivery"
+                );
+            } else {
+                delivery.unwrap();
+                if stop_reason != "cancelled" || id != "third" {
+                    assert_eq!(
+                        events
+                            .try_recv()
+                            .unwrap()
+                            .unwrap()
+                            .prompt_received_client_message_id(),
+                        Some(id)
+                    );
+                }
+            }
+            let event = events.try_recv().unwrap().unwrap();
+            assert!(event.token_usage().is_some());
+            if id == "third" {
+                assert!(event.is_result());
+                assert_eq!(event.raw_json()["stop_reason"], stop_reason);
+            } else {
+                assert!(event.is_usage_accounting());
+            }
+            assert!(events.try_recv().is_err());
+        }
+    }
 
-    let followup = read_request(&mut agent_stdin).await;
-    assert_eq!(followup["method"], "session/prompt");
-    assert!(followup["params"]
-        .to_string()
-        .contains("execute approved plan"));
+    let original = submit("original");
+    let first = read_request(&mut stdin).await;
+    let rejected = submit("rejected");
+    let steer = read_request(&mut stdin).await;
     send_response(
-        &mut agent_stdout,
-        followup["id"].clone(),
-        json!({ "stopReason": "end_turn" }),
+        &mut stdout,
+        first["id"].clone(),
+        json!({
+            "stopReason":"end_turn", "usage":{"inputTokens":12,"outputTokens":1},
+            "_meta":{"cadencr":{"backgroundWorkPending":true}},
+        }),
     )
     .await;
-    turn.await.unwrap().unwrap();
+    original.await.unwrap().unwrap();
+    assert_eq!(
+        events
+            .try_recv()
+            .unwrap()
+            .unwrap()
+            .prompt_received_client_message_id(),
+        Some("original")
+    );
+    assert!(events.try_recv().unwrap().unwrap().is_usage_accounting());
+    let pending = events.try_recv().unwrap().unwrap();
+    assert!(pending.background_agent_signal().is_some() && !pending.is_result());
+    write_json_frame(
+        &mut stdout,
+        json!({
+            "jsonrpc":"2.0", "id":steer["id"], "error":{"code":-32602,"message":"steer rejected"}
+        }),
+    )
+    .await;
+    assert!(rejected.await.unwrap().is_err());
+    let boundary = events
+        .try_recv()
+        .expect("the earlier result must settle the turn")
+        .unwrap();
+    assert!(boundary.is_result());
+    assert!(boundary.token_usage().is_none());
+    assert!(boundary.background_agent_signal().is_some());
+
+    let cancelled = submit("cancelled-by-agent");
+    let wire = read_request(&mut stdin).await;
+    send_response(
+        &mut stdout,
+        wire["id"].clone(),
+        json!({"stopReason":"cancelled"}),
+    )
+    .await;
+    assert!(cancelled.await.unwrap().is_err());
+    let boundary = events.try_recv().unwrap().unwrap();
+    assert!(boundary.is_result() && boundary.result_error().is_some());
+    assert!(events.try_recv().is_err());
+
+    let original = submit("before-force-stop");
+    let first = read_request(&mut stdin).await;
+    let stopped = submit("unconfirmed-at-stop");
+    let _pending = read_request(&mut stdin).await;
+    send_response(
+        &mut stdout,
+        first["id"].clone(),
+        json!({"stopReason":"end_turn"}),
+    )
+    .await;
+    original.await.unwrap().unwrap();
+    assert_eq!(
+        events
+            .try_recv()
+            .unwrap()
+            .unwrap()
+            .prompt_received_client_message_id(),
+        Some("before-force-stop")
+    );
+    session.interrupt().await.unwrap();
+    assert_eq!(read_request(&mut stdin).await["method"], "session/cancel");
+    let error = tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.is_stop_escalation());
+    assert!(events.try_recv().unwrap().unwrap_err().is_stop_escalation());
+    assert!(
+        events.try_recv().is_err(),
+        "an unresponsive killed prompt cannot acknowledge delivery"
+    );
 }
 
 #[tokio::test]
@@ -234,19 +485,21 @@ async fn prompt_receipt_waits_for_user_message_echo() {
         context_window: None,
         current_mode: Some("build".to_string()),
         session_config: Default::default(),
+        supports_session_close: false,
+        supports_prompt_steering: false,
+        may_replay_history: false,
     };
     let (tx, rx) = mpsc::channel(8);
-    let mut session = AcpRuntimeSession::assemble(
-        &client,
-        &negotiated,
-        std::env::temp_dir(),
-        None,
-        rx,
-        tx.clone(),
-        Arc::new(SpawnHooks),
-        Arc::new(StdMutex::new(EventIndexer::default())),
-    );
-    let event_rx = client.subscribe();
+    let mut session = AcpRuntimeSession::assemble()
+        .client(&client)
+        .negotiated(&negotiated)
+        .cwd(std::env::temp_dir())
+        .rx(rx)
+        .local_tx(tx.clone())
+        .hooks(Arc::new(SpawnHooks))
+        .indexer(Arc::new(StdMutex::new(EventIndexer::default())))
+        .call();
+    let event_rx = client.subscribe_reliable();
     let _event_loop = spawn_event_loop(
         client.clone(),
         event_rx,
@@ -265,12 +518,17 @@ async fn prompt_receipt_waits_for_user_message_echo() {
             hooks: Arc::new(SpawnHooks),
             replay_suppression: Arc::clone(&session.replay_suppression),
             pending_prompt_receipts: Arc::clone(&session.pending_prompt_receipts),
+            browser_trust: Default::default(),
+            attached_mcp: Default::default(),
+            #[cfg(unix)]
+            connected_mcp: Default::default(),
             indexer: Arc::clone(&session.indexer),
+            prompt_turn_lock: Arc::clone(&session.prompt_turn_lock),
         },
     );
     let mut runtime_rx = session.take_message_rx();
     let prompt_turn_lock = Arc::clone(&session.prompt_turn_lock);
-    let _active_turn = prompt_turn_lock.lock().await;
+    let active_turn = prompt_turn_lock.lock().await;
     let session = Arc::new(session);
 
     let steer = tokio::spawn({
@@ -284,12 +542,22 @@ async fn prompt_receipt_waits_for_user_message_echo() {
                 .await
         }
     });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            read_request(&mut agent_stdin),
+        )
+        .await
+        .is_err(),
+        "follow-up should remain queued while another ACP prompt owns the turn"
+    );
+    drop(active_turn);
     let prompt = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(500),
         read_request(&mut agent_stdin),
     )
     .await
-    .expect("steering prompt should be sent immediately");
+    .expect("queued prompt should start after the active turn ends");
     assert_eq!(prompt["params"]["messageId"], "client-1");
 
     write_json_frame(
@@ -320,6 +588,12 @@ async fn prompt_receipt_waits_for_user_message_echo() {
     session.interrupt().await.unwrap();
     let cancel = read_request(&mut agent_stdin).await;
     assert_eq!(cancel["method"], "session/cancel");
+    send_response(
+        &mut agent_stdout,
+        prompt["id"].clone(),
+        json!({"stopReason": "cancelled"}),
+    )
+    .await;
     tokio::time::timeout(std::time::Duration::from_millis(500), steer)
         .await
         .expect("cancel should unblock steering prompt")
@@ -330,6 +604,7 @@ async fn prompt_receipt_waits_for_user_message_echo() {
 #[tokio::test]
 async fn prompt_receipt_falls_back_to_prompt_response_without_user_echo() {
     let (client, mut agent_stdout, mut agent_stdin) = build_in_memory_client().await;
+    spawn_event_barrier_acker(&client);
     let negotiated = NegotiatedSession {
         session_id: "s-receipt-response".to_string(),
         model: None,
@@ -337,21 +612,23 @@ async fn prompt_receipt_falls_back_to_prompt_response_without_user_echo() {
         context_window: None,
         current_mode: Some("build".to_string()),
         session_config: Default::default(),
+        supports_session_close: false,
+        supports_prompt_steering: false,
+        may_replay_history: false,
     };
     let (tx, rx) = mpsc::channel(8);
-    let mut session = AcpRuntimeSession::assemble(
-        &client,
-        &negotiated,
-        std::env::temp_dir(),
-        None,
-        rx,
-        tx,
-        Arc::new(SpawnHooks),
-        Arc::new(StdMutex::new(EventIndexer::default())),
-    );
+    let mut session = AcpRuntimeSession::assemble()
+        .client(&client)
+        .negotiated(&negotiated)
+        .cwd(std::env::temp_dir())
+        .rx(rx)
+        .local_tx(tx)
+        .hooks(Arc::new(SpawnHooks))
+        .indexer(Arc::new(StdMutex::new(EventIndexer::default())))
+        .call();
     let mut runtime_rx = session.take_message_rx();
     let prompt_turn_lock = Arc::clone(&session.prompt_turn_lock);
-    let _active_turn = prompt_turn_lock.lock().await;
+    let active_turn = prompt_turn_lock.lock().await;
     let session = Arc::new(session);
 
     let steer = tokio::spawn({
@@ -365,12 +642,22 @@ async fn prompt_receipt_falls_back_to_prompt_response_without_user_echo() {
                 .await
         }
     });
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            read_request(&mut agent_stdin),
+        )
+        .await
+        .is_err(),
+        "follow-up should remain queued while another ACP prompt owns the turn"
+    );
+    drop(active_turn);
     let prompt = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(500),
         read_request(&mut agent_stdin),
     )
     .await
-    .expect("steering prompt should be sent immediately");
+    .expect("queued prompt should start after the active turn ends");
     assert_eq!(prompt["method"], "session/prompt");
     assert_eq!(prompt["params"]["messageId"], "client-1");
     send_response(
@@ -419,6 +706,32 @@ for line in sys.stdin:
         send({{"jsonrpc":"2.0","id":req["id"],"result":{{}}}})
     elif method == "session/prompt":
         send({{"jsonrpc":"2.0","id":req["id"],"result":{{"stopReason":"end_turn"}}}})
+"#,
+        log_path = serde_json::to_string(&log.to_string_lossy()).unwrap()
+    )
+}
+
+fn hanging_prompt_agent_script(log: &std::path::Path) -> String {
+    format!(
+        r#"import json, sys
+log_path = {log_path}
+def log(item):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(item + "\n")
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    log(method)
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":req["id"],"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":False,"sessionCapabilities":{{"close":{{}}}}}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":req["id"],"result":{{"sessionId":"ses_hanging","modes":{{"currentModeId":"build"}}}}}})
+    elif method == "session/prompt":
+        pass
+    elif method == "session/close":
+        pass
 "#,
         log_path = serde_json::to_string(&log.to_string_lossy()).unwrap()
     )

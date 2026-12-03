@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * WebSocket implementation of `@codemirror/lsp-client`'s `Transport`
  * interface. Carries raw LSP JSON-RPC text frames between the renderer's
@@ -36,6 +37,7 @@ export class WebSocketLspTransport implements Transport {
    * `close()`. The client-manager uses this to drive auto-reconnect. */
   private onCloseCb: ((unexpected: boolean) => void) | null = null;
   private closeFired = false;
+  private onDiagnosticRefresh: (() => void) | null = null;
 
   /** Use `connectLspWs(sessionId)` instead — that handles the open-promise. */
   constructor(ws: WebSocket) {
@@ -54,9 +56,15 @@ export class WebSocketLspTransport implements Transport {
     this.onCloseCb = cb;
   }
 
+  setOnDiagnosticRefresh(callback: () => void): void {
+    this.onDiagnosticRefresh = callback;
+  }
+
   send(message: string): void {
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error("LSP transport is not connected");
+      throw new Error(
+        translateUi("workspace.editor.transport.disconnected", "LSP transport is not connected"),
+      );
     }
     this.ws.send(message);
   }
@@ -98,6 +106,7 @@ export class WebSocketLspTransport implements Transport {
     const response = buildClientRequestResponse(event.data);
     if (response) {
       this.send(response);
+      if (request?.method === "workspace/diagnostic/refresh") this.onDiagnosticRefresh?.();
       return;
     }
     for (const handler of this.handlers) {
@@ -235,7 +244,7 @@ export async function connectLspWs(sessionId: string): Promise<WebSocketLspTrans
     const timer = setTimeout(() => {
       cleanup();
       ws.close();
-      reject(new Error("LSP connect timed out"));
+      reject(new Error(translateUi("workspace.editor.transport.timeout", "LSP connect timed out")));
     }, OPEN_TIMEOUT_MS);
     const onOpen = (): void => {
       cleanup();
@@ -243,7 +252,9 @@ export async function connectLspWs(sessionId: string): Promise<WebSocketLspTrans
     };
     const onError = (): void => {
       cleanup();
-      reject(new Error("LSP connect failed"));
+      reject(
+        new Error(translateUi("workspace.editor.transport.connectFailed", "LSP connect failed")),
+      );
     };
     const cleanup = (): void => {
       clearTimeout(timer);

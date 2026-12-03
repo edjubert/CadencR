@@ -1,29 +1,52 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 import { customInstance } from "./client";
 import { AGENT_TYPES, type AgentTypeSetting } from "../shared/models";
 import type { AccessMode } from "@/types/access-mode";
 import type { PermissionMode } from "@/types/permission-mode";
-import type { ModelCatalogEntry, UpsertCustomModelRequest } from "./generated";
+import type {
+  ModelCatalogEntry,
+  ProviderCatalogResponseEntry,
+  ProviderModeAccent,
+  ProviderOrigin,
+  UpsertCustomModelRequest,
+} from "./generated";
+import { getGetAgentSelectionQueryKey } from "./generated";
+import { setProviderCatalogMetadata } from "@/lib/provider-catalog-registry";
+import {
+  validateHostCapabilityFields,
+  type ProviderHostCapabilityFields,
+} from "@/lib/provider-host-capabilities";
+import { PROVIDER_IDS } from "@/lib/providers";
+import { invalidateExtensionInventories } from "@/lib/agent-extensions";
 
 export type RuntimeModelOption = {
   [Key in keyof ModelCatalogEntry]: Exclude<ModelCatalogEntry[Key], null>;
 };
 
-export interface RuntimeProviderOption {
+export interface RuntimeProviderOption extends ProviderHostCapabilityFields {
   id: string;
   label: string;
   status: "available" | "unavailable" | "coming_soon";
+  origin: ProviderOrigin;
   status_message?: string;
+  /** Set when `models` is the last known catalog because refreshing it failed; says why. */
+  refresh_error?: string;
+  icon_data?: string;
   models: RuntimeModelOption[];
   modes?: RuntimeProviderModeOption[];
   access_modes?: RuntimeProviderAccessModeOption[];
   default_model: string | null;
+  profile_capability?: ProviderCatalogResponseEntry["profile_capability"];
+  /** Mid-turn prompts are delivered into the running turn and acknowledged. */
+  steering_acknowledged?: boolean;
 }
 
 export interface RuntimeProviderModeOption {
   id: PermissionMode;
   label: string;
   description?: string;
+  accent?: ProviderModeAccent;
 }
 
 export interface RuntimeProviderAccessModeOption {
@@ -35,6 +58,20 @@ export interface RuntimeProviderAccessModeOption {
 export interface AgentCatalog {
   default_provider: string;
   providers: RuntimeProviderOption[];
+}
+
+export interface AgentProfileOption {
+  id: string;
+  label: string;
+  description?: string;
+  is_default: boolean;
+}
+
+export interface AgentProfilesResponse {
+  provider: string;
+  active_profile: string | null;
+  default_profile: string | null;
+  profiles: AgentProfileOption[];
 }
 
 export type ProviderSettings = Record<AgentTypeSetting, string>;
@@ -52,6 +89,7 @@ interface QueryExtras {
   enabled?: boolean;
   staleTime?: number;
   cwd?: string;
+  provider?: string;
   profile?: string;
 }
 
@@ -68,26 +106,69 @@ function readQueryExtras(arg: boolean | QueryExtras | undefined): QueryExtras {
 // profile mutations invalidate `["agent-catalog"]` explicitly; switching back to
 // an already-probed cwd then serves from cache instead of re-probing.
 const AGENT_CATALOG_STALE_MS = 10 * 60_000;
+// A provider serving its last known catalog retries the refresh on the backend
+// within 30s. Poll at that pace while one does (focus and reconnect never
+// refetch, and the picker mounts no new observer), so the notice goes away once
+// the refresh recovers.
+const AGENT_CATALOG_LAST_KNOWN_POLL_MS = 30_000;
 const AGENT_CATALOG_GC_MS = 30 * 60_000;
 
+function servesLastKnownCatalog(catalog: AgentCatalog | undefined): boolean {
+  return catalog?.providers.some((provider) => provider.refresh_error) ?? false;
+}
+
 export function useAgentCatalog(extras?: QueryExtras) {
-  const { cwd, profile, ...queryExtras } = extras ?? {};
+  const { cwd, provider, profile, ...queryExtras } = extras ?? {};
   // The Claude model probe is profile-dependent (Bedrock/Vertex expose
   // different model ids), so `profile` is part of the cache key — switching the
   // prompt-area profile selector refetches the catalog for that profile rather
   // than serving the active profile's stale models.
-  return useQuery({
-    queryKey: ["agent-catalog", cwd ?? null, profile ?? null],
-    queryFn: () =>
-      customInstance<AgentCatalog>({
+  const query = useQuery({
+    queryKey: ["agent-catalog", cwd ?? null, provider ?? null, profile ?? null],
+    queryFn: async () => {
+      const catalog = await customInstance<AgentCatalog>({
         method: "GET",
         url: "/api/agent-catalog",
         params:
-          cwd || profile ? { ...(cwd ? { cwd } : {}), ...(profile ? { profile } : {}) } : undefined,
-      }),
-    staleTime: AGENT_CATALOG_STALE_MS,
+          cwd || provider || profile
+            ? {
+                ...(cwd ? { cwd } : {}),
+                ...(provider ? { provider } : {}),
+                ...(profile ? { profile } : {}),
+              }
+            : undefined,
+      });
+      return {
+        ...catalog,
+        providers: catalog.providers.map(validateHostCapabilityFields),
+      };
+    },
+    staleTime: (catalogQuery) =>
+      servesLastKnownCatalog(catalogQuery.state.data)
+        ? AGENT_CATALOG_LAST_KNOWN_POLL_MS
+        : AGENT_CATALOG_STALE_MS,
+    refetchInterval: (catalogQuery) =>
+      servesLastKnownCatalog(catalogQuery.state.data) ? AGENT_CATALOG_LAST_KNOWN_POLL_MS : false,
     gcTime: AGENT_CATALOG_GC_MS,
     ...queryExtras,
+  });
+  // Also runs for a hydrated cache hit, where `queryFn` may not execute.
+  useEffect(() => {
+    if (query.data) setProviderCatalogMetadata(query.data.providers);
+  }, [query.data]);
+  return query;
+}
+
+export function useAgentProfiles(provider: string | undefined, cwd?: string) {
+  return useQuery({
+    queryKey: ["agent-profiles", provider ?? null, cwd ?? null],
+    queryFn: () =>
+      customInstance<AgentProfilesResponse>({
+        method: "GET",
+        url: "/api/agent-profiles",
+        params: { provider, ...(cwd ? { cwd } : {}) },
+      }),
+    enabled: provider != null,
   });
 }
 
@@ -126,56 +207,6 @@ export function useSetWorkspaceProviderSetting(
   });
 }
 
-export function useGetProjectProviderSettings(
-  projectId: number,
-  arg: boolean | QueryExtras = true,
-) {
-  const { enabled = true, staleTime } = readQueryExtras(arg);
-  return useQuery({
-    queryKey: ["projects", "provider-settings", projectId],
-    queryFn: () =>
-      customInstance<ProviderSettings>({
-        method: "GET",
-        url: `/api/projects/${projectId}/provider-settings`,
-      }),
-    enabled,
-    staleTime,
-  });
-}
-
-export function useSetProjectProviderSetting(
-  callbacks?: ProviderMutationCallbacks<{
-    projectId: number;
-    providerType: AgentTypeSetting;
-    provider: string;
-  }>,
-) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      projectId,
-      providerType,
-      provider,
-    }: {
-      projectId: number;
-      providerType: AgentTypeSetting;
-      provider: string;
-    }) =>
-      customInstance<{ success: boolean }>({
-        method: "PUT",
-        url: `/api/projects/${projectId}/provider-settings`,
-        data: { provider_type: providerType, provider },
-      }),
-    onSuccess: async (data, variables) => {
-      await queryClient.invalidateQueries({
-        queryKey: ["projects", "provider-settings", variables.projectId],
-      });
-      callbacks?.onSuccess?.(data, variables);
-    },
-    onError: (error, variables) => callbacks?.onError?.(error, variables),
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Claude Code profiles & custom models
 // ---------------------------------------------------------------------------
@@ -184,6 +215,7 @@ export { DEFAULT_CLAUDE_PROFILE_NAME } from "@/lib/claude-profiles";
 
 export interface ClaudeCodeProfile {
   name: string;
+  label?: string;
   env: Record<string, string>;
 }
 
@@ -214,11 +246,15 @@ export function useClaudeCodeProfiles(arg: boolean | QueryExtras = true) {
 // (and the model picker built from it) is profile-dependent — under Bedrock /
 // Vertex even the model ids change. Any profile mutation that can alter the
 // active env therefore invalidates the catalog so the picker refetches the
-// right models, not just the profiles list.
+// right models, not just the profiles list. The env can also move Claude
+// Code's config dir, so the skills and MCP servers it reports re-list too.
 async function invalidateProfilesAndCatalog(queryClient: ReturnType<typeof useQueryClient>) {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ["claude-code", "profiles"] }),
+    queryClient.invalidateQueries({ queryKey: ["agent-profiles", PROVIDER_IDS.CLAUDE_CODE] }),
     queryClient.invalidateQueries({ queryKey: ["agent-catalog"] }),
+    queryClient.invalidateQueries({ queryKey: getGetAgentSelectionQueryKey() }),
+    invalidateExtensionInventories(queryClient),
   ]);
 }
 
@@ -284,6 +320,7 @@ export function useUpsertClaudeCodeCustomModel() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["claude-code", "custom-models"] }),
         queryClient.invalidateQueries({ queryKey: ["agent-catalog"] }),
+        queryClient.invalidateQueries({ queryKey: getGetAgentSelectionQueryKey() }),
       ]);
     },
   });
@@ -301,6 +338,7 @@ export function useDeleteClaudeCodeCustomModel() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["claude-code", "custom-models"] }),
         queryClient.invalidateQueries({ queryKey: ["agent-catalog"] }),
+        queryClient.invalidateQueries({ queryKey: getGetAgentSelectionQueryKey() }),
       ]);
     },
   });

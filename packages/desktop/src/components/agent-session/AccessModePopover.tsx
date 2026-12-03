@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
+import { useMemo, useState } from "react";
+import { displayProviderAccessMode } from "@/lib/provider-access-modes";
 import { CheckIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -6,7 +8,7 @@ import type { AccessMode } from "@/types/access-mode";
 import type { RuntimeProviderAccessModeOption } from "@/api/agentRuntime";
 import { getAccessModeDefinition } from "./meta-bar-codex-modes";
 import { META_BAR_CHIP } from "./meta-bar-chip-styles";
-import { providerAccessModeConfig } from "@/lib/provider-access-modes";
+import { useProviderAccessModeConfig } from "@/hooks/useAccessModeSetting";
 
 interface AccessModePopoverProps {
   mode: AccessMode;
@@ -21,6 +23,8 @@ interface AccessModePopoverProps {
   description?: string;
   /** Badge beside the current mode, for the same reason. */
   selectedHint?: string;
+  /** `instrument`: the composer card's instrument row — neutral ink, colored icon. */
+  variant?: "chip" | "instrument";
 }
 
 export function AccessModePopover({
@@ -31,26 +35,45 @@ export function AccessModePopover({
   providerId,
   options,
   description,
-  selectedHint = "New default",
+  selectedHint,
+  variant = "chip",
 }: AccessModePopoverProps): React.JSX.Element | null {
+  const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
-  const providerConfig = providerAccessModeConfig(providerId);
+  const providerConfig = useProviderAccessModeConfig(providerId);
+  const displayedOptions = useMemo(
+    () => options.map((option) => displayProviderAccessMode(providerId, option, t)),
+    [options, providerId, t],
+  );
   const activeMode = getAccessModeDefinition(mode);
   const selectedAccessMode = getAccessModeDefinition(selectedMode);
   if (!activeMode || !selectedAccessMode || !providerConfig) return null;
-  const activeCopy = options.find((option) => option.id === mode);
+  const activeCopy = displayedOptions.find((option) => option.id === mode) ?? activeMode;
+  const activeDescription = activeCopy.description ?? activeMode.description;
+  const triggerLabel = accessModeLabel(
+    t,
+    providerConfig.providerLabel,
+    activeCopy.label,
+    activeDescription,
+  );
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          title={activeCopy?.description ?? activeMode.description}
-          aria-label={`${providerConfig.providerLabel} access mode: ${activeCopy?.label ?? activeMode.label}. ${activeCopy?.description ?? activeMode.description}`}
-          className={cn(META_BAR_CHIP, activeMode.chipClass)}
+          title={activeDescription}
+          aria-label={triggerLabel}
+          className={
+            variant === "instrument"
+              ? "composer-instrument gap-1.5 text-foreground/85"
+              : cn(META_BAR_CHIP, activeMode.chipClass)
+          }
         >
-          <activeMode.icon className="size-3" />
-          {activeCopy?.label ?? activeMode.label}
+          <activeMode.icon
+            className={variant === "instrument" ? cn("size-3.5", activeMode.textClass) : "size-3"}
+          />
+          {activeCopy.label}
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -59,20 +82,13 @@ export function AccessModePopover({
         className="w-[360px] space-y-3 p-3 text-xs"
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
-        <div>
-          <div className="text-sm font-semibold">{providerConfig.providerLabel} access mode</div>
-          <p className="mt-1 text-muted-foreground">
-            {description ?? (
-              <>
-                This conversation is using {activeCopy?.label ?? activeMode.label}. Pick a mode
-                below to switch it for this conversation and set the default for new{" "}
-                {providerConfig.providerLabel} conversations.
-              </>
-            )}
-          </p>
-        </div>
+        <AccessModeHeading
+          provider={providerConfig.providerLabel}
+          mode={activeCopy.label}
+          description={description}
+        />
         <div className="space-y-1.5">
-          {options.map((copy) => {
+          {displayedOptions.map((copy) => {
             const option = getAccessModeDefinition(copy.id);
             if (!option) return null;
             const selected = copy.id === selectedMode;
@@ -96,14 +112,7 @@ export function AccessModePopover({
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5 font-medium text-foreground">
                     {copy.label}
-                    {selected && (
-                      <>
-                        <CheckIcon className="size-3 text-[var(--acc-green)]" />
-                        <span className="text-[10px] font-normal text-muted-foreground">
-                          {selectedHint}
-                        </span>
-                      </>
-                    )}
+                    {selected && <SelectedModeBadge hint={selectedHint} />}
                   </span>
                   <span className="mt-0.5 block leading-relaxed text-muted-foreground">
                     {copy.description ?? option.longDescription}
@@ -115,5 +124,62 @@ export function AccessModePopover({
         </div>
       </PopoverContent>
     </Popover>
+  );
+}
+
+function SelectedModeBadge({ hint }: { hint?: string }) {
+  const { t } = useUiTranslation();
+  return (
+    <>
+      <CheckIcon className="size-3 text-[var(--acc-green)]" />
+      <span className="text-[10px] font-normal text-muted-foreground">
+        {hint ?? t("conversation.stream.accessModePopover.newDefault", "New default")}
+      </span>
+    </>
+  );
+}
+
+function AccessModeHeading({
+  provider,
+  mode,
+  description,
+}: {
+  provider: string;
+  mode: string;
+  description?: string;
+}) {
+  const { t } = useUiTranslation();
+  return (
+    <div>
+      <div className="text-sm font-semibold">
+        {t("conversation.stream.accessModePopover.heading", "{{provider}} access mode", {
+          provider,
+        })}
+      </div>
+      <p className="mt-1 text-muted-foreground">
+        {description ??
+          t(
+            "conversation.stream.accessModePopover.changeDefault",
+            "This conversation is using {{mode}}. Pick a mode below to switch it for this conversation and set the default for new {{provider}} conversations.",
+            {
+              mode,
+              provider,
+            },
+          )}
+      </p>
+    </div>
+  );
+}
+
+function accessModeLabel(
+  t: UiTranslator,
+  provider: string,
+  mode: string,
+  description: string,
+): string {
+  return t(
+    "conversation.stream.accessModePopover.accessMode",
+    "{{provider}} access mode: {{mode}}. {{description}}",
+    { provider, mode, description },
   );
 }

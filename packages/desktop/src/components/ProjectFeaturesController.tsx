@@ -1,37 +1,29 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { translateUi } from "@/lib/i18n/ui";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import {
-  useDeleteFeature,
-  useIsFeatureEmpty,
   useListFeatures,
   useListFeatureWorktrees,
   useUpdateFeatureLabel,
-  useUpdateFeaturePinned,
-  useUpdateFeatureStatus,
   type Feature,
   type FeatureStatus,
   type FeatureWorktreeInfo,
 } from "@/api/generated";
-import { FeatureSubtree } from "@/components/FeatureSubtree";
+import { FeatureSubtree, type RenderFeature } from "@/components/FeatureSubtree";
 import { ProjectFeatureRow } from "@/components/ProjectFeatureRow";
-import {
-  adjacentFeature,
-  archiveFeatureInCachedLists,
-  closeFeatureSession,
-  navigateToFeatureOrHome,
-  removeFeatureFromCachedLists,
-} from "@/components/project-feature-navigation";
 import { apiErrorMessage } from "@/lib/api-errors";
-import { getArchiveCleanupAvailability } from "@/components/archive-cleanup-availability";
-import { getFocusedTabForFeature } from "@/lib/feature-focus-handoff";
+import { navigateToConversation } from "@/lib/conversation-route";
+import { getFocusedTabForFeature, type FeatureNavigateOptions } from "@/lib/feature-focus-handoff";
 import { partitionActiveFeatures } from "@/lib/feature-grouping";
 import { invalidateFeatureQueries } from "@/lib/featureUpdated";
 import { buildFeatureForest } from "@/lib/feature-hierarchy";
 import { normalizeLabel, uniqueLabels } from "@/lib/feature-labels";
-import { getPendingFeatureArchiveAction } from "@/lib/feature-archive-decision";
-import { invalidateByUrlPrefix } from "@/lib/queryClient";
+import { sortConversations } from "@/lib/sidebar-lens";
+import { flattenForestIds, projectReorderGroups } from "@/lib/sidebar-manual-order";
+import { useSidebarOption } from "@/stores/sidebar-config-store";
+import { FEATURE_WORKTREES_STALE_MS } from "@/lib/sidebar-queries";
+import type { ProjectFilterMatch } from "@/hooks/useSidebarFilterMatches";
 import { isInCodeMirrorEditor } from "@/lib/shortcuts/dom-targets";
 import { wsSessionIdFromFeature } from "@/lib/ws-session-id";
 import { useCloseFeatureActivity } from "@/hooks/useCloseFeatureActivity";
@@ -39,6 +31,14 @@ import { useFeatureActivityCounts } from "@/hooks/useFeatureActivityCounts";
 import { NO_PORTS, useFeaturePorts } from "@/hooks/useFeaturePorts";
 import { useGlobalShortcutById } from "@/hooks/useShortcut";
 import { useLiveFeatureMeta } from "@/hooks/useLiveFeatureMeta";
+import { useArchiveFeatureAction } from "@/hooks/useArchiveFeatureAction";
+import { useFeatureRowMutations } from "@/hooks/useFeatureRowMutations";
+import { useProjectArchivedFeatures } from "@/hooks/useProjectArchivedFeatures";
+import { SIDEBAR_COLLAPSED_SUBTREES_KEY, usePersistedIdSet } from "@/hooks/usePersistedIdSet";
+import { useStableFeatureOrder } from "@/hooks/useStableFeatureOrder";
+import { useManualConversationOrder } from "@/hooks/useManualConversationOrder";
+import { useDormantSplit } from "@/hooks/useDormantSplit";
+import { useFeatureArchiveConfirmation } from "@/components/useFeatureArchiveConfirmation";
 
 export const ACTIVE_FEATURE_STATUS: FeatureStatus = "active";
 export const ARCHIVED_FEATURE_STATUS: FeatureStatus = "archived";
@@ -48,46 +48,70 @@ export interface ProjectFeaturesProps {
   projectPath: string;
   activeFeatureId: number | null;
   onSelectFeature: (featureId: number) => void;
+  /**
+   * Set while the sidebar filter is active: the matching conversation ids, or
+   * `null` when the project's name matched and everything shows.
+   */
+  filterMatch?: ProjectFilterMatch;
 }
 
-function useProjectFeaturesData({ projectId, projectPath, activeFeatureId }: ProjectFeaturesProps) {
-  const { data: features = [] } = useListFeatures({
+function useProjectFeaturesData({
+  projectId,
+  projectPath,
+  activeFeatureId,
+  filterMatch,
+}: ProjectFeaturesProps) {
+  const listedQuery = useListFeatures({
     project_id: projectId,
-    include_archived: true,
+    include_archived: false,
   });
+  const listedFeatures = listedQuery.data ?? [];
   const { data: featureWorktrees = [] } = useListFeatureWorktrees(
     { project_id: projectId },
-    { query: { staleTime: 5 * 60 * 1000 } },
+    { query: { staleTime: FEATURE_WORKTREES_STALE_MS } },
   );
-  const { shellCountsByFeatureId, browserCountsByFeatureId } = useFeatureActivityCounts(projectId);
+  const { shellCountsByFeatureId, browserCountsByFeatureId, downloadCountsByFeatureId } =
+    useFeatureActivityCounts(projectId);
   const portsByFeatureId = useFeaturePorts();
   const liveMeta = useLiveFeatureMeta();
-  const activeFeatures = useMemo(
-    () => features.filter((feature) => feature.status === ACTIVE_FEATURE_STATUS),
-    [features],
+  const activeFeatures = useStableFeatureOrder(
+    useMemo(
+      () => listedFeatures.filter((feature) => feature.status === ACTIVE_FEATURE_STATUS),
+      [listedFeatures],
+    ),
   );
-  const archivedFeatures = useMemo(
-    () => features.filter((feature) => feature.status === ARCHIVED_FEATURE_STATUS),
-    [features],
+  // A quick filter leaves archives out: they are a click away once it clears.
+  const isFiltering = filterMatch !== undefined;
+  const archived = useProjectArchivedFeatures({
+    projectId,
+    activeFeatureId,
+    listedFeatures,
+    listedLoaded: !listedQuery.isPending,
+    isFiltering,
+  });
+  const features = useMemo(() => {
+    if (archived.archivedFeatures.length === 0) return listedFeatures;
+    const seen = new Set(listedFeatures.map((feature) => feature.id));
+    return [
+      ...listedFeatures,
+      ...archived.archivedFeatures.filter((feature) => !seen.has(feature.id)),
+    ];
+  }, [archived.archivedFeatures, listedFeatures]);
+  const { sortedActiveFeatures, shownFeatures } = useSortedActiveFeatures(
+    activeFeatures,
+    filterMatch,
   );
-  const worktreeData = useMemo(() => {
-    const worktreeFeatureIds = new Set<number>();
-    const liveWorktreeFeatureIds = new Set<number>();
-    const worktreeByFeatureId = new Map<number, FeatureWorktreeInfo>();
-    for (const worktree of featureWorktrees) {
-      worktreeFeatureIds.add(worktree.feature_id);
-      worktreeByFeatureId.set(worktree.feature_id, worktree);
-      if (worktree.live) liveWorktreeFeatureIds.add(worktree.feature_id);
-    }
-    return { worktreeFeatureIds, liveWorktreeFeatureIds, worktreeByFeatureId };
-  }, [featureWorktrees]);
-  const activeForest = useMemo(
-    () => buildFeatureForest(activeFeatures.filter((feature) => !feature.is_pinned)),
-    [activeFeatures],
+  const worktreeData = useMemo(() => indexFeatureWorktrees(featureWorktrees), [featureWorktrees]);
+  const forest = useMemo(
+    () => buildFeatureForest(shownFeatures.filter((feature) => !feature.is_pinned)),
+    [shownFeatures],
   );
+  const { awake: activeForest, dormant } = useDormantSplit(forest, activeFeatureId, isFiltering);
+  const dormantFeatures = useMemo(() => dormant.map((node) => node.feature), [dormant]);
+  const orderedIds = useMemo(() => flattenForestIds(forest), [forest]);
   const rootNodeByFeatureId = useMemo(
-    () => new Map(activeForest.map((node) => [node.feature.id, node])),
-    [activeForest],
+    () => new Map(forest.map((node) => [node.feature.id, node])),
+    [forest],
   );
   const groupedFeatures = useMemo(
     () =>
@@ -97,6 +121,10 @@ function useProjectFeaturesData({ projectId, projectPath, activeFeatureId }: Pro
         projectPath,
       ),
     [activeForest, projectPath, worktreeData.worktreeByFeatureId],
+  );
+  const reorderGroups = useMemo(
+    () => projectReorderGroups(groupedFeatures, dormantFeatures, forest),
+    [dormantFeatures, forest, groupedFeatures],
   );
   const getLiveTitle = useCallback(
     (id: number): string | undefined =>
@@ -111,33 +139,82 @@ function useProjectFeaturesData({ projectId, projectPath, activeFeatureId }: Pro
   return {
     ...groupedFeatures,
     ...worktreeData,
-    activeFeature: features.find((feature) => feature.id === activeFeatureId),
-    activeFeatures,
-    archivedFeatures,
+    ...archived,
     browserCountsByFeatureId,
+    dormantFeatures,
+    downloadCountsByFeatureId,
     features,
     getLiveTitle,
     isAutoNaming,
     labelSuggestions,
+    orderedIds,
     portsByFeatureId,
+    reorderGroups,
     rootNodeByFeatureId,
     shellCountsByFeatureId,
+    shownFeatures,
+    sortedActiveFeatures,
   };
 }
 
 type ProjectFeaturesData = ReturnType<typeof useProjectFeaturesData>;
 
+function indexFeatureWorktrees(featureWorktrees: readonly FeatureWorktreeInfo[]) {
+  const worktreeFeatureIds = new Set<number>();
+  const liveWorktreeFeatureIds = new Set<number>();
+  const worktreeByFeatureId = new Map<number, FeatureWorktreeInfo>();
+  for (const worktree of featureWorktrees) {
+    worktreeFeatureIds.add(worktree.feature_id);
+    worktreeByFeatureId.set(worktree.feature_id, worktree);
+    if (worktree.live) liveWorktreeFeatureIds.add(worktree.feature_id);
+  }
+  return { worktreeFeatureIds, liveWorktreeFeatureIds, worktreeByFeatureId };
+}
+
+/** Active conversations in the sidebar's chosen sort order, plus the filter's matches. */
+function useSortedActiveFeatures(
+  activeFeatures: readonly Feature[],
+  filterMatch: ProjectFilterMatch | undefined,
+): { sortedActiveFeatures: readonly Feature[]; shownFeatures: readonly Feature[] } {
+  const sort = useSidebarOption("conversationSort");
+  const manualOrder = useManualConversationOrder();
+  const sortedActiveFeatures = useMemo(
+    () => sortConversations(activeFeatures, sort, manualOrder),
+    [activeFeatures, manualOrder, sort],
+  );
+  const shownFeatures = useMemo(
+    () =>
+      filterMatch
+        ? sortedActiveFeatures.filter((feature) => filterMatch.has(feature.id))
+        : sortedActiveFeatures,
+    [filterMatch, sortedActiveFeatures],
+  );
+  return useMemo(
+    () => ({ sortedActiveFeatures, shownFeatures }),
+    [shownFeatures, sortedActiveFeatures],
+  );
+}
+
 function useProjectFeatureLabels(data: ProjectFeaturesData) {
   const [editingFeatureId, setEditingFeatureId] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
-  const updateMutation = useUpdateFeatureLabel({
+  const { mutate: updateLabel, isPending: isSaving } = useUpdateFeatureLabel({
     mutation: {
       onSuccess: (_data, variables) => {
         setEditingFeatureId(null);
         setDraft("");
         invalidateFeatureQueries(variables.id, ["label"]);
       },
-      onError: (error) => toast.error(apiErrorMessage(error, "Failed to update feature label")),
+      onError: (error) =>
+        toast.error(
+          apiErrorMessage(
+            error,
+            translateUi(
+              "project.featuresController.labelUpdateFailed",
+              "Failed to update feature label",
+            ),
+          ),
+        ),
     },
   });
   const start = useCallback((feature: Feature): void => {
@@ -154,9 +231,9 @@ function useProjectFeatureLabels(data: ProjectFeaturesData) {
         setDraft("");
         return;
       }
-      updateMutation.mutate({ id: featureId, data: { label: normalized } });
+      updateLabel({ id: featureId, data: { label: normalized } });
     },
-    [data.features, draft, updateMutation],
+    [data.features, draft, updateLabel],
   );
   const shortcut = useCallback(
     (event: KeyboardEvent): void => {
@@ -169,129 +246,52 @@ function useProjectFeatureLabels(data: ProjectFeaturesData) {
   );
   useGlobalShortcutById("edit-label", shortcut, { enabled: data.activeFeature != null });
   return useMemo(
-    () => ({ cancel, draft, editingFeatureId, save, setDraft, start, updateMutation }),
-    [cancel, draft, editingFeatureId, save, start, updateMutation],
+    () => ({ cancel, draft, editingFeatureId, isSaving, save, setDraft, start }),
+    [cancel, draft, editingFeatureId, isSaving, save, start],
   );
 }
 
 function useProjectFeatureActions(props: ProjectFeaturesProps, data: ProjectFeaturesData) {
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const closeFeatureActivity = useCloseFeatureActivity();
-  const invalidateFeatures = useCallback(
-    () => void invalidateByUrlPrefix(queryClient, "/api/features"),
-    [queryClient],
-  );
-  const updateStatusMutation = useUpdateFeatureStatus({
-    mutation: {
-      onSuccess: (_data, variables) => {
-        if (
-          variables.id === props.activeFeatureId &&
-          variables.data.status === ARCHIVED_FEATURE_STATUS
-        ) {
-          archiveFeatureInCachedLists(queryClient, variables.id);
-          closeFeatureSession(variables.id);
-          navigateToFeatureOrHome(
-            navigate,
-            props.projectId,
-            adjacentFeature(data.activeFeatures, variables.id),
-          );
-        }
-        invalidateFeatures();
-      },
-      onError: (error) => toast.error(apiErrorMessage(error, "Failed to update feature status")),
-    },
+  const archiveFeature = useArchiveFeatureAction({
+    activeFeatureId: props.activeFeatureId,
+    activeFeatures: data.sortedActiveFeatures,
+    projectId: props.projectId,
   });
-  const deleteMutation = useDeleteFeature({
-    mutation: {
-      onSuccess: (_data, variables) => {
-        removeFeatureFromCachedLists(queryClient, variables.id);
-        closeFeatureSession(variables.id);
-        if (variables.id === props.activeFeatureId) {
-          navigateToFeatureOrHome(
-            navigate,
-            props.projectId,
-            adjacentFeature(data.activeFeatures, variables.id),
-          );
-        }
-        invalidateFeatures();
-      },
-    },
+  const mutations = useFeatureRowMutations({
+    activeFeatureId: props.activeFeatureId,
+    activeFeatures: data.sortedActiveFeatures,
+    projectId: props.projectId,
   });
-  const pinnedMutation = useUpdateFeaturePinned({
-    mutation: {
-      onSuccess: invalidateFeatures,
-      onError: (error) => toast.error(apiErrorMessage(error, "Failed to update pinned state")),
-    },
-  });
-  const updateStatus = useCallback(
-    (featureId: number, status: FeatureStatus): void =>
-      updateStatusMutation.mutate({ id: featureId, data: { status } }),
-    [updateStatusMutation],
-  );
+  // Read at click time: the row callbacks must keep their identity when the
+  // open conversation changes, or every memoized row re-renders on a switch.
+  const activeFeatureIdRef = useRef(props.activeFeatureId);
+  activeFeatureIdRef.current = props.activeFeatureId;
+  const { onSelectFeature, projectId, projectPath } = props;
   const navigateToFeature = useCallback(
-    (feature: Feature): void => {
-      props.onSelectFeature(feature.id);
-      const focusTab = getFocusedTabForFeature(props.activeFeatureId);
-      const search = {
-        cwd: props.projectPath,
-        featureId: feature.id,
-        projectId: props.projectId,
-        ...(focusTab ? { focusTab } : {}),
-      };
-      void navigate({
-        to: "/ws-session/$sessionId",
-        params: { sessionId: wsSessionIdFromFeature(feature.id) },
-        search,
+    (feature: Feature, options?: FeatureNavigateOptions): void => {
+      onSelectFeature(feature.id);
+      navigateToConversation(navigate, projectId, feature.id, {
+        focusTab: options?.focusTab ?? getFocusedTabForFeature(activeFeatureIdRef.current),
+        cwd: projectPath,
+        featureKnown: true,
       });
     },
-    [navigate, props],
+    [navigate, onSelectFeature, projectId, projectPath],
   );
-  return {
-    closeActivity: (featureId: number, shellCount: number, browserCount: number): void =>
-      closeFeatureActivity({ projectId: props.projectId, featureId, shellCount, browserCount }),
-    deleteFeature: (featureId: number): void => deleteMutation.mutate({ id: featureId }),
-    navigateToFeature,
-    togglePin: (featureId: number, pinned: boolean): void =>
-      pinnedMutation.mutate({ id: featureId, data: { pinned } }),
-    unarchive: (featureId: number): void => updateStatus(featureId, ACTIVE_FEATURE_STATUS),
-    updateStatus,
-  };
+  const closeActivity = useCallback(
+    (featureId: number, shellCount: number, browserCount: number, downloadCount: number): void =>
+      closeFeatureActivity({ projectId, featureId, shellCount, browserCount, downloadCount }),
+    [closeFeatureActivity, projectId],
+  );
+  return useMemo(
+    () => ({ ...mutations, closeActivity, navigateToFeature, archiveFeature }),
+    [archiveFeature, closeActivity, mutations, navigateToFeature],
+  );
 }
 
 type ProjectFeatureActions = ReturnType<typeof useProjectFeatureActions>;
-
-function useFeatureConfirmation(
-  confirmFeatureId: number | null,
-  data: ProjectFeaturesData,
-): {
-  action: ReturnType<typeof getPendingFeatureArchiveAction>;
-  cleanup: ReturnType<typeof getArchiveCleanupAvailability>;
-  feature: Feature | undefined;
-} {
-  const feature = data.features.find((candidate) => candidate.id === confirmFeatureId);
-  const isDelete = feature?.status === ARCHIVED_FEATURE_STATUS;
-  const emptyCheck = useIsFeatureEmpty(confirmFeatureId ?? 0, {
-    query: { enabled: confirmFeatureId != null && !isDelete, refetchOnMount: "always" },
-  });
-  const action = getPendingFeatureArchiveAction({
-    feature,
-    emptyResponse: emptyCheck.data,
-    isCheckingEmpty: emptyCheck.isLoading || emptyCheck.isFetching,
-    hasEmptyCheckError: emptyCheck.error != null,
-  });
-  useEffect(() => {
-    if (emptyCheck.error == null || confirmFeatureId == null || isDelete) return;
-    toast.error(apiErrorMessage(emptyCheck.error, "Failed to check whether session is empty"));
-  }, [confirmFeatureId, emptyCheck.error, isDelete]);
-  return {
-    action,
-    cleanup: getArchiveCleanupAvailability(
-      feature ? data.worktreeByFeatureId.get(feature.id) : null,
-    ),
-    feature,
-  };
-}
 
 function createFeatureRenderer(
   props: ProjectFeaturesProps,
@@ -299,13 +299,13 @@ function createFeatureRenderer(
   labels: ReturnType<typeof useProjectFeatureLabels>,
   actions: ProjectFeatureActions,
   setConfirmFeatureId: (featureId: number | null) => void,
-) {
-  return (feature: Feature, hierarchyControl?: ReactNode, hierarchyDepth = 0): ReactNode => (
+): RenderFeature {
+  return (feature, hierarchyControl, hierarchyDepth = 0, hiddenDescendantIds) => (
     <ProjectFeatureRow
       key={feature.id}
       feature={feature}
       projectId={props.projectId}
-      activeFeatureId={props.activeFeatureId}
+      isActive={props.activeFeatureId === feature.id}
       liveTitle={data.getLiveTitle(feature.id)}
       isAutoNaming={data.isAutoNaming(feature.id)}
       hasWorktree={data.worktreeFeatureIds.has(feature.id)}
@@ -313,11 +313,12 @@ function createFeatureRenderer(
       worktree={data.worktreeByFeatureId.get(feature.id)}
       shellCount={data.shellCountsByFeatureId.get(feature.id) ?? 0}
       browserCount={data.browserCountsByFeatureId[feature.id] ?? 0}
+      downloadCount={data.downloadCountsByFeatureId[feature.id] ?? 0}
       ports={data.portsByFeatureId.get(feature.id) ?? NO_PORTS}
       isEditingLabel={labels.editingFeatureId === feature.id}
       labelDraft={labels.editingFeatureId === feature.id ? labels.draft : ""}
       labelSuggestions={data.labelSuggestions}
-      isSavingLabel={labels.updateMutation.isPending && labels.editingFeatureId === feature.id}
+      isSavingLabel={labels.isSaving && labels.editingFeatureId === feature.id}
       onNavigate={actions.navigateToFeature}
       onStartLabelEdit={labels.start}
       onLabelDraftChange={labels.setDraft}
@@ -329,20 +330,22 @@ function createFeatureRenderer(
       onCloseActivity={actions.closeActivity}
       hierarchyControl={hierarchyControl}
       hierarchyDepth={hierarchyDepth}
+      hiddenDescendantIds={hiddenDescendantIds}
     />
   );
 }
 
 export function useProjectFeaturesController(props: ProjectFeaturesProps) {
-  const [showArchived, setShowArchived] = useState(false);
   const [confirmFeatureId, setConfirmFeatureId] = useState<number | null>(null);
   const data = useProjectFeaturesData(props);
+  const collapsedSubtrees = usePersistedIdSet(SIDEBAR_COLLAPSED_SUBTREES_KEY);
   const labels = useProjectFeatureLabels(data);
   const actions = useProjectFeatureActions(props, data);
-  const confirmation = useFeatureConfirmation(confirmFeatureId, data);
-  useEffect(() => {
-    if (data.activeFeature?.status === ARCHIVED_FEATURE_STATUS) setShowArchived(true);
-  }, [data.activeFeature?.status]);
+  const confirmation = useFeatureArchiveConfirmation(
+    confirmFeatureId,
+    data.features,
+    data.worktreeByFeatureId,
+  );
   const renderFeature = useMemo(
     () => createFeatureRenderer(props, data, labels, actions, setConfirmFeatureId),
     [actions, data, labels, props],
@@ -351,24 +354,39 @@ export function useProjectFeaturesController(props: ProjectFeaturesProps) {
     (feature: Feature): ReactNode => {
       const node = data.rootNodeByFeatureId.get(feature.id);
       return node ? (
-        <FeatureSubtree key={feature.id} node={node} renderFeature={renderFeature} />
+        <FeatureSubtree
+          key={feature.id}
+          node={node}
+          renderFeature={renderFeature}
+          collapsedIds={collapsedSubtrees.ids}
+          onSetCollapsed={collapsedSubtrees.setMember}
+        />
       ) : (
         renderFeature(feature)
       );
     },
-    [data.rootNodeByFeatureId, renderFeature],
+    [collapsedSubtrees, data.rootNodeByFeatureId, renderFeature],
   );
   return {
     actions,
+    orderedIds: data.orderedIds,
+    renderedActiveFeatureCount: data.shownFeatures.filter((feature) => !feature.is_pinned).length,
+    archivedCount: data.archivedCount,
+    archivedError: data.archivedError,
     archivedFeatures: data.archivedFeatures,
+    isArchivedLoading: data.isArchivedLoading,
+    refetchArchived: data.refetchArchived,
+    dormantFeatures: data.dormantFeatures,
     confirmFeatureId,
     confirmation,
     flatActiveFeatures: data.flatActiveFeatures,
+    rootNodeByFeatureId: data.rootNodeByFeatureId,
     renderFeature,
     renderSubtree,
+    reorderGroups: data.reorderGroups,
     setConfirmFeatureId,
-    setShowArchived,
-    showArchived,
+    showArchived: data.showArchived,
+    toggleArchived: data.toggleArchived,
     worktreeGroups: data.worktreeGroups,
   };
 }

@@ -1,3 +1,4 @@
+import { executeBrowserScript } from "./browser-document-security";
 import type { WebContents } from "electron";
 import { elementContextScript } from "./browser-element-context-script";
 import { domSnapshotScript, flashHighlightScript } from "./browser-dom-script";
@@ -48,8 +49,16 @@ async function cdp(
   return dbg.sendCommand(method, params);
 }
 
-export async function captureScreenshot(wc: WebContents, clip?: BrowserBounds): Promise<string> {
-  const result = await cdp(wc, "Page.captureScreenshot", captureScreenshotParams(clip));
+export async function captureScreenshot(
+  wc: WebContents,
+  clip?: BrowserBounds,
+  coordinateScale = 1,
+): Promise<string> {
+  const result = await cdp(
+    wc,
+    "Page.captureScreenshot",
+    captureScreenshotParams(clip, coordinateScale),
+  );
   if (isRecord(result) && typeof result.data === "string") return result.data;
   throw new Error("Browser screenshot did not return image data.");
 }
@@ -62,7 +71,15 @@ export async function captureScreenshot(wc: WebContents, clip?: BrowserBounds): 
  * a debugger. Returns base64 PNG to match `captureScreenshot`.
  */
 export async function capturePageImage(wc: WebContents): Promise<string> {
-  const image = await wc.capturePage();
+  const image = await wc.capturePage().catch((error: unknown) => {
+    // Electron rejects with this exact message before a new tab has produced
+    // its first composited frame. Overlay previews are optional, so treat that
+    // transient state like the empty NativeImage returned for a blank tab.
+    const message = error instanceof Error ? error.message : error;
+    if (message === "Current display surface not available for capture") return null;
+    throw error;
+  });
+  if (!image) return "";
   // A freshly-created or blank tab has nothing composited yet; return "" so the
   // caller shows no preview rather than a broken/empty image.
   return image.isEmpty() ? "" : image.toPNG().toString("base64");
@@ -73,7 +90,7 @@ export async function captureDomSnapshot(
   selector?: string,
   maxLength: number = DEFAULT_DOM_MAX_LENGTH,
 ): Promise<BrowserDomSnapshot> {
-  const result = await wc.executeJavaScript(domSnapshotScript(selector, maxLength), true);
+  const result = await executeBrowserScript(wc, domSnapshotScript(selector, maxLength));
   return expectScriptResult<BrowserDomSnapshot>(
     result,
     (r) => typeof r.found === "boolean",
@@ -86,7 +103,7 @@ export async function captureDomOutline(
   selector?: string,
   maxLength: number = DEFAULT_OUTLINE_MAX_LENGTH,
 ): Promise<BrowserDomOutline> {
-  const result = await wc.executeJavaScript(domOutlineScript(selector, maxLength), true);
+  const result = await executeBrowserScript(wc, domOutlineScript(selector, maxLength));
   return expectScriptResult<BrowserDomOutline>(
     result,
     (r) => typeof r.found === "boolean",
@@ -100,8 +117,9 @@ export async function captureDomOutline(
 export async function captureRegionScreenshot(
   wc: WebContents,
   clip: BrowserBounds,
+  coordinateScale = 1,
 ): Promise<string> {
-  const data = await captureScreenshot(wc, clip);
+  const data = await captureScreenshot(wc, clip, coordinateScale);
   await flashHighlight(wc, clip);
   return data;
 }
@@ -111,7 +129,7 @@ export async function flashHighlight(wc: WebContents, bounds: BrowserBounds): Pr
   // failure (e.g. the tab navigated mid-capture) must not break the snapshot or
   // screenshot, so report it to the console instead of throwing.
   try {
-    await wc.executeJavaScript(flashHighlightScript(bounds), true);
+    await executeBrowserScript(wc, flashHighlightScript(bounds));
   } catch (error) {
     console.warn("Browser highlight overlay failed:", error);
   }
@@ -119,7 +137,7 @@ export async function flashHighlight(wc: WebContents, bounds: BrowserBounds): Pr
 
 export async function evaluateInPage(wc: WebContents, script: string): Promise<BrowserEvalResult> {
   try {
-    const result = await wc.executeJavaScript(script, true);
+    const result = await executeBrowserScript(wc, script);
     return { ok: true, result };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -131,9 +149,18 @@ export async function captureElementContext(
   meta: { tabId: string; url: string; title: string; capturedAt: string },
   diagnostics: BrowserElementContext["diagnostics"],
   anchorId: string | null,
+  screenshotCoordinateScale: () => number = () => 1,
+  authorize: () => void = () => undefined,
 ): Promise<BrowserElementContext> {
-  const context = await wc.executeJavaScript(elementContextScript(anchorId), true);
+  authorize();
+  const context = await executeBrowserScript(wc, elementContextScript(anchorId));
+  authorize();
   if (!isElementPayload(context)) throw new Error("Browser element context capture failed.");
-  const screenshotPngBase64 = await captureScreenshot(wc, context.boundingBox);
+  const screenshotPngBase64 = await captureScreenshot(
+    wc,
+    context.boundingBox,
+    screenshotCoordinateScale(),
+  );
+  authorize();
   return { ...meta, screenshotPngBase64, element: context, diagnostics };
 }

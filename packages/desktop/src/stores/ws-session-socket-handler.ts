@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * Socket `onMessage` dispatch for a session connection — the streaming hot path.
  *
@@ -11,21 +12,41 @@ import { type WsEnvelope, parseEnvelope } from "@/lib/ws-envelope";
 import { apiErrorMessage } from "@/lib/api-errors";
 import { handleEnvelope } from "./ws-envelope-handler";
 import type { StoreAccessors } from "./ws-envelope-handler";
-import { appendErrorBlockPatch, makeErrorBlock } from "./ws-session-store-helpers";
+import { appendClientTranscriptErrorPatch, makeErrorBlock } from "./ws-session-store-helpers";
 import { updateSession } from "./ws-session-types";
 import { blocksPatchWithDerived } from "./ws-message-processing";
 import { bufferStreamDelta, flushStreamDeltas } from "./ws-delta-coalescer";
 import { SESSION_ACTION } from "./ws-session-action-names";
+import { parseErrorPayload } from "./ws-envelope-payload";
 
 /** Only `session.message` deltas are coalesced; everything else applies eagerly. */
 function isStreamDeltaEnvelope(envelope: WsEnvelope): boolean {
   return envelope.domain === "session" && envelope.action === SESSION_ACTION.message;
 }
 
+/** Cheap envelope checks first: this runs for every non-delta frame. */
+function isInitRefusal(ctx: StoreAccessors, sessionId: string, envelope: WsEnvelope): boolean {
+  if (envelope.domain !== "session" || envelope.action !== SESSION_ACTION.error) return false;
+  return envelope.ref != null && envelope.ref === ctx.get().sessions[sessionId]?.initRequestId;
+}
+
+function initRefusalMessage(payload: unknown): string {
+  const message = parseErrorPayload(payload)?.message;
+  return message
+    ? translateUi(
+        "conversation.connection.startFailedDetail",
+        "The session could not start: {{message}}",
+        { message },
+      )
+    : translateUi("conversation.connection.startFailed", "The session could not start.");
+}
+
 export interface SocketHandlerDeps {
   ctx: StoreAccessors;
   /** Replays queued init-time envelopes once `session.initialized` lands. */
   flushQueuedInitActions: (sessionId: string) => void;
+  /** Drops the init queue once the backend refuses `session.init`. */
+  failQueuedInit: (sessionId: string, message: string) => void;
 }
 
 /**
@@ -54,11 +75,7 @@ export function handleSocketMessage(
       updateSession(
         ctx.get(),
         sessionId,
-        appendErrorBlockPatch(
-          session,
-          "A streamed update from the agent was unreadable and could not be displayed. The transcript above may be incomplete.",
-          { code: "UNPARSEABLE_ENVELOPE" },
-        ),
+        appendClientTranscriptErrorPatch(session, "UNPARSEABLE_ENVELOPE"),
       ),
     );
     return;
@@ -73,15 +90,19 @@ export function handleSocketMessage(
   flushStreamDeltas(ctx, sessionId);
   try {
     handleEnvelope(ctx, sessionId, envelope);
-    if (envelope.domain === "session" && envelope.action === "initialized") {
+    if (envelope.domain === "session" && envelope.action === SESSION_ACTION.initialized) {
       deps.flushQueuedInitActions(sessionId);
+    } else if (isInitRefusal(ctx, sessionId, envelope)) {
+      deps.failQueuedInit(sessionId, initRefusalMessage(envelope.payload));
     }
   } catch (err) {
     console.error("[ws-session] handleEnvelope error:", err);
     const session = ctx.getSession(sessionId);
     const errorBlock = makeErrorBlock(
       session,
-      `Internal error: ${apiErrorMessage(err, "unknown")}`,
+      translateUi("conversation.stream.internalError", "Internal error: {{detail}}", {
+        detail: apiErrorMessage(err, translateUi("common.unknown", "unknown")),
+      }),
     );
     ctx.set(
       updateSession(

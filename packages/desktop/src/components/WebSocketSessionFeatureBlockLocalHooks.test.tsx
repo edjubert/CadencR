@@ -5,14 +5,24 @@ import type { useSessionRefs } from "./WebSocketSessionFeatureBlockHooks";
 
 const mocks = vi.hoisted(() => ({
   activateFeatureTab: vi.fn(),
+  requestAutoReveal: vi.fn(),
+  open: vi.fn(),
+  kind: "codemirror",
+  preview: vi.fn(),
 }));
 
-vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
+vi.mock("@/lib/auto-layout/auto-layout-controller", () => ({
+  requestAutoReveal: mocks.requestAutoReveal,
+}));
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), loading: vi.fn(), dismiss: vi.fn() } }));
 vi.mock("@/stores/feature-layout-store", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/stores/feature-layout-store")>();
   return { ...original, activateFeatureTab: mocks.activateFeatureTab };
 });
-
+vi.mock("@/hooks/useEditorBackend", () => ({ useEditorBackend: () => ({ kind: mocks.kind }) }));
+vi.mock("@/hooks/useOpenEditorFile", () => ({ useOpenEditorFile: () => mocks.open }));
+vi.mock("@/lib/open-document-preview", () => ({ openDocumentPreview: mocks.preview }));
 import { useOpenDiffFileInEditor } from "./WebSocketSessionFeatureBlockLocalHooks";
 
 const featureId = 45;
@@ -21,37 +31,72 @@ const refs = {
 } as unknown as ReturnType<typeof useSessionRefs>;
 
 function open() {
-  return renderHook(() =>
-    useOpenDiffFileInEditor({ featureId, layoutFeatureId: featureId, rootPath: "/repo", refs }),
+  return renderHook(
+    () =>
+      useOpenDiffFileInEditor({ featureId, layoutFeatureId: featureId, rootPath: "/repo", refs })
+        .openInPlace,
   );
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.kind = "codemirror";
+  mocks.open.mockImplementation(
+    (_path: string, _line?: number, _column?: number, reveal?: () => void) => reveal?.(),
+  );
   useEditorStore.setState({ features: {} });
 });
-
-describe("useOpenDiffFileInEditor", () => {
-  it("opens a repo-relative file as an ordinary tab and reveals the editor", () => {
+describe("diff file navigation", () => {
+  it("sends relative paths and exact positions through the selected editor", () => {
     const { result } = open();
-    act(() => result.current("/repo/src/conflict.ts", 4));
-
-    const tab = useEditorStore.getState().features[featureId].panes.main.tabs[0];
-    expect(tab).toMatchObject({ filePath: "src/conflict.ts", pendingGoToLine: 4 });
-    // Resolver mode is derived directly from backend-confirmed Git status,
-    // never stored by the open call itself.
+    act(() => result.current("/repo/src/main.ts", 42, 7));
+    expect(mocks.open).toHaveBeenCalledWith("src/main.ts", 42, 7, expect.any(Function));
     expect(mocks.activateFeatureTab).toHaveBeenCalledWith(featureId, "editor");
   });
+  it("keeps binary document preview for external editors", () => {
+    mocks.kind = "plugin";
+    const { result } = open();
+    act(() => result.current("/repo/docs/report.pdf"));
+    expect(mocks.preview).toHaveBeenCalledWith(
+      expect.objectContaining({ filePath: "docs/report.pdf" }),
+    );
+    expect(mocks.open).not.toHaveBeenCalled();
+  });
+});
 
-  it("focuses an already-open file instead of duplicating the tab", () => {
+describe("useOpenDiffFileInEditor beside the agent", () => {
+  function openBesideAgent(outcome: string) {
+    mocks.requestAutoReveal.mockReturnValue(outcome);
     const store = useEditorStore.getState();
     store.initFeature(featureId);
-    store.openFile(featureId, "main", "src/conflict.ts");
-    const { result } = open();
-    act(() => result.current("/repo/src/conflict.ts", 9));
+    return renderHook(
+      () =>
+        useOpenDiffFileInEditor({ featureId, layoutFeatureId: featureId, rootPath: "/repo", refs })
+          .openBesideAgent,
+    );
+  }
 
-    const tabs = useEditorStore.getState().features[featureId].panes.main.tabs;
-    expect(tabs.map((tab) => tab.filePath)).toEqual(["src/conflict.ts"]);
-    expect(tabs[0].pendingGoToLine).toBe(9);
+  it("splits the editor in and tucks its tree away", () => {
+    const { result } = openBesideAgent("split");
+    act(() => result.current("/repo/src/a.ts", 3));
+    expect(mocks.requestAutoReveal).toHaveBeenCalledWith(featureId, "editor", "user-link");
+    expect(mocks.activateFeatureTab).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().features[featureId]).toMatchObject({
+      sidebarVisible: false,
+      sidebarAutoHidden: true,
+    });
+  });
+
+  it("leaves a tree the user reopened alone once the editor is already showing", () => {
+    const { result } = openBesideAgent("noop");
+    act(() => result.current("/repo/src/a.ts"));
+    expect(useEditorStore.getState().features[featureId].sidebarVisible).toBe(true);
+  });
+
+  it("switches tabs in place when auto layout declines", () => {
+    const { result } = openBesideAgent("declined");
+    act(() => result.current("/repo/src/a.ts"));
+    expect(mocks.activateFeatureTab).toHaveBeenCalledWith(featureId, "editor");
+    expect(useEditorStore.getState().features[featureId].sidebarVisible).toBe(true);
   });
 });

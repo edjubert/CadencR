@@ -1,3 +1,9 @@
+@import "./sidebar-rows.css";
+@import "./sidebar-row-height.css";
+@import "./sidebar-row-colors.css";
+@import "./sidebar-phone.css";
+@import "./mobile-status-bar.css";
+@import "./app-viewport.css";
 @import "tailwindcss";
 @import "tw-animate-css";
 /*
@@ -9,24 +15,57 @@
 @source "../../../node_modules/streamdown/dist";
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/figtree";
+@import "@fontsource-variable/noto-sans-jp";
 @import "./theme.css";
 @import "./theme-cadencr.css";
 @import "./theme-chrome.css";
 @import "./theme-cadencr-material.css";
 @import "./theme-frost.css";
 @import "./theme-square.css";
+@import "./toast.css";
 @import "./pierre-tree.css";
 @import "./agent-stream-perf.css";
+@import "./auto-layout.css";
+@import "./marketplace.css";
+@import "./marketplace-media.css";
+@import "./unified-agents.css";
+@import "./command-palette.css";
+@import "./composer.css";
+@import "./feature-panes.css";
+@import "./command-palette-panels.css";
+@import "./touch-shell.css";
+@import "./phone-tab-bar.css";
+@import "./phone-side-strip.css";
 
 /* Reveal-on-hover only where hover actually exists. On touch devices (no hover)
  * `can-hover:` rules never apply, so hover-gated affordances stay fully visible
  * instead of being permanently invisible. */
 @custom-variant can-hover (@media (hover: hover));
 
+/* The app layout, from `<html data-shell>` (`lib/form-factor.ts`, the same
+ * answer as `useIsMobile()`): `phone:` styles the phone layout — any window up
+ * to 767px, and touch screens up to 1023px (phones on their side, foldables,
+ * tablets in portrait) — and `desktop:` the desktop layout. Use them, not
+ * `md:`, when a rule means "phone layout vs desktop layout": a phone on its
+ * side is wider than `md` but still gets the phone layout. `desktop:` also
+ * holds before the attribute is written. */
+@custom-variant phone (&:where([data-shell="phone"] *));
+@custom-variant desktop (&:where(:root:not([data-shell="phone"]) *));
+/* The phone layout on a short screen (a phone on its side, 499px tall or less),
+ * the bottom tab bar's breakpoint: content that stacks in portrait goes in a
+ * row so it fits without scrolling. */
+@custom-variant phone-short {
+  &:where([data-shell="phone"] *) {
+    @media (max-height: 499px) {
+      @slot;
+    }
+  }
+}
+
 @theme inline {
   --font-sans:
     "Inter Variable", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-    Roboto, "Helvetica Neue", Arial, sans-serif;
+    Roboto, "Helvetica Neue", Arial, "Noto Sans JP Variable", sans-serif;
   /* Brand wordmark face (the "CADENCR" logotype). See DESIGN.md › Typography ›
    * families.brand. Used at weight 800. */
   --font-brand: "Figtree Variable", var(--font-sans);
@@ -81,16 +120,39 @@
 @theme {
   --font-mono:
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New",
-    monospace;
+    monospace, "Noto Sans JP Variable";
 }
 
 :root {
   --scrollbar-thumb: color-mix(in oklab, var(--foreground) 34%, transparent);
   --scrollbar-thumb-hover: color-mix(in oklab, var(--foreground) 48%, transparent);
+  --app-window-controls-safe-area: 0px;
   /* Shared code font-size for the editor and git-diff buffers so they match
    * (DESIGN.md specs both at 11.5px). rem (not px) so it scales with the mobile
    * UI-zoom, which scales the root font-size. 0.71875rem = 11.5px at 16px root. */
   --code-font-size: 0.71875rem;
+}
+
+:root[data-window-controls="linux"] {
+  --app-window-controls-safe-area: 148px;
+}
+
+/* Every draggable page header runs under the app-owned window controls, so it
+ * reserves their width; other top-right rows opt in with the data attribute. */
+:root[data-window-controls="linux"] [data-window-control-safe],
+:root[data-window-controls="linux"] header.titlebar-drag {
+  padding-right: calc(var(--app-window-controls-safe-area) + 12px);
+}
+
+[data-app-window-controls],
+[data-app-window-control-button] {
+  -webkit-app-region: no-drag;
+}
+
+[data-app-window-controls] {
+  z-index: 10000;
+  width: var(--app-window-controls-safe-area);
+  pointer-events: auto;
 }
 
 /*
@@ -105,55 +167,23 @@ html {
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
-/*
- * `--app-vh` is the height the app shell fills. `100dvh` (the dynamic viewport)
- * is right in a mobile browser, where it tracks the show/hide of the URL bar.
- * But an iOS "Add to Home Screen" standalone app reports `dvh`/`%`/`fixed` as
- * the screen height MINUS the status-bar inset, anchored to the top — leaving a
- * dead strip at the bottom. There, only `lvh` spans the full screen, so
- * `main.tsx` adds `.is-standalone` and we switch the unit. One variable feeds
- * the whole chain (root elements + shell + drawer) so nothing clips.
- *
- * Mobile UI zoom (see `useZoom`) scales the root font-size rather than using CSS
- * `zoom`: it resizes rem-based text without touching these viewport units, so the
- * shell never under/overflows the screen the way a `zoom`-scaled box would.
- */
-html {
-  --app-vh: 100dvh;
-}
-html.is-standalone {
-  --app-vh: 100lvh;
-}
-
-/*
- * Lock the document to the viewport so the app never page-scrolls — scrolling
- * belongs to the inner surfaces (agent stream, terminal, diff, editor). On
- * mobile this is what keeps the feature header and prompt bar pinned while only
- * the active tab's content scrolls. `overscroll-behavior: none` also kills the
- * iOS rubber-band bounce that would otherwise reveal a blank strip.
- */
-html,
-body,
-#root {
-  height: var(--app-vh);
-  overflow: hidden;
-  overscroll-behavior: none;
-}
-
 /* Programmatic app-sidebar collapse/expand updates both panel flex weights.
  * Animate those weights as a pair, but not during pointer drags or while the
  * resize handle has keyboard focus, so manual resizing tracks every input.
- * The global `data-animations="off"` rule makes this instant when fluid
- * animations are disabled. */
+ * A pop pane sliding in or out of its split (`usePopPanel`) gets the same
+ * animation, set only for the slide; keep the duration in sync with
+ * `POP_MOTION_MS`. The global `data-animations="off"` rule makes both instant
+ * when fluid animations are disabled. */
 [data-app-shell-resize="fluid"]:not(:has(> [data-app-shell-handle]:focus-visible))
-  > [data-slot="resizable-panel"] {
+  > [data-slot="resizable-panel"],
+[data-pop-motion] > [data-slot="resizable-panel"] {
   transition: flex-grow 220ms var(--ease-fluid);
 }
 
-/* The collapsed titlebar chrome stays mounted so its actions and brand can
- * animate in both directions. Its hidden negative margin cancels the parent
- * header's 12px flex gap; `interpolate-size` lets Chromium transition between
- * zero and the lockup's intrinsic width. */
+/* The collapsed titlebar chrome stays mounted so it can animate in both
+ * directions. Its hidden negative margin cancels the parent header's 12px flex
+ * gap; `interpolate-size` lets Chromium transition between zero and the
+ * chrome's intrinsic width. */
 [data-sidebar-collapsed-chrome] {
   display: flex;
   width: 0;
@@ -214,8 +244,9 @@ body,
  * call consumes the AppKit event before the native window menu code can
  * run, which is what stops the crash.
  *
- * The carve-out below also marks common interactive children `no-drag`
- * so their click and right-click keep working inside drag regions.
+ * The carve-out further down marks interactive children and every floating
+ * layer (toasts, menus, popovers, dialogs) `no-drag` so their click and
+ * right-click keep working over drag regions.
  */
 @utility titlebar-drag {
   -webkit-app-region: drag;
@@ -223,6 +254,26 @@ body,
 
 @utility titlebar-no-drag {
   -webkit-app-region: no-drag;
+}
+
+/* A touch target of at least 44×44px around a compact control, without moving
+ * the layout or the paint (DESIGN.md "Hit areas on phone"): an invisible
+ * `::after` centred on the control, as tall and wide as it or 44px, whichever
+ * is more. Fills and hover washes stay at the control's own size. A side can
+ * be pinned with `--hit-top` / `--hit-bottom` / `--hit-left` / `--hit-right`
+ * (an inset: `0px` on one side and `min(0px, calc(100% - 44px))` on the
+ * other grows the target away from that side only). Positions the control (`relative`); an ancestor with
+ * `overflow: hidden` clips the target. Use it as `phone:hit-area`. */
+@utility hit-area {
+  position: relative;
+  &::after {
+    content: "";
+    position: absolute;
+    top: var(--hit-top, min(0px, calc(50% - 22px)));
+    right: var(--hit-right, min(0px, calc(50% - 22px)));
+    bottom: var(--hit-bottom, min(0px, calc(50% - 22px)));
+    left: var(--hit-left, min(0px, calc(50% - 22px)));
+  }
 }
 
 /* Active unified-agent card. The shadow needs `overflow: visible` on the
@@ -259,9 +310,9 @@ body,
 
 /* One-shot confirmation when a referenced (or picker) reuse selection lands on
  * the MetaBar worktree chip. Outline isn't clipped by the chip's overflow. */
-@keyframes worktree-reuse-flash {
+@keyframes outline-flash {
   0% {
-    outline-color: color-mix(in oklab, var(--chip-worktree-fg) 70%, transparent);
+    outline-color: var(--flash-color);
   }
   100% {
     outline-color: transparent;
@@ -269,14 +320,70 @@ body,
 }
 
 @utility worktree-reuse-flash {
+  --flash-color: color-mix(in oklab, var(--chip-worktree-fg) 70%, transparent);
   outline: 2px solid transparent;
   outline-offset: 1px;
-  animation: worktree-reuse-flash 420ms ease-out 1;
+  animation: outline-flash 420ms ease-out 1;
 }
 
 html[data-animations="off"] .worktree-reuse-flash {
   animation-name: none;
   outline: none;
+}
+
+/* The prompt the message navigator just scrolled to: one soft primary halo so
+ * the eye lands on it. Same outline-fade keyframes as the worktree flash. */
+@utility user-message-arrival-flash {
+  --flash-color: color-mix(in oklab, var(--primary) 65%, transparent);
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  animation: outline-flash 900ms ease-out 1;
+}
+
+html[data-animations="off"] .user-message-arrival-flash {
+  animation-name: none;
+  outline: none;
+}
+
+/* The settings group a search result or deep link landed on
+ * (`reveal-settings-anchor.ts`): one primary outline around its name and card
+ * that fades out, so the eye finds the setting, not just the scrolled page.
+ * With motion off the outline holds still until the attribute is removed. */
+[data-settings-flash] {
+  --flash-color: color-mix(in oklab, var(--primary) 60%, transparent);
+  border-radius: calc(var(--radius) + 6px);
+  outline: 1.5px solid transparent;
+  outline-offset: 6px;
+  animation: outline-flash 1.6s cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+html[data-animations="off"] [data-settings-flash] {
+  animation-name: none;
+  outline-color: var(--flash-color);
+}
+
+/* A far message-navigator jump: Virtuoso reaches an unmeasured row through a
+ * few estimate corrections, so the list hides (instantly) while the jump
+ * settles and fades back in on landing. */
+[data-testid="agent-stream-scroller"] [data-testid="virtuoso-item-list"] {
+  transition: opacity 140ms var(--ease-fluid);
+}
+
+[data-testid="agent-stream-scroller"][data-nav-jumping] [data-testid="virtuoso-item-list"] {
+  opacity: 0;
+  transition-duration: 0ms;
+}
+
+/* Every row keeps its margins inside its box. Virtuoso sizes a row by that box,
+ * so a margin collapsing out of it (a tool card's `my-1`) is space its
+ * size table never sees: index scrolls land short of the bottom, and a row
+ * mounting or unmounting at the edge of the rendered range changes the
+ * transcript's height, which moves the range back — a scroll/mount loop that
+ * ran every frame. The tail preview's rows (`TranscriptTailPreview`) follow the
+ * same rule, so a row takes the same height in both. */
+[data-testid="agent-stream-scroller"] [data-testid="virtuoso-item-list"] > [data-index],
+[data-testid="agent-stream-tail-preview"] [data-tail-row] {
+  display: flow-root;
 }
 
 /* Sidebar pull/merge-request chip whose checks are still running: a breathing
@@ -313,6 +420,15 @@ html[data-animations="off"] .worktree-reuse-flash {
   }
 }
 
+/* Beside the title (uniform rows, or fixed rows without a preview), a chip
+ * that doesn't fit wraps onto the
+ * fold's clipped second line, 24px down; a halo bleeding 9px out of it would
+ * glow under the title from a chip nobody can see. The fold breathes the halo
+ * inside the chip's own box instead, so the clip hides it with the chip. */
+[data-feature-title-fold] .pr-chip-checks-running::after {
+  box-shadow: inset 0 0 5px 0 color-mix(in oklab, var(--acc-orange) 60%, transparent);
+}
+
 /* Motion off: drop the halo entirely rather than letting the global
  * `animation-duration: 0.001ms` kill-switch freeze it on a random frame. The
  * chip's orange tone already says "checks running" without any motion. */
@@ -332,76 +448,43 @@ html[data-animations="off"] .pr-chip-checks-running::after {
   filter: invert(1);
 }
 
-/* Fill a mono provider silhouette with currentColor (working blue, waiting
- * amber/primary). Mask uses the asset's alpha so we never swap in the color
- * logo just to show status. */
+/* Quiet mono identity, optically normalized using the bundled alpha bounds. */
 @utility provider-mark-tint {
   background-color: currentColor;
   -webkit-mask-image: var(--provider-mark);
   mask-image: var(--provider-mark);
-  -webkit-mask-size: contain;
-  mask-size: contain;
+  -webkit-mask-size: var(--provider-mark-size, contain);
+  mask-size: var(--provider-mark-size, contain);
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
   -webkit-mask-position: center;
   mask-position: center;
 }
 
+/*
+ * Electron builds the window's drag area from each element's OWN box, in
+ * document order: `drag` boxes are added, `no-drag` boxes are cut out. The
+ * property is not inherited and stacking is ignored, so a box only escapes a
+ * drag band by declaring `no-drag` itself. Floating layers (portals on
+ * <body>, toasts, in-place dialogs/menus) paint over the bands without being
+ * inside them, so they opt out here; otherwise their clicks drag the window.
+ */
 .titlebar-drag button,
 .titlebar-drag input,
 .titlebar-drag a,
 .titlebar-drag textarea,
 .titlebar-drag select,
 .titlebar-drag [role="button"],
-.titlebar-drag [role="dialog"],
-.titlebar-drag [role="alertdialog"],
-.titlebar-drag [role="menu"],
-.titlebar-drag [role="listbox"],
-.titlebar-drag [role="tooltip"],
-.titlebar-drag [data-slot="context-menu-trigger"] {
+.titlebar-drag [data-slot="context-menu-trigger"],
+body > :not(#root),
+body > :not(#root) > *,
+[data-sonner-toast],
+[role="dialog"],
+[role="alertdialog"],
+[role="menu"],
+[role="listbox"],
+[role="tooltip"] {
   -webkit-app-region: no-drag;
-}
-
-/* ─── Touch / mobile affordances ──────────────────────────────────────────
- * Hover-reveal controls (collapse buttons, copy chips, tab close, row actions)
- * use `opacity-0` + a `*hover:opacity-100` utility. Touch devices have no hover
- * state, so these stay invisible and unreachable. Force every hover-revealed
- * opacity affordance fully visible on touch pointers or phone-sized viewports.
- * The `hover` + `:opacity-100` pair matches `hover:`, `group-hover:` and named
- * `group-hover/x:` variants while excluding state-driven `data-[…]:opacity-100`. */
-@media (hover: none), (max-width: 767px) {
-  [class*="hover"][class*=":opacity-100"] {
-    opacity: 1 !important;
-  }
-}
-
-/*
- * iOS Safari auto-zooms the page when you focus an editable whose font-size is
- * below 16px — that's what made the keyboard "zoom horizontally to the left of
- * the prompt". Force every focusable editable (the Lexical prompt is a
- * `contenteditable`, hence the explicit selector) to at least 16px on phones so
- * focus never triggers the zoom. `max(16px, 1rem)` keeps that floor while still
- * letting editables grow with the mobile UI-zoom (which scales the root
- * font-size). Checkbox/radio/range inputs are excluded — they have no text and
- * the rule would distort their sizing.
- *
- * `!important` is required: bare element/attribute selectors lose to Tailwind
- * font-size utilities (`.text-sm`, `.text-xs`) on the element, so without it an
- * editable like the diff "add comment" textarea stays sub-16px and iOS still
- * zooms on focus.
- *
- * `.cm-content` is excluded: CodeMirror's editor buffer is a `contenteditable`,
- * but it's a read-only code-review surface, not a text-entry field — forcing it
- * to 16px blows the code font up far past its 13px theme size. It keeps its own
- * size (and scales with the mobile UI-zoom via the editor theme).
- */
-@media (max-width: 767px) {
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-  textarea,
-  select,
-  [contenteditable="true"]:not(.cm-content) {
-    font-size: max(16px, 1rem) !important;
-  }
 }
 
 /*

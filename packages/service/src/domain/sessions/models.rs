@@ -48,12 +48,14 @@ pub struct AgentSessionRow {
     pub context_window: Option<i64>,
     pub was_compacted: i64,
     pub draft_prompt: Option<String>,
+    pub message_revision: i64,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
 pub struct ConversationReferenceCandidate {
     pub feature_id: i64,
     pub feature_title: String,
+    pub project_id: i64,
     pub project_name: String,
     pub feature_status: FeatureStatus,
 }
@@ -75,7 +77,7 @@ pub struct AgentMessageRow {
     pub origin: Option<AgentMessageOrigin>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMessageOrigin {
     pub origin_kind: String,
@@ -87,7 +89,7 @@ pub struct AgentMessageOrigin {
     pub created_at: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, Clone, ToSchema)]
 pub struct AgentBlock {
     pub id: String,
     #[serde(rename = "messageUuid", skip_serializing_if = "Option::is_none")]
@@ -120,14 +122,49 @@ pub struct AgentBlock {
     pub created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// When true, `content` was tail-truncated server-side. Currently applied
-    /// to Bash blocks (both `tool_call` and `tool_result`) whose aggregated
-    /// output exceeds the configured line or byte cap. The full payload is
-    /// reachable via `GET /api/sessions/messages/{id}/full`.
+    /// When true, `content` is a bounded server-side preview of oversized
+    /// persisted content. The complete payload is reachable via
+    /// `GET /api/sessions/messages/{id}/full`.
     #[serde(rename = "truncatedContent", skip_serializing_if = "Option::is_none")]
     pub truncated_content: Option<bool>,
+    /// UTF-8 size of the complete persisted content when `content` is a
+    /// bounded preview of it, so the client can say what loading it costs.
+    #[serde(rename = "fullContentBytes", skip_serializing_if = "Option::is_none")]
+    pub full_content_bytes: Option<u64>,
+    /// The greatest message id joined into this block (consecutive text or
+    /// thinking rows become one block), when it holds more than its own row.
+    /// Server-side only: a page cut by size resumes past it.
+    #[serde(skip)]
+    pub last_message_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<AgentMessageOrigin>,
+}
+
+impl AgentBlock {
+    /// A transcript row Cadencr writes itself (a turn's closing line, a model
+    /// switch), as both history and its live event deliver it.
+    pub fn system(id: String, type_: &str, content: String, created_at: Option<String>) -> Self {
+        Self {
+            id,
+            message_uuid: None,
+            prompt_delivery_state: None,
+            type_: type_.to_string(),
+            content,
+            tool_name: None,
+            tool_args: None,
+            is_error: None,
+            tool_use_id: None,
+            parent_tool_use_id: None,
+            child_blocks: None,
+            source_tool_name: None,
+            created_at,
+            model: None,
+            truncated_content: None,
+            full_content_bytes: None,
+            last_message_id: None,
+            origin: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -144,10 +181,24 @@ pub struct SessionState {
     pub blocks: Vec<AgentBlock>,
     #[serde(rename = "maxMessageId")]
     pub max_message_id: i64,
+    #[serde(rename = "maxContentRevision")]
+    pub max_content_revision: Option<i64>,
+    #[serde(rename = "hasMoreContentRevisions")]
+    pub has_more_content_revisions: Option<bool>,
+    #[serde(
+        rename = "hasMoreIncrementalMessages",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub has_more_incremental_messages: Option<bool>,
     #[serde(rename = "isIncremental")]
     pub is_incremental: bool,
     #[serde(rename = "toolCallUpdates", skip_serializing_if = "Option::is_none")]
     pub tool_call_updates: Option<HashMap<String, String>>,
+    #[serde(
+        rename = "truncatedToolCallUpdateIds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub truncated_tool_call_update_ids: Option<Vec<String>>,
     #[serde(rename = "pendingQuestions")]
     pub pending_questions: Option<serde_json::Value>,
     #[serde(rename = "hasFileChanges")]
@@ -187,17 +238,12 @@ pub struct FeatureAgentStateResponse {
     pub sessions: Vec<SessionState>,
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UnifiedAgentsMode {
+    #[default]
     Recent,
     All,
-}
-
-impl Default for UnifiedAgentsMode {
-    fn default() -> Self {
-        Self::Recent
-    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -274,6 +320,21 @@ pub struct MessagePreviewResponse {
     pub preview: Option<String>,
 }
 
+/// How many of the agent's todos are done, out of the whole list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct TodoProgress {
+    pub done: i64,
+    pub total: i64,
+}
+
+/// What a sidebar row previews of a conversation: its last agent reply and
+/// how far its todo list has come. Either is `None` until the agent has one.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FeatureRowSummaryResponse {
+    pub preview: Option<String>,
+    pub todos: Option<TodoProgress>,
+}
+
 /// Raw row used by `get_session_status_snapshot`.
 #[derive(Debug, sqlx::FromRow)]
 pub struct SessionStatusSnapshotRow {
@@ -283,13 +344,17 @@ pub struct SessionStatusSnapshotRow {
     pub pending_permission: bool,
     pub pending_question: bool,
     pub request_id: Option<String>,
+    pub turn_started_at_ms: Option<i64>,
+    pub turn_waiting_ms: i64,
+    pub turn_waiting_since_ms: Option<i64>,
+    pub turn_models: Option<String>,
 }
 
 /// Public-facing per-session status entry serialized in
 /// `app/session_status.snapshot` payloads. The `seq` is stamped at
 /// subscription time by the WS handler, so it lives on the snapshot
 /// envelope rather than per-entry.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionStatusSnapshotEntry {
     pub session_id: i64,
     pub feature_id: i64,
@@ -298,12 +363,17 @@ pub struct SessionStatusSnapshotEntry {
     pub kind: Option<crate::domain::session_status::PendingKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    /// Server-stamped turn start (epoch ms) for a running session, so a
-    /// (re)connecting client anchors its elapsed timer to the same instant as
-    /// every other device. Filled in by the WS handler from the in-memory
-    /// active-turn registry (the DB has no per-turn start column).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_started_at_ms: Option<i64>,
+    /// The running turn's clock (start, time waiting on the user, reported
+    /// model), so a (re)connecting client shows the same timer as every other
+    /// device. Kept by the live status book and mirrored to the DB.
+    #[serde(flatten)]
+    pub clock: crate::domain::session_status::TurnClock,
+    /// The provider is compacting the conversation's context.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub compacting: bool,
+    /// Sub-agents currently running in this session. Omitted when zero.
+    #[serde(skip_serializing_if = "crate::domain::session_status::is_zero_u32")]
+    pub running_subagents: u32,
 }
 
 #[cfg(test)]
@@ -328,6 +398,8 @@ mod tests {
             created_at: Some("2024-01-01".to_string()),
             model: None,
             truncated_content: None,
+            full_content_bytes: None,
+            last_message_id: None,
             origin: None,
         };
         let json = serde_json::to_string(&block).unwrap();
@@ -362,6 +434,8 @@ mod tests {
             created_at: None,
             model: None,
             truncated_content: None,
+            full_content_bytes: None,
+            last_message_id: None,
             origin: None,
         };
         let json = serde_json::to_string(&block).unwrap();
@@ -389,6 +463,8 @@ mod tests {
             created_at: None,
             model: None,
             truncated_content: None,
+            full_content_bytes: None,
+            last_message_id: None,
             origin: None,
         };
         let parent = AgentBlock {
@@ -407,6 +483,8 @@ mod tests {
             created_at: None,
             model: None,
             truncated_content: None,
+            full_content_bytes: None,
+            last_message_id: None,
             origin: None,
         };
         let json = serde_json::to_string(&parent).unwrap();

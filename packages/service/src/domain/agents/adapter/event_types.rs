@@ -17,6 +17,16 @@ pub struct RuntimeEvent {
     /// while a launched-and-detached agent is still running, instead of going
     /// idle the moment the launching turn's `Result` arrives (issue #58).
     pub(super) background_agent: Option<BackgroundAgentSignal>,
+    /// Number of the runtime's out-of-band background tasks (shell commands,
+    /// agents, monitors) still alive, from a full provider snapshot. A task
+    /// outlives the turn that launched it and the provider auto-resumes the
+    /// agent when it settles, so the runtime must stay alive until then even
+    /// though the session is idle. `None` when the event carries no snapshot.
+    pub(super) background_tasks: Option<usize>,
+    /// The agent asked the runtime to wake it up later (Claude Code's
+    /// `ScheduleWakeup`). The timer lives inside the runtime process, so the
+    /// runtime must outlive the delay for the agent to resume on its own.
+    pub(super) scheduled_wakeup: Option<ScheduledWakeup>,
     /// Set when this event is a turn-ending `Result` that itself reports
     /// failure (Claude Code: `is_error: true`, e.g. a Bedrock
     /// `error_during_execution`). The turn still ends normally; this carries
@@ -31,6 +41,11 @@ pub struct RuntimeEvent {
     /// Stable provider assistant-message identity, when the adapter exposes
     /// one. History import uses the same identity to correlate replayed usage.
     pub(super) provider_message_id: Option<String>,
+    /// Sub-agent facts this event carries (launch configuration, resolved
+    /// model, terminal status), keyed by carrier tool_use id. Adapters attach
+    /// them to the event that revealed them, or to an `Other` event when the
+    /// fact has no transcript block of its own.
+    pub(super) subagent_updates: Vec<super::subagent::RuntimeSubagentUpdate>,
 }
 
 /// Provider-neutral detail of a turn-ending result that reported failure.
@@ -56,6 +71,20 @@ pub enum BackgroundAgentSignal {
     Started { agent_id: String },
     /// A background agent reached a terminal state (completed/failed/etc).
     Finished { agent_id: String },
+}
+
+/// Provider-neutral edge of an agent-scheduled wake-up (a timer held by the
+/// runtime process that re-invokes the agent with a new turn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledWakeup {
+    /// The agent asked to be woken after `due_in`. `tool_use_id` identifies
+    /// the scheduling call, so a call the runtime rejected can release it.
+    Scheduled {
+        tool_use_id: String,
+        due_in: std::time::Duration,
+    },
+    /// The agent cancelled its pending wake-up.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,6 +118,10 @@ pub enum RuntimeEventKind {
         data: Value,
     },
     Result,
+    /// An unsolicited reply reached a terminal boundary after its prompt had
+    /// already completed. Close the stream and queue normally without settling
+    /// delivery or accounting for a user prompt a second time.
+    DetachedReplyEnded,
     /// Provider surfaced a non-fatal, user-facing error mid-stream — e.g. an
     /// API 5xx the CLI reports as a synthetic assistant message. Unlike
     /// [`RuntimeError`](super::RuntimeError) (a dead transport, which tears the
@@ -121,14 +154,27 @@ pub enum RuntimeEventKind {
     /// `Arc` so the WS bridge can fan out without cloning the vec
     /// per subscriber.
     SlashCommandsUpdated(Arc<Vec<RuntimeSlashCommand>>),
+    /// The current runtime MCP status list is available to publish to viewers.
+    McpServersChanged,
     /// Runtime accepted a user prompt for delivery to the provider. The
     /// frontend uses this to clear "not received yet" UI.
     PromptReceived {
         client_message_id: String,
     },
+    /// The runtime dropped a user prompt it had accepted (a stopped turn
+    /// ended before taking it in): it never reached the agent.
+    PromptDropped {
+        client_message_id: String,
+    },
     /// Provider-native usage that is persisted by the accounting path only.
     /// It must not become a transcript block or a context-window update.
     UsageAccounting,
+    /// The agent itself switched its mode (ACP `current_mode_update` or a
+    /// mode-category `config_option_update`), mapped back to the host mode so
+    /// the composer chip follows agent-initiated switches.
+    PermissionModeChanged {
+        mode: super::config::RuntimePermissionMode,
+    },
     /// The provider emitted a message the adapter could not map to any known
     /// shape (Claude Code: `SdkMessage::Unknown` — a `type` the SDK has never
     /// seen). Rather than let it degrade to [`RuntimeEventKind::Other`] and
@@ -143,6 +189,8 @@ pub enum RuntimeEventKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeTurnStartedSource {
+    /// Provider-confirmed activity, including autonomous resumed turns.
+    ProviderActivity,
     ContextCompaction,
     ManualCompact,
 }
@@ -150,6 +198,7 @@ pub enum RuntimeTurnStartedSource {
 impl RuntimeTurnStartedSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ProviderActivity => "provider_activity",
             Self::ContextCompaction => "context_compaction",
             Self::ManualCompact => "manual_compact",
         }

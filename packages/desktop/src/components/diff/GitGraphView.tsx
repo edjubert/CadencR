@@ -1,11 +1,13 @@
+import { useUiTranslation, translateUi } from "@/lib/i18n/ui";
 import { memo, useCallback, useMemo, type ReactElement, type RefObject } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
-import { Loader2Icon, GitBranchIcon, ArrowLeftIcon, ExternalLinkIcon } from "lucide-react";
+import { ExternalLinkIcon, GitCommitVerticalIcon, Loader2Icon } from "lucide-react";
 import type { BranchInfo } from "@/api/generated";
 import { apiErrorMessage } from "@/lib/api-errors";
 import { computeGraphLayout } from "@/lib/git-graph-layout";
 import { cn } from "@/lib/utils";
 import { GitRevisionDiffView } from "./GitRevisionDiffView";
+import { GitGraphHeader } from "./GitGraphHeader";
 import { GitGraphRow, ROW_HEIGHT, type GitGraphRowData } from "./GitGraphRow";
 import type { GitNavigationAdapterRegistrar } from "./gitNavigation";
 import { useGitGraphViewModel } from "./useGitGraphViewModel";
@@ -60,7 +62,8 @@ export const GitGraphView = memo(function GitGraphView({
     <GraphListFrame
       header={
         showHeader ? (
-          <GraphHeader
+          <GitGraphHeader
+            syncFeatureId={branchName ? null : featureId}
             currentBranch={branchName ?? data?.current_branch ?? null}
             targetBranch={branchName ? null : (data?.target_branch ?? null)}
             onBackToBranches={branchName ? onBackToBranches : undefined}
@@ -92,7 +95,9 @@ function GraphListFrame({
   body: ReactElement;
 }): ReactElement {
   return (
-    <div className="flex h-full flex-col">
+    // A size container, so rows shed their least useful meta in a narrow pane
+    // rather than truncating the message they exist to show.
+    <div className="@container flex h-full flex-col">
       {header}
       <div className="min-h-0 flex-1">{body}</div>
     </div>
@@ -149,11 +154,12 @@ function OpenedCommitDiff({
   onOpenOnline: (sha: string) => Promise<void>;
   registerNavigationAdapter: GitNavigationAdapterRegistrar;
 }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <GitRevisionDiffView
       featureId={featureId}
       revision={sha}
-      backLabel="Commits"
+      backLabel={t("workspace.git.gitGraphView.commits", "Commits")}
       label={commit?.shortSha ?? sha.slice(0, 7)}
       message={commit?.message}
       onBack={onBack}
@@ -170,12 +176,13 @@ function CommitOnlineButton({
   sha: string;
   onOpen: (sha: string) => Promise<void>;
 }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <button
       type="button"
       onClick={() => void onOpen(sha)}
-      title="Open commit online"
-      aria-label="Open commit online"
+      title={t("workspace.git.gitGraphView.openCommitOnline", "Open commit online")}
+      aria-label={t("workspace.git.gitGraphView.openCommitOnline", "Open commit online")}
       className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
     >
       <ExternalLinkIcon className="size-3.5" />
@@ -206,18 +213,30 @@ const GraphBody = memo(function GraphBody({
   viewportRef,
   virtuosoRef,
 }: GraphBodyProps): ReactElement {
+  const { t } = useUiTranslation();
   if (isLoading && commits.length === 0) {
-    return <GraphMessage variant="loading">Loading commits…</GraphMessage>;
+    return (
+      <GraphMessage variant="loading">
+        {t("workspace.git.gitGraphView.loadingCommits", "Loading commits…")}
+      </GraphMessage>
+    );
   }
   if (isError) {
     return (
       <GraphMessage variant="error">
-        {apiErrorMessage(error, "Could not load commits")}
+        {apiErrorMessage(
+          error,
+          translateUi("workspace.git.gitGraphView.couldNotLoadCommits", "Could not load commits"),
+        )}
       </GraphMessage>
     );
   }
   if (commits.length === 0) {
-    return <GraphMessage variant="empty">No commits to show.</GraphMessage>;
+    return (
+      <GraphMessage variant="empty">
+        {t("workspace.git.gitGraphView.noCommitsOnThisBranchYet", "No commits on this branch yet.")}
+      </GraphMessage>
+    );
   }
   return (
     <div ref={viewportRef} className="h-full">
@@ -252,51 +271,19 @@ function GraphMessage({
       {variant === "loading" ? (
         <Loader2Icon className="size-4 animate-spin" />
       ) : variant === "empty" ? (
-        <GitBranchIcon className="size-5" />
+        <GitCommitVerticalIcon className="size-5" />
       ) : null}
       {children}
     </div>
   );
 }
 
-function GraphHeader({
-  currentBranch,
-  targetBranch,
-  onBackToBranches,
-}: {
-  currentBranch: string | null;
-  targetBranch: string | null;
-  onBackToBranches?: () => void;
-}): ReactElement {
-  return (
-    <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-xs">
-      {onBackToBranches && (
-        <button
-          type="button"
-          onClick={onBackToBranches}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <ArrowLeftIcon className="size-3.5" />
-          Branches
-        </button>
-      )}
-      <GitBranchIcon className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="truncate font-mono text-foreground">{currentBranch ?? "HEAD"}</span>
-      {targetBranch && (
-        <>
-          <span className="shrink-0 text-muted-foreground">vs</span>
-          <span className="truncate font-mono text-muted-foreground">{targetBranch}</span>
-        </>
-      )}
-    </div>
-  );
-}
-
 function GraphFooter(): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <div className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground">
       <Loader2Icon className="size-3 animate-spin" />
-      Loading more…
+      {t("workspace.git.gitGraphView.loadingMore", "Loading more…")}
     </div>
   );
 }

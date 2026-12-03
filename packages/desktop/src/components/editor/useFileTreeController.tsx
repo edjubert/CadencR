@@ -18,12 +18,17 @@ import {
   useCadencrFileTree,
 } from "@/components/file-tree/CadencrFileTree";
 import { revealInFileTree } from "@/components/file-tree/revealInFileTree";
+import { useFeatureLayoutContext } from "@/components/feature-layout/FeatureLayoutContext";
 import { useActiveFileHighlight } from "@/components/file-tree/useActiveFileHighlight";
-import { useDebouncedSetting } from "@/hooks/useDebouncedSetting";
+import { useOpenEditorFile, type OpenEditorFile } from "@/hooks/useOpenEditorFile";
+import { useEditorBackend } from "@/hooks/useEditorBackend";
+import { useEditorNavigationStore } from "@/lib/editors/editor-navigation-store";
 import { useEditorState } from "@/hooks/useEditorState";
 import { useFileTreeMutations } from "@/hooks/useFileTreeMutations";
+import { useGitPathPrefix } from "@/hooks/useGitPathPrefix";
+import { openDocumentPreview } from "@/lib/open-document-preview";
 import { copyFilePath } from "./copyFilePath";
-import { FileTreeContextMenu } from "./FileTreeContextMenu";
+import { FileTreeContextMenu, type FileTreeMenuAction } from "./FileTreeContextMenu";
 import { getFileTreeLoadState, shouldFetchFullTree, shouldUseLazyTree } from "./fileTreeLoadMode";
 import { mergeFileTreeEntries, useLazyIgnoredFileTreeEntries } from "./lazyIgnoredFileTreeEntries";
 import { useFileTreeAgentShortcut } from "./useFileTreeAgentShortcut";
@@ -76,9 +81,10 @@ function useFileTreeData(projectId: number, featureId: number) {
     return { paths: pierrePaths, ignoredPathPrefixes: ignoredRoots };
   }, [entries]);
   const uncommitted = useGetUncommittedFiles({ feature_id: featureId });
+  const gitPrefix = useGitPathPrefix(featureId);
   const gitStatus = useMemo(
-    () => gitStatusFromUncommittedFiles(uncommitted.data),
-    [uncommitted.data],
+    () => gitStatusFromUncommittedFiles(uncommitted.data, gitPrefix),
+    [gitPrefix, uncommitted.data],
   );
   return {
     gitStatus,
@@ -99,7 +105,7 @@ function useFileTreeModel(
   props: FileTreeProps,
   data: FileTreeData,
   editor: EditorState,
-  maxTabs: number,
+  openFile: OpenEditorFile,
 ) {
   const mutations = useFileTreeMutations(props.projectId, props.featureId, data.lazyMode);
   const { model } = useCadencrFileTree({
@@ -139,10 +145,7 @@ function useFileTreeModel(
     enabled: data.lazyMode,
     onEntriesChange: data.setTrackedLazyEntries,
   });
-  const onFileCreated = useCallback(
-    (fsPath: string) => editor.openFile(editor.activePaneId, fsPath, maxTabs),
-    [editor.activePaneId, editor.openFile, maxTabs],
-  );
+  const onFileCreated = openFile;
   const draft = useFileTreeDraft({
     model,
     projectId: props.projectId,
@@ -190,10 +193,14 @@ function useActiveFileReveal(
   }, [activeFilePath, data.lazyMode, data.paths, ensureDirLoaded, modelState.model]);
 }
 
-function useFileTreeMenu(editor: EditorState, modelState: FileTreeModelState, maxTabs: number) {
+function useFileTreeMenu(
+  modelState: FileTreeModelState,
+  openFile: OpenEditorFile,
+  openPreview: (filePath: string) => void,
+) {
   const handleAction = useCallback(
     (
-      action: "new-file" | "new-folder" | "open" | "copy-path" | "reveal" | "rename" | "delete",
+      action: FileTreeMenuAction,
       item: FileTreeContextMenuItem,
       context: FileTreeContextMenuOpenContext,
     ): void => {
@@ -205,7 +212,10 @@ function useFileTreeMenu(editor: EditorState, modelState: FileTreeModelState, ma
         modelState.draft.startCreate(kind, parentDir);
       } else if (action === "open") {
         context.close();
-        editor.openFile(editor.activePaneId, fsItemPath, maxTabs);
+        openFile(fsItemPath);
+      } else if (action === "open-preview") {
+        context.close();
+        openPreview(fsItemPath);
       } else if (action === "copy-path") {
         context.close();
         copyFilePath(fsItemPath);
@@ -220,7 +230,7 @@ function useFileTreeMenu(editor: EditorState, modelState: FileTreeModelState, ma
         modelState.trashPath(item.path);
       }
     },
-    [editor, maxTabs, modelState],
+    [modelState, openFile, openPreview],
   );
   return useCallback(
     (item: FileTreeContextMenuItem, context: FileTreeContextMenuOpenContext) => (
@@ -230,7 +240,7 @@ function useFileTreeMenu(editor: EditorState, modelState: FileTreeModelState, ma
   );
 }
 
-function useFileTreeClick(editor: EditorState, modelState: FileTreeModelState, maxTabs: number) {
+function useFileTreeClick(modelState: FileTreeModelState, openFile: OpenEditorFile) {
   return useCallback(
     (event: React.MouseEvent<HTMLDivElement>): void => {
       if (event.button !== 0 || event.defaultPrevented) return;
@@ -244,9 +254,10 @@ function useFileTreeClick(editor: EditorState, modelState: FileTreeModelState, m
       if (!row || row.getAttribute("data-item-type") !== "file") return;
       const pierrePath = row.getAttribute("data-item-path");
       if (!pierrePath || modelState.draft.isDraftPath(pierrePath)) return;
-      editor.openFile(editor.activePaneId, fromPierrePath(pierrePath), maxTabs);
+      const fsPath = fromPierrePath(pierrePath);
+      openFile(fsPath);
     },
-    [editor, maxTabs, modelState.draft],
+    [modelState.draft, openFile],
   );
 }
 
@@ -270,16 +281,31 @@ function useFileTreeKeyboard(modelState: FileTreeModelState) {
   );
 }
 
+/** Send a document to the Preview tab of the feature layout hosting this tree. */
+function useOpenInPreview(featureId: number): (filePath: string) => void {
+  const layoutFeatureId = useFeatureLayoutContext()?.featureId ?? featureId;
+  return useCallback(
+    (filePath: string) =>
+      openDocumentPreview({ featureId, layoutFeatureId, filePath, source: "user-link" }),
+    [featureId, layoutFeatureId],
+  );
+}
+
 export function useFileTreeController(props: FileTreeProps) {
   const editor = useEditorState(props.featureId);
-  const activeFilePath = editor.panes[editor.activePaneId]?.activeFilePath ?? null;
-  const { value: maxTabsSetting } = useDebouncedSetting("editor_max_tabs");
-  const maxTabs = useMemo(() => parseInt(maxTabsSetting ?? "10", 10), [maxTabsSetting]);
+  const target = useEditorBackend(props.featureId, props.projectId);
+  const opened = useEditorNavigationStore((state) => state.opened[props.featureId]);
+  const activeFilePath =
+    target.kind !== "codemirror" && opened?.backendId === target.id
+      ? opened.params.path
+      : (editor.panes[editor.activePaneId]?.activeFilePath ?? null);
   const data = useFileTreeData(props.projectId, props.featureId);
-  const modelState = useFileTreeModel(props, data, editor, maxTabs);
+  const openFile = useOpenEditorFile(props.featureId);
+  const modelState = useFileTreeModel(props, data, editor, openFile);
   useActiveFileReveal(modelState, data, activeFilePath);
-  const renderContextMenu = useFileTreeMenu(editor, modelState, maxTabs);
-  const handleClick = useFileTreeClick(editor, modelState, maxTabs);
+  const openPreview = useOpenInPreview(props.featureId);
+  const renderContextMenu = useFileTreeMenu(modelState, openFile, openPreview);
+  const handleClick = useFileTreeClick(modelState, openFile);
   const handleKeyDown = useFileTreeKeyboard(modelState);
   const containerRef = useRef<HTMLDivElement | null>(null);
   useFileTreeAgentShortcut(containerRef, props.featureId);

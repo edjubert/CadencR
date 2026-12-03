@@ -1,3 +1,4 @@
+import { uiI18n } from "@/lib/i18n/ui";
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -21,7 +22,10 @@ const mocks = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   toastWarning: vi.fn(),
+  gitPrefix: "" as string | null | undefined,
 }));
+
+vi.mock("@/hooks/useGitPathPrefix", () => ({ useGitPathPrefix: () => mocks.gitPrefix }));
 
 vi.mock("sonner", () => ({
   toast: {
@@ -61,6 +65,7 @@ beforeEach(() => {
   mocks.toastError.mockReset();
   mocks.toastWarning.mockReset();
   useEditorStore.setState({ features: {} });
+  mocks.gitPrefix = "";
 });
 
 describe("useGitFileIndexActions", () => {
@@ -133,6 +138,39 @@ describe("useGitFileIndexActions", () => {
     });
   });
 
+  it("matches a monorepo Git path to its dirty Editor buffer", () => {
+    mocks.gitPrefix = "packages/app";
+    const editor = useEditorStore.getState();
+    editor.initFeature(42);
+    editor.openFile(42, "main", "src/conflict.ts");
+    editor.setDirty(42, "main", "src/conflict.ts", true);
+    const { result } = renderHook(() => useGitFileIndexActions(42));
+
+    act(() => result.current.stage("packages/app/src/conflict.ts"));
+    expect(mocks.stageMutate).not.toHaveBeenCalled();
+    expect(result.current.error?.message).toBe(
+      "Save the open Editor buffer before staging this file.",
+    );
+
+    // The repository root's own `src/conflict.ts` is another file.
+    act(() => result.current.stage("src/conflict.ts"));
+    expect(mocks.stageMutate).toHaveBeenCalledWith({
+      data: { feature_id: 42, file_path: "src/conflict.ts" },
+    });
+  });
+
+  it("does not stage before the Git prefix is known", () => {
+    mocks.gitPrefix = undefined;
+    const { result } = renderHook(() => useGitFileIndexActions(42));
+
+    act(() => result.current.stage("src/a.ts"));
+
+    expect(mocks.stageMutate).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalledWith("Could not stage src/a.ts", {
+      description: "The project's Git root is still loading; try again.",
+    });
+  });
+
   it("retains the actionable API error for inline UI and a toast", () => {
     const { result } = renderHook(() => useGitFileIndexActions(42));
 
@@ -187,4 +225,42 @@ describe("useGitFileIndexActions", () => {
 
     expect(mocks.toastSuccess).not.toHaveBeenCalled();
   });
+});
+
+it("retranslates a blocked stage and preserves raw Git failures without replaying requests", async () => {
+  const key = "workspace.git.useGitFileIndexActions.theProjectSGitRootIsStillLoading";
+  uiI18n.addResource("fr", "ui", key, "Le dossier Git est en cours de chargement.");
+  mocks.gitPrefix = undefined;
+  const { result, rerender } = renderHook(() => useGitFileIndexActions(1));
+  try {
+    act(() => result.current.stage("src/a.ts"));
+    expect(result.current.error?.message).toBe(
+      "The project's Git root is still loading; try again.",
+    );
+    await act(async () => {
+      await uiI18n.changeLanguage("fr");
+    });
+    expect(result.current.error?.message).toBe("Le dossier Git est en cours de chargement.");
+    expect(mocks.stageMutate).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalledTimes(1);
+
+    mocks.gitPrefix = "";
+    rerender();
+    act(() => result.current.stage("src/a.ts"));
+    act(() =>
+      mocks.stageOptions?.onError?.(new Error("fatal: Git message"), {
+        data: { file_path: "src/a.ts" },
+      }),
+    );
+    await act(async () => {
+      await uiI18n.changeLanguage("en");
+    });
+    expect(result.current.error?.message).toBe("fatal: Git message");
+    expect(mocks.stageMutate).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => {
+      await uiI18n.changeLanguage("en");
+    });
+    uiI18n.removeResourceBundle("fr", "ui");
+  }
 });

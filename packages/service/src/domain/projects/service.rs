@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::models::{Project, ProjectModelSettings, ProjectProviderSettings, ProjectSetting};
+use super::models::{Project, ProjectAuthoringTarget, ProjectSetting};
 use super::repository;
 use crate::error::AppError;
 use crate::shared::slug::slugify;
@@ -8,6 +8,25 @@ use sqlx::SqlitePool;
 
 pub async fn list_projects(pool: &SqlitePool) -> Result<Vec<Project>, AppError> {
     repository::list_projects(pool).await
+}
+
+/// `AppError::NotFound` unless project `project_id` exists. Generic over the
+/// executor so a caller can check inside its own transaction.
+pub async fn ensure_project_exists<'e, E>(executor: E, project_id: i64) -> Result<(), AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
+        .bind(project_id)
+        .fetch_one(executor)
+        .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(AppError::NotFound(format!(
+            "project {project_id} not found"
+        )))
+    }
 }
 
 /// Resolve a project id to its on-disk canonical root. Returns
@@ -20,16 +39,14 @@ pub async fn resolve_project_root(pool: &SqlitePool, project_id: i64) -> Result<
         .await?;
     let (path,) =
         row.ok_or_else(|| AppError::NotFound(format!("project {project_id} not found")))?;
-    std::fs::canonicalize(&path)
+    tokio::fs::canonicalize(&path)
+        .await
         .map_err(|e| AppError::BadRequest(format!("cannot resolve project {project_id} root: {e}")))
 }
 
 /// Resolve the on-disk root a feature's editor should operate against. If the
-/// feature has a live worktree (its `worktree_path` setting points to an
-/// existing directory) we return the canonical worktree path; otherwise we
-/// fall back to the project's root. A supplied feature must belong to the
-/// supplied project; request authentication does not make cross-object ids
-/// trustworthy.
+/// feature has an assigned worktree we require it to be available. A supplied
+/// feature must belong to the supplied project.
 pub async fn resolve_feature_editor_root(
     pool: &SqlitePool,
     project_id: i64,
@@ -41,13 +58,15 @@ pub async fn resolve_feature_editor_root(
 
     let project_root = resolve_project_root(pool, project_id).await?;
     if let Some(fid) = feature_id {
-        let project_path = project_root.to_string_lossy();
-        if let Some(path) =
-            crate::domain::workflow::worktree::resolve_live_worktree(pool, fid, &project_path)
-                .await
-                .map_err(AppError::Internal)?
-        {
-            return std::fs::canonicalize(&path).map_err(|e| {
+        let dir = crate::domain::git::feature_dir::resolve_feature_dir_in_project(
+            pool,
+            fid,
+            &project_root.to_string_lossy(),
+        )
+        .await?;
+        let cwd = dir.cwd()?;
+        if dir.linked_root().is_some() {
+            return tokio::fs::canonicalize(cwd).await.map_err(|e| {
                 AppError::BadRequest(format!("cannot resolve feature {fid} worktree root: {e}"))
             });
         }
@@ -61,13 +80,75 @@ pub async fn create_project(
     path: &str,
 ) -> Result<Project, AppError> {
     let (clean_name, canonical_path) = validate_new_project(name, path)?;
-    repository::create_project(pool, &clean_name, &canonical_path).await
+    let project = repository::create_project(pool, &clean_name, &canonical_path).await?;
+    crate::domain::telemetry::product(crate::domain::telemetry::models::ProductEvent::ProjectAdded);
+    Ok(project)
+}
+
+/// Create a first-class user project that owns one locally-authored plugin.
+///
+/// This is intentionally separate from the public ordinary-project API so a
+/// caller cannot forge authoring provenance in `CreateProjectRequest`.
+#[bon::builder]
+pub async fn create_author_project(
+    pool: &SqlitePool,
+    name: &str,
+    path: &str,
+    authoring_target: ProjectAuthoringTarget,
+    plugin_id: &str,
+) -> Result<Project, AppError> {
+    let (clean_name, canonical_path) = validate_new_project(name, path)?;
+    validate_plugin_id(authoring_target, plugin_id)?;
+    repository::create_author_project()
+        .pool(pool)
+        .name(&clean_name)
+        .path(&canonical_path)
+        .authoring_target(authoring_target)
+        .plugin_id(plugin_id)
+        .call()
+        .await
+}
+
+/// A plugin id in the target's own grammar. Tab ids are URL host labels
+/// (inner `--` allowed, up to 64 bytes), which a slug round-trip would refuse;
+/// theme and provider ids are stable slugs.
+fn validate_plugin_id(target: ProjectAuthoringTarget, plugin_id: &str) -> Result<(), AppError> {
+    let valid = match target {
+        ProjectAuthoringTarget::Tab => cadencr_plugin_core::tab::is_valid_tab_id(plugin_id),
+        ProjectAuthoringTarget::Theme | ProjectAuthoringTarget::Provider => {
+            !plugin_id.is_empty() && slugify(plugin_id) == plugin_id
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(
+            "plugin id must be a stable slug".into(),
+        ))
+    }
 }
 
 /// Reject names with path-y shapes (`..`, `/`, leading `.`) and canonicalize
 /// the on-disk path, confirming it is an existing directory. Returns the
 /// trimmed name + canonical path string to persist.
 fn validate_new_project(name: &str, path: &str) -> Result<(String, String), AppError> {
+    let trimmed = validate_project_name(name)?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| AppError::BadRequest(format!("invalid project path: {e}")))?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| AppError::BadRequest(format!("cannot stat project path: {e}")))?;
+    if !meta.is_dir() {
+        return Err(AppError::BadRequest(
+            "project path must be an existing directory".into(),
+        ));
+    }
+
+    Ok((trimmed, canonical.to_string_lossy().into_owned()))
+}
+
+/// A project name, trimmed, in the shape the worktree layer can place on
+/// disk: worktrees live under a folder named after the project.
+pub(crate) fn validate_project_name(name: &str) -> Result<String, AppError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(AppError::BadRequest(
@@ -95,24 +176,10 @@ fn validate_new_project(name: &str, path: &str) -> Result<(String, String), AppE
             "project name must contain alphanumeric characters".into(),
         ));
     }
-
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|e| AppError::BadRequest(format!("invalid project path: {e}")))?;
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|e| AppError::BadRequest(format!("cannot stat project path: {e}")))?;
-    if !meta.is_dir() {
-        return Err(AppError::BadRequest(
-            "project path must be an existing directory".into(),
-        ));
-    }
-
-    Ok((
-        trimmed.to_string(),
-        canonical.to_string_lossy().into_owned(),
-    ))
+    Ok(trimmed.to_string())
 }
 
-pub async fn delete_project(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
+pub async fn delete_project(pool: &SqlitePool, id: i64) -> Result<Vec<i64>, AppError> {
     repository::delete_project(pool, id).await
 }
 
@@ -132,41 +199,127 @@ pub async fn set_project_setting(
     repository::set_project_setting(pool, project_id, key, value).await
 }
 
-pub async fn get_project_model_settings(
-    pool: &SqlitePool,
-    project_id: i64,
-) -> Result<ProjectModelSettings, AppError> {
-    repository::get_project_model_settings(pool, project_id).await
-}
-
-pub async fn set_project_model_setting(
-    pool: &SqlitePool,
-    project_id: i64,
-    model_type: &str,
-    model: &str,
-) -> Result<(), AppError> {
-    repository::set_project_model_setting(pool, project_id, model_type, model).await
-}
-
-pub async fn get_project_provider_settings(
-    pool: &SqlitePool,
-    project_id: i64,
-) -> Result<ProjectProviderSettings, AppError> {
-    repository::get_project_provider_settings(pool, project_id).await
-}
-
-pub async fn set_project_provider_setting(
-    pool: &SqlitePool,
-    project_id: i64,
-    provider_type: &str,
-    provider: &str,
-) -> Result<(), AppError> {
-    repository::set_project_provider_setting(pool, project_id, provider_type, provider).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn migrated_pool() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::shared::migrate::run_migrations(
+            &crate::shared::migrate::MigrationContext::pool_only(&pool),
+        )
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn creates_tagged_author_project_as_ordinary_user_project() {
+        let pool = migrated_pool().await;
+        let directory = tempfile::tempdir().unwrap();
+        let project = create_author_project()
+            .pool(&pool)
+            .name("Provider: Acme")
+            .path(directory.path().to_str().unwrap())
+            .authoring_target(ProjectAuthoringTarget::Provider)
+            .plugin_id("acme-provider")
+            .call()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            project.authoring_target,
+            Some(ProjectAuthoringTarget::Provider)
+        );
+        assert_eq!(project.plugin_id.as_deref(), Some("acme-provider"));
+        let kind: String = sqlx::query_scalar("SELECT kind FROM projects WHERE id = ?")
+            .bind(project.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kind, "user");
+        let listed = list_projects(&pool).await.unwrap();
+        assert_eq!(listed[0].authoring_target, project.authoring_target);
+        assert_eq!(listed[0].plugin_id, project.plugin_id);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_or_conflicting_authoring_identity() {
+        let pool = migrated_pool().await;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let invalid = create_author_project()
+            .pool(&pool)
+            .name("Invalid")
+            .path(first.path().to_str().unwrap())
+            .authoring_target(ProjectAuthoringTarget::Theme)
+            .plugin_id("Not Stable")
+            .call()
+            .await;
+        assert!(matches!(invalid, Err(AppError::BadRequest(_))));
+
+        create_author_project()
+            .pool(&pool)
+            .name("Theme: Acme")
+            .path(first.path().to_str().unwrap())
+            .authoring_target(ProjectAuthoringTarget::Theme)
+            .plugin_id("acme")
+            .call()
+            .await
+            .unwrap();
+        let duplicate = create_author_project()
+            .pool(&pool)
+            .name("Theme: Acme Again")
+            .path(second.path().to_str().unwrap())
+            .authoring_target(ProjectAuthoringTarget::Theme)
+            .plugin_id("acme")
+            .call()
+            .await;
+        assert!(duplicate.is_err());
+    }
+
+    #[tokio::test]
+    async fn accepts_numeric_leading_theme_slug() {
+        let pool = migrated_pool().await;
+        let directory = tempfile::tempdir().unwrap();
+        let project = create_author_project()
+            .pool(&pool)
+            .name("Theme: 2026")
+            .path(directory.path().to_str().unwrap())
+            .authoring_target(ProjectAuthoringTarget::Theme)
+            .plugin_id("2026-theme")
+            .call()
+            .await
+            .unwrap();
+        assert_eq!(project.plugin_id.as_deref(), Some("2026-theme"));
+    }
+
+    #[test]
+    fn plugin_ids_follow_their_targets_grammar() {
+        let long = format!("{}-2", "a".repeat(50));
+        for tab_id in ["a--b", long.as_str(), &"a".repeat(64)] {
+            assert!(validate_plugin_id(ProjectAuthoringTarget::Tab, tab_id).is_ok());
+        }
+        for bad in ["", "A", "-a", &"a".repeat(65)] {
+            assert!(validate_plugin_id(ProjectAuthoringTarget::Tab, bad).is_err());
+        }
+        for target in [
+            ProjectAuthoringTarget::Theme,
+            ProjectAuthoringTarget::Provider,
+        ] {
+            assert!(validate_plugin_id(target, "a--b").is_err());
+            assert!(validate_plugin_id(target, "acme-2").is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_project_exists_reports_not_found() {
+        let pool = migrated_pool().await;
+        assert!(matches!(
+            ensure_project_exists(&pool, 404).await,
+            Err(AppError::NotFound(_))
+        ));
+    }
 
     #[test]
     fn validate_rejects_parent_dir_name() {

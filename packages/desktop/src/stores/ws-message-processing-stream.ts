@@ -39,6 +39,15 @@ export function processStreamEvent(
     stream.model = msg.model;
   }
   const parentToolUseId = (msg.parent_tool_use_id as string) ?? null;
+  // A catch-up is not a context switch: it restates blocks of any scope.
+  if (event.type === "content_block_snapshot") {
+    return processContentBlockSnapshot(
+      event,
+      stream,
+      parentToolUseId,
+      blockIdFromAgentMessage(msg),
+    );
+  }
   // Mark the previous subagent complete when a new message/block context opens
   // under a different parent — a real context switch for a *foreground* subagent
   // (subagent → subagent, or subagent → main-agent resume). A switch begins with
@@ -91,7 +100,12 @@ export function processStreamEvent(
         blockIdFromAgentMessage(msg),
       );
     // Envelope markers with no renderable content — intentionally ignored.
-    case "content_block_stop":
+    case "content_block_stop": {
+      const blockId = stream.contentBlockIds.get(event.index as number);
+      return blockId && hasToolBlockId(state, blockId)
+        ? [{ action: "finalize", block: { id: blockId, type: "tool_call", content: "" } }]
+        : [];
+    }
     case "message_delta":
     case "message_stop":
       return [];
@@ -99,6 +113,13 @@ export function processStreamEvent(
       console.warn("[agent-stream] dropping unknown stream event type", event.type);
       return [];
   }
+}
+
+function hasToolBlockId(state: StreamingState, blockId: string): boolean {
+  for (const block of state.toolUseIdToBlock.values()) {
+    if (block.id === blockId) return true;
+  }
+  return false;
 }
 
 function processContentBlockStart(
@@ -171,6 +192,56 @@ function processContentBlockStart(
   }
 }
 
+/**
+ * The backend's catch-up for a viewer that attached mid-stream
+ * (`stream_reader_catch_up.rs`): a text/thinking block's whole text so far,
+ * sent in stream order, so the deltas that follow continue it. Our copy is
+ * normally shorter — a history snapshot read before this socket joined the
+ * stream, without the deltas published in between or still buffered on the
+ * server — and the duplicate-append merge keeps the longer text either way.
+ * The row's own model and creation time are restated, never invented, so the
+ * merge cannot relabel or re-date the block.
+ *
+ * Only a block deltas may still extend (`streaming`) claims its index, and
+ * never over a mapping live deltas already made: indexes are shared by every
+ * scope of a runtime session.
+ */
+function processContentBlockSnapshot(
+  event: Record<string, unknown>,
+  stream: StreamContext,
+  parentToolUseId: string | null,
+  persistedBlockId: string | null,
+): BlockMutation[] {
+  const block = event.content_block as Record<string, unknown> | undefined;
+  const type = block?.type;
+  const content = type === "thinking" ? block?.thinking : block?.text;
+  if (
+    persistedBlockId === null ||
+    (type !== "text" && type !== "thinking") ||
+    typeof content !== "string"
+  ) {
+    console.warn("[agent-stream] dropping malformed content_block_snapshot", event);
+    return [];
+  }
+  const index = event.index as number;
+  if (event.streaming === true && !stream.contentBlockIds.has(index)) {
+    stream.contentBlockIds.set(index, persistedBlockId);
+  }
+  return [
+    {
+      action: "append",
+      block: {
+        id: persistedBlockId,
+        type,
+        content,
+        parentToolUseId,
+        ...(typeof block?.model === "string" ? { model: block.model } : {}),
+        ...(typeof block?.created_at === "string" ? { createdAt: block.created_at } : {}),
+      },
+    },
+  ];
+}
+
 function isRenderableContentBlockType(type: unknown): boolean {
   return type === "tool_use" || type === "thinking" || type === "text";
 }
@@ -202,6 +273,9 @@ function processContentBlockDelta(
   const delta = event.delta as Record<string, unknown> | undefined;
   if (!delta) return [];
 
+  // A thinking block's signature: verification data the provider keeps with
+  // its own transcript, with nothing to render.
+  if (delta.type === "signature_delta") return [];
   const payload = deltaPayload(delta);
   if (!payload) {
     console.warn("[agent-stream] dropping unknown content delta type", delta.type);

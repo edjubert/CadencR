@@ -1,8 +1,14 @@
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, RwLock};
+
+/// How long a cooperative Stop may wait for the provider to settle before the
+/// runtime is forcefully terminated. Shared by ACP cancel escalation and the
+/// service-level Stop watchdog so they stay aligned.
+pub const STOP_ESCALATION_GRACE: Duration = Duration::from_secs(15);
 
 use super::config::{RuntimeAccessMode, RuntimeMcpServerStatus, RuntimePermissionMode};
 use super::error::RuntimeError;
@@ -25,9 +31,31 @@ pub trait RuntimeToolPermissionHandler: Send + Sync {
     ) -> RuntimeToolPermissionResult;
 }
 
+/// What [`AgentRuntimeSession::withdraw_pending_inputs`] withdrew.
+#[derive(Debug, Default)]
+pub struct WithdrawnInputs {
+    pub withdrawn: Vec<String>,
+    /// Why it could not withdraw the rest; those in `withdrawn` are gone anyway.
+    pub error: Option<RuntimeError>,
+}
+
 #[async_trait]
 pub trait AgentRuntimeSession: Send + Sync {
     fn take_message_rx(&mut self) -> RuntimeMessageRx;
+    /// Whether this session negotiated concurrent ACP prompts acknowledged at submission position.
+    /// Other runtimes keep their adapter's receipt policy.
+    fn negotiated_prompt_steering(&self) -> Option<bool> {
+        None
+    }
+    /// Controls at the last accepted turn, for providers that resolve settings inside their runtime.
+    async fn delivered_turn_config(&self) -> Option<super::config::RuntimeEffectiveConfig> {
+        None
+    }
+    /// Sub-agents earlier runtimes of the conversation launched. Called at
+    /// most once, before `take_message_rx`, so a provider that can resume one of them
+    /// reports the resumed run under its carrier. Ignored by runtimes that
+    /// cannot resume a sub-agent they did not launch.
+    fn seed_known_subagents(&mut self, _known: Vec<super::subagent::KnownSubagent>) {}
     fn context_window(&self) -> Option<u64> {
         None
     }
@@ -35,13 +63,34 @@ pub trait AgentRuntimeSession: Send + Sync {
         None
     }
     async fn session_id(&self) -> Option<String>;
+    /// Whether this exact live runtime negotiated durable resume support.
+    /// Native runtimes default to persistable; ACP runtimes override this with
+    /// the capability negotiated by their per-session provider hooks.
+    fn allows_resume_persistence(&self) -> bool {
+        true
+    }
     async fn available_mcp_servers(&self) -> Result<Vec<RuntimeMcpServerStatus>, RuntimeError> {
         Ok(Vec::new())
+    }
+    /// MCP snapshot for a viewer joining a live runtime. Implementations must
+    /// read local state only and return `None` when the runtime is closing.
+    async fn cached_mcp_servers(&self) -> Option<Vec<RuntimeMcpServerStatus>> {
+        None
     }
     async fn refresh_mcp_servers(&self) -> Result<Vec<RuntimeMcpServerStatus>, RuntimeError> {
         self.available_mcp_servers().await
     }
+    /// The final catalog for a runtime with host-observed MCP connections.
+    /// Providers without host-observed connections have no terminal update.
+    async fn ended_mcp_servers(&self) -> Option<Vec<RuntimeMcpServerStatus>> {
+        None
+    }
     async fn stream_input(&self, content: Value) -> Result<(), RuntimeError>;
+    /// The live runtime is temporarily unable to accept steering input.
+    /// The host keeps user prompts in its durable queue until the turn ends.
+    fn requires_prompt_queue(&self) -> bool {
+        false
+    }
     async fn stream_input_with_client_message_id(
         &self,
         content: Value,
@@ -50,6 +99,28 @@ pub trait AgentRuntimeSession: Send + Sync {
         let _ = client_message_id;
         self.stream_input(content).await
     }
+    /// Whether `stream_input_with_delivery_order` fires its `submitted` signal
+    /// before full turn settlement (true for ACP, whose `session/prompt` awaits
+    /// the entire turn). Runtimes whose prompt RPC returns on acceptance leave
+    /// this `false` so callers avoid spawning a submission watcher.
+    fn signals_prompt_submission(&self) -> bool {
+        false
+    }
+    /// A runtime that accepts overlapping prompts may release the order guard
+    /// after submitting this request and continue awaiting its acknowledgement.
+    /// Runtimes whose prompt call awaits the full turn (ACP) also consume
+    /// `submitted` once the request hits the wire so queue callers need not
+    /// block for the entire turn.
+    async fn stream_input_with_delivery_order(
+        &self,
+        content: Value,
+        client_message_id: Option<String>,
+        _order: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        _submitted: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), RuntimeError> {
+        self.stream_input_with_client_message_id(content, client_message_id)
+            .await
+    }
     /// Dispatch a provider-native user shell command. Shared orchestration only
     /// calls this when the adapter advertises `ProviderNative`.
     async fn run_user_shell_command(&self, _command: &str) -> Result<(), RuntimeError> {
@@ -57,13 +128,52 @@ pub trait AgentRuntimeSession: Send + Sync {
             "provider-native user shell commands are not supported by this runtime",
         ))
     }
+    /// Optional barrier for runtimes whose prompt method returns after input
+    /// acceptance. Held by dispatch through input delivery, and by cancellation
+    /// through readiness publication. Runtimes that await the entire turn must
+    /// leave this unset so controls can run concurrently with their prompt.
+    async fn turn_control_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
+    /// Stop the running turn. A runtime that can tell no turn was running
+    /// returns [`RuntimeError::NothingToInterrupt`]: no stopped turn will be
+    /// reported, so the host drops its stop mark instead of ending the next
+    /// turn with it.
     async fn interrupt(&self) -> Result<(), RuntimeError>;
+    /// Before a user Stop: withdraw the follow-ups (`client_message_ids`, as
+    /// given to `stream_input_with_client_message_id`) the runtime holds but
+    /// has not taken into a turn, so none starts a turn after the stop.
+    /// Returns those withdrawn; the others were taken in and stop with the
+    /// turn. A runtime that never keeps a follow-up past a stop (it fails it
+    /// with [`RuntimeError::InputWithdrawn`]) withdraws nothing here.
+    async fn withdraw_pending_inputs(&self, _client_message_ids: &[String]) -> WithdrawnInputs {
+        WithdrawnInputs::default()
+    }
+    /// Stop the running turn because the machine is about to sleep. The OS
+    /// does not wait long, so a runtime whose `interrupt` can take more than a
+    /// few seconds (waiting out an agent that ignores the stop) overrides this
+    /// with a shorter bound; the stop's contract is otherwise `interrupt`'s.
+    async fn interrupt_before_sleep(&self) -> Result<(), RuntimeError> {
+        self.interrupt().await
+    }
+    /// Forcefully terminate a runtime that stayed busy past the cooperative
+    /// stop grace. Takes `&self` so a watchdog can escalate even while an ACP
+    /// prompt task holds a read lock on the runtime handle. Returns `true` when
+    /// termination was triggered (and a stop-escalation error queued on the
+    /// stream when still open).
+    async fn terminate_unresponsive_stop(&self, _reason: String) -> bool {
+        false
+    }
     async fn compact(&self) -> Result<(), RuntimeError> {
         Err(RuntimeError::new(
             "compaction is not supported by this runtime",
         ))
     }
-    async fn close(&mut self);
+    /// Release local resources even when graceful provider shutdown fails.
+    /// The message stream should end once the runtime is closed. Callers may
+    /// close a runtime twice (the shutdown, then its idle reader): a second
+    /// close should not ask the stopped provider again.
+    async fn close(&mut self) -> Result<(), RuntimeError>;
     async fn set_model(&self, model: &str) -> Result<(), RuntimeError>;
     async fn set_permission_mode(&self, mode: RuntimePermissionMode) -> Result<(), RuntimeError>;
     /// Optional provider runtime hook for access/autonomy controls that can be
@@ -113,6 +223,13 @@ pub trait AgentRuntimeSession: Send + Sync {
     fn permission_response_kind(&self, _request_id: &str) -> RuntimePermissionResponseKind {
         RuntimePermissionResponseKind::Normal
     }
+    /// The user closed `request_id` without answering. `Ok(true)` when the
+    /// agent never waited on it (a question asked without blocking): the
+    /// runtime dropped it and the turn goes on. `Ok(false)`, the default, means
+    /// the agent is blocked on it, so the caller denies it and stops the turn.
+    async fn dismiss_nonblocking_request(&self, _request_id: &str) -> Result<bool, RuntimeError> {
+        Ok(false)
+    }
     /// Pid of the runtime's own process, when it has one. Port attribution
     /// walks process ancestry from it to find servers the agent started.
     fn pid(&self) -> Option<u32>;
@@ -147,7 +264,9 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        async fn close(&mut self) {}
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
 
         async fn set_model(&self, _model: &str) -> Result<(), RuntimeError> {
             Ok(())
@@ -240,7 +359,9 @@ mod tests {
             Ok(())
         }
 
-        async fn close(&mut self) {}
+        async fn close(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
 
         async fn set_model(&self, _model: &str) -> Result<(), RuntimeError> {
             Ok(())

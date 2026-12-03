@@ -5,9 +5,10 @@ use super::event_types::{
     BackgroundAgentSignal, RuntimeAssistantMessage, RuntimeCompactMetadata, RuntimeEvent,
     RuntimeEventKind, RuntimeEventMetadata, RuntimeInitEvent, RuntimeProviderError,
     RuntimeResultError, RuntimeStreamEvent, RuntimeStreamStatus, RuntimeTurnStartedSource,
-    RuntimeUserMessage,
+    RuntimeUserMessage, ScheduledWakeup,
 };
 use super::permission::RuntimeSlashCommand;
+use super::subagent::RuntimeSubagentUpdate;
 
 /// Identity of one root or nested runtime stream within a provider session.
 ///
@@ -30,6 +31,14 @@ impl RuntimeStreamScope {
     pub fn for_event(event: &RuntimeEvent) -> Self {
         Self::new(event.session_id(), event.parent_tool_use_id())
     }
+
+    pub fn runtime_session_id(&self) -> Option<&str> {
+        self.runtime_session_id.as_deref()
+    }
+
+    pub fn parent_tool_use_id(&self) -> Option<&str> {
+        self.parent_tool_use_id.as_deref()
+    }
 }
 
 impl RuntimeEvent {
@@ -38,14 +47,38 @@ impl RuntimeEvent {
             metadata,
             kind,
             background_agent: None,
+            background_tasks: None,
+            scheduled_wakeup: None,
             result_error: None,
             token_usage: None,
             provider_message_id: None,
+            subagent_updates: Vec::new(),
         }
     }
 
+    /// Attach sub-agent facts (see [`RuntimeSubagentUpdate`]).
+    pub fn with_subagent_updates(mut self, updates: Vec<RuntimeSubagentUpdate>) -> Self {
+        self.subagent_updates.extend(updates);
+        self
+    }
+
+    /// A standalone sub-agent fact with no transcript block of its own.
+    pub fn subagent_signal(updates: Vec<RuntimeSubagentUpdate>) -> Self {
+        Self::new(RuntimeEventMetadata::default(), RuntimeEventKind::Other)
+            .with_subagent_updates(updates)
+    }
+
+    pub fn subagent_updates(&self) -> &[RuntimeSubagentUpdate] {
+        &self.subagent_updates
+    }
+
+    /// Carries only sub-agent facts: nothing to persist or forward as a block.
+    pub fn is_subagent_signal_only(&self) -> bool {
+        !self.subagent_updates.is_empty() && matches!(self.kind, RuntimeEventKind::Other)
+    }
+
     /// Attach a [`BackgroundAgentSignal`] to this event. Used by adapters that
-    /// model run-in-background agents (today only Claude Code) so the shared
+    /// report work continuing across turns so the shared
     /// stream reader can track which agents are still alive.
     pub fn with_background_agent(mut self, signal: Option<BackgroundAgentSignal>) -> Self {
         self.background_agent = signal;
@@ -54,6 +87,28 @@ impl RuntimeEvent {
 
     pub fn background_agent_signal(&self) -> Option<&BackgroundAgentSignal> {
         self.background_agent.as_ref()
+    }
+
+    /// Attach a snapshot of how many background tasks the runtime still runs.
+    /// Used by adapters whose provider reports them (today only Claude Code).
+    pub fn with_background_task_count(mut self, live: Option<usize>) -> Self {
+        self.background_tasks = live;
+        self
+    }
+
+    pub fn background_task_count(&self) -> Option<usize> {
+        self.background_tasks
+    }
+
+    /// Attach an agent-scheduled wake-up. Used by adapters whose runtime can
+    /// re-invoke the agent on a timer (today only Claude Code).
+    pub fn with_scheduled_wakeup(mut self, wakeup: Option<ScheduledWakeup>) -> Self {
+        self.scheduled_wakeup = wakeup;
+        self
+    }
+
+    pub fn scheduled_wakeup(&self) -> Option<&ScheduledWakeup> {
+        self.scheduled_wakeup.as_ref()
     }
 
     /// Attach failure detail to a turn-ending `Result`. Used by adapters whose
@@ -105,11 +160,22 @@ impl RuntimeEvent {
     }
 
     pub fn is_result(&self) -> bool {
-        matches!(self.kind, RuntimeEventKind::Result)
+        matches!(
+            self.kind,
+            RuntimeEventKind::Result | RuntimeEventKind::DetachedReplyEnded
+        )
+    }
+
+    pub fn is_detached_reply_end(&self) -> bool {
+        matches!(self.kind, RuntimeEventKind::DetachedReplyEnded)
     }
 
     pub fn raw_json(&self) -> &Value {
         &self.metadata.raw
+    }
+
+    pub fn mcp_servers_changed(&self) -> bool {
+        matches!(self.kind, RuntimeEventKind::McpServersChanged)
     }
 
     pub fn init(&self) -> Option<&RuntimeInitEvent> {
@@ -117,6 +183,16 @@ impl RuntimeEvent {
             RuntimeEventKind::Init(init) => Some(init),
             _ => None,
         }
+    }
+
+    /// Init and catch-all provider signals carry operational metadata, not
+    /// transcript blocks. Consume their side effects before omitting their raw
+    /// payload from the conversation projection.
+    pub fn is_operational_only(&self) -> bool {
+        matches!(
+            self.kind,
+            RuntimeEventKind::Init(_) | RuntimeEventKind::Other
+        )
     }
 
     pub fn assistant_message(&self) -> Option<&RuntimeAssistantMessage> {
@@ -286,35 +362,6 @@ impl RuntimeEvent {
         }
     }
 
-    pub fn prompt_received_client_message_id(&self) -> Option<&str> {
-        match &self.kind {
-            RuntimeEventKind::PromptReceived { client_message_id } => Some(client_message_id),
-            _ => None,
-        }
-    }
-
-    pub fn prompt_received_event(client_message_id: String) -> Self {
-        Self::prompt_received_event_with_provider_message_id(client_message_id, None)
-    }
-
-    pub fn prompt_received_event_with_provider_message_id(
-        client_message_id: String,
-        provider_message_id: Option<String>,
-    ) -> Self {
-        Self::new(
-            RuntimeEventMetadata {
-                raw: serde_json::json!({
-                    "type": "prompt_received",
-                    "client_message_id": client_message_id,
-                    "provider_message_id": provider_message_id.clone(),
-                }),
-                ..RuntimeEventMetadata::default()
-            },
-            RuntimeEventKind::PromptReceived { client_message_id },
-        )
-        .with_provider_message_id(provider_message_id)
-    }
-
     /// Convenience constructor for stream-status events. Emitters don't
     /// have meaningful session_id / usage / context_window metadata for
     /// these — the WS bridge ignores those fields for status envelopes.
@@ -334,6 +381,31 @@ mod tests {
         RuntimeAssistantMessage, RuntimeContentBlock, RuntimeEvent, RuntimeEventKind,
         RuntimeEventMetadata, RuntimeStreamEvent,
     };
+
+    #[test]
+    fn operational_signals_do_not_hide_renderable_events_or_results() {
+        let init = RuntimeEventKind::Init(super::RuntimeInitEvent {
+            model: None,
+            mcp_servers: Vec::new(),
+            context_window: None,
+        });
+        for kind in [init, RuntimeEventKind::Other] {
+            assert!(RuntimeEvent::new(RuntimeEventMetadata::default(), kind).is_operational_only());
+        }
+        for kind in [
+            RuntimeEventKind::Result,
+            RuntimeEventKind::StreamEvent {
+                event: RuntimeStreamEvent::MessageStart {
+                    model: None,
+                    input_tokens: None,
+                },
+                parent_tool_use_id: None,
+            },
+        ] {
+            assert!(!RuntimeEvent::new(RuntimeEventMetadata::default(), kind).is_operational_only());
+        }
+        assert!(!assistant_event_with_raw().is_operational_only());
+    }
 
     fn assistant_event_with_raw() -> RuntimeEvent {
         RuntimeEvent::new(

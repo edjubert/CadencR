@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 
 use super::super::models::*;
+use super::block_conversion::convert_block;
 use super::tool_blocks::{handle_tool_call, handle_tool_result};
+use super::wire_preview::CONTENT_PREVIEW_MAX_BYTES;
 
 pub(super) struct MutableBlock {
     pub(super) id: String,
@@ -25,42 +27,8 @@ pub(super) struct MutableBlock {
     pub(super) has_child_slots: bool, // Task/Agent get child slots
     pub(super) child_indices: Vec<usize>,
     pub(super) truncated_content: Option<bool>,
-}
-
-fn convert_block(idx: usize, all: &[MutableBlock]) -> AgentBlock {
-    let b = &all[idx];
-    let child_blocks = if b.has_child_slots || !b.child_indices.is_empty() {
-        Some(
-            b.child_indices
-                .iter()
-                .map(|&ci| convert_block(ci, all))
-                .collect(),
-        )
-    } else {
-        None
-    };
-    AgentBlock {
-        id: b.id.clone(),
-        message_uuid: b.message_uuid.clone(),
-        prompt_delivery_state: b.prompt_delivery_state.clone(),
-        type_: b.type_.clone(),
-        content: b.content.clone(),
-        tool_name: b.tool_name.clone(),
-        tool_args: if b.type_ == "tool_call" {
-            Some(b.content.clone())
-        } else {
-            None
-        },
-        is_error: b.is_error,
-        tool_use_id: b.tool_use_id.clone(),
-        parent_tool_use_id: b.parent_tool_use_id.clone(),
-        child_blocks,
-        source_tool_name: b.source_tool_name.clone(),
-        created_at: b.created_at.clone(),
-        model: b.model.clone(),
-        truncated_content: b.truncated_content,
-        origin: b.origin.clone(),
-    }
+    /// The last row joined into this one (`AgentBlock::last_message_id`).
+    pub(super) last_message_id: Option<i64>,
 }
 
 /// Push `block` and link it to its parent (or root) list. Returns the
@@ -86,6 +54,7 @@ fn push_block(
 /// "merge into preceding sibling of the same type, else push" behavior.
 /// `include_model` is true only for text (the streaming text path tracks the
 /// model used for each turn; thinking deltas don't).
+#[bon::builder]
 fn push_or_merge_streaming(
     block_type: &str,
     msg: &AgentMessageRow,
@@ -102,12 +71,15 @@ fn push_or_merge_streaming(
         root_indices.last().copied()
     };
     let should_merge = last_idx_opt.is_some_and(|li| {
-        all[li].type_ == block_type && all[li].parent_tool_use_id.as_deref() == parent_id
+        all[li].type_ == block_type
+            && all[li].parent_tool_use_id.as_deref() == parent_id
+            && all[li].content.len().saturating_add(msg.content.len()) <= CONTENT_PREVIEW_MAX_BYTES
     });
 
     if should_merge {
         let last_idx = last_idx_opt.unwrap();
         all[last_idx].content.push_str(&msg.content);
+        all[last_idx].last_message_id = Some(msg.id);
         return;
     }
     push_block(
@@ -135,6 +107,7 @@ fn push_or_merge_streaming(
             has_child_slots: false,
             child_indices: Vec::new(),
             truncated_content: None,
+            last_message_id: None,
         },
         parent_idx,
         all,
@@ -176,6 +149,7 @@ fn make_simple_block(
         has_child_slots: false,
         child_indices: Vec::new(),
         truncated_content: None,
+        last_message_id: None,
     }
 }
 
@@ -190,26 +164,26 @@ pub(super) fn build_blocks(messages: &[AgentMessageRow]) -> Vec<AgentBlock> {
         let parent_idx = parent_id.and_then(|pid| tool_use_id_map.get(pid).copied());
 
         match msg.message_type.as_str() {
-            "text" | "text_delta" => push_or_merge_streaming(
-                "text",
-                msg,
-                id,
-                parent_id,
-                parent_idx,
-                true,
-                &mut all,
-                &mut root_indices,
-            ),
-            "thinking" | "thinking_delta" => push_or_merge_streaming(
-                "thinking",
-                msg,
-                id,
-                parent_id,
-                parent_idx,
-                false,
-                &mut all,
-                &mut root_indices,
-            ),
+            "text" | "text_delta" => push_or_merge_streaming()
+                .block_type("text")
+                .msg(msg)
+                .id(id)
+                .maybe_parent_id(parent_id)
+                .maybe_parent_idx(parent_idx)
+                .include_model(true)
+                .all(&mut all)
+                .root_indices(&mut root_indices)
+                .call(),
+            "thinking" | "thinking_delta" => push_or_merge_streaming()
+                .block_type("thinking")
+                .msg(msg)
+                .id(id)
+                .maybe_parent_id(parent_id)
+                .maybe_parent_idx(parent_idx)
+                .include_model(false)
+                .all(&mut all)
+                .root_indices(&mut root_indices)
+                .call(),
             "tool_call" => handle_tool_call(
                 msg,
                 id,
@@ -250,6 +224,27 @@ pub(super) fn build_blocks(messages: &[AgentMessageRow]) -> Vec<AgentBlock> {
                     &mut root_indices,
                 );
             }
+            "turn_interrupted" => {
+                push_block(
+                    // Its cause: empty for a user stop (a sleep included), `restart` or
+                    // `quit` when Cadencr cut the turn off, `compact` for a
+                    // compaction stopped before it began.
+                    make_simple_block("turn_interrupted", msg.content.clone(), msg, id, None, true),
+                    parent_idx,
+                    &mut all,
+                    &mut root_indices,
+                );
+            }
+            // Rows Cadencr writes itself: a turn's closing line and a model
+            // switch the CLI reported. Content is their JSON detail.
+            "turn_summary" | "model_switch" => {
+                push_block(
+                    make_simple_block(&msg.message_type, msg.content.clone(), msg, id, None, true),
+                    parent_idx,
+                    &mut all,
+                    &mut root_indices,
+                );
+            }
             "clear_divider" => {
                 push_block(
                     make_simple_block("clear_divider", String::new(), msg, id, None, false),
@@ -280,6 +275,20 @@ mod tests {
     }
 
     #[test]
+    fn turn_summaries_and_model_switches_are_returned_as_their_own_rows() {
+        let msgs = vec![
+            make_message(1, 1, "model_switch", r#"{"from":"a","to":"b"}"#),
+            make_message(2, 1, "text", "hello"),
+            make_message(3, 1, "turn_summary", r#"{"totalMs":1000}"#),
+        ];
+        let blocks = build_blocks(&msgs);
+        let types: Vec<&str> = blocks.iter().map(|block| block.type_.as_str()).collect();
+        assert_eq!(types, ["model_switch", "text", "turn_summary"]);
+        assert_eq!(blocks[2].id, "msg-3");
+        assert_eq!(blocks[2].content, r#"{"totalMs":1000}"#);
+    }
+
+    #[test]
     fn test_build_blocks_single_text() {
         let msgs = vec![make_message(1, 1, "text", "hello world")];
         let blocks = build_blocks(&msgs);
@@ -297,6 +306,9 @@ mod tests {
         let blocks = build_blocks(&msgs);
         assert_eq!(blocks.len(), 1, "consecutive text blocks should merge");
         assert_eq!(blocks[0].content, "hello world");
+        assert_eq!(blocks[0].last_message_id, Some(2));
+        let wire = serde_json::to_value(&blocks[0]).unwrap();
+        assert!(wire.get("last_message_id").is_none(), "server-side only");
     }
 
     #[test]
@@ -309,6 +321,23 @@ mod tests {
         assert_eq!(blocks.len(), 1, "consecutive thinking blocks should merge");
         assert_eq!(blocks[0].type_, "thinking");
         assert_eq!(blocks[0].content, "first thought second thought");
+    }
+
+    #[test]
+    fn oversized_streaming_rows_remain_separate_for_full_content_roundtrip() {
+        let first = "a".repeat(CONTENT_PREVIEW_MAX_BYTES + 1);
+        let messages = vec![
+            make_message(41, 1, "text", &first),
+            make_message(42, 1, "text_delta", "tail"),
+        ];
+
+        let blocks = build_blocks(&messages);
+
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].id, "msg-41");
+        assert_eq!(blocks[0].truncated_content, Some(true));
+        assert_eq!(blocks[1].id, "msg-42");
+        assert_eq!(blocks[1].content, "tail");
     }
 
     #[test]

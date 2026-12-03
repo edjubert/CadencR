@@ -1,7 +1,9 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 
-vi.mock("@/api/generated", () => ({
+vi.mock("@/api/generated", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/api/generated")>()),
   useGetFeatureAgentState: vi.fn(() => ({ data: undefined, isLoading: false })),
   getGetFeatureQueryKey: (id: number) => ["features", "detail", id],
   getGetFeatureSettingsQueryKey: (id: number) => ["features", "settings", id],
@@ -18,6 +20,7 @@ import { useWebSocketSession } from "./useWebSocketSession";
 import { AGENT_STATE_INITIAL_MESSAGE_LIMIT } from "@/lib/agent-state-limits";
 import { useWsSessionStore } from "@/stores/ws-session-store";
 import { useSessionStatusStore } from "@/stores/session-status-store";
+import { installSessionIntegration } from "@/lib/session-integration";
 
 // --- Mock WebSocket ---
 
@@ -75,7 +78,7 @@ beforeEach(() => {
   MockWebSocket.reset();
   // Reset Zustand store between tests
   useWsSessionStore.setState({ sessions: {} });
-  useSessionStatusStore.setState({ bySession: {}, ws: null, isConnected: false });
+  useSessionStatusStore.setState({ bySession: {}, connectionEpoch: 0, isConnected: false });
   vi.stubGlobal("WebSocket", MockWebSocket);
   vi.stubGlobal("window", { ...globalThis.window });
 });
@@ -94,6 +97,23 @@ function getWs(): MockWebSocket {
   return MockWebSocket.instances[MockWebSocket.instances.length - 1];
 }
 
+/** The backend's correlated acknowledgement of the last `permission.respond`. */
+async function acknowledgeLastPermission(ws: MockWebSocket): Promise<void> {
+  const sent = ws.sent
+    .map((raw) => JSON.parse(raw) as { id: string; action: string })
+    .findLast((envelope) => envelope.action === "permission.respond");
+  if (!sent) throw new Error("missing permission.respond");
+  await act(async () => {
+    ws.simulateMessage({
+      domain: "session",
+      action: "acknowledged",
+      ref: sent.id,
+      payload: { action: "permission.respond" },
+    });
+    await Promise.resolve();
+  });
+}
+
 describe("useWebSocketSession", () => {
   it("connects to WebSocket on mount", async () => {
     const { result } = renderHook(() => useWebSocketSession("test-id"));
@@ -105,103 +125,21 @@ describe("useWebSocketSession", () => {
     expect(result.current.isConnected).toBe(true);
   });
 
-  it("keeps currentModelId empty before the backend initializes the session", async () => {
+  it("currentSelection starts null until the backend confirms one", async () => {
     const { result } = renderHook(() => useWebSocketSession("test-id"));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(result.current.currentModelId).toBe("");
+    expect(result.current.currentSelection).toBeNull();
   });
 
-  it("restarts stale local timing when backend live status first reports agent", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(1_000);
+  it("reads the turn clock and compaction from backend status, on every device alike", async () => {
     const { result } = renderHook(() => useWebSocketSession("test-id"));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-
-    act(() => {
-      useWsSessionStore.getState().setPersistedState("test-id", {
-        blocks: [],
-        lifecycle: { phase: "active" },
-        sessionDbId: 123,
-        featureId: 7,
-      });
-    });
-    act(() => {
-      useSessionStatusStore.setState({
-        bySession: {
-          123: { status: "idle", kind: null, featureId: 7, seq: 1 },
-        },
-      });
-    });
-    expect(result.current.status).toBe("idle");
-    expect(result.current.turnTiming.startedAt).toBe(1_000);
-
-    vi.setSystemTime(181_000);
-    act(() => {
-      useSessionStatusStore.getState().connect();
-    });
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    const appWs = MockWebSocket.instances.at(-1)!;
-    act(() => {
-      appWs.simulateMessage({
-        domain: "app",
-        action: "session_status.update",
-        payload: {
-          session_id: 123,
-          feature_id: 7,
-          status: "agent",
-          kind: null,
-          seq: 2,
-        },
-      });
-    });
-
-    expect(result.current.turnTiming.startedAt).toBe(181_000);
-
-    vi.setSystemTime(185_000);
-    act(() => {
-      appWs.simulateMessage({
-        domain: "app",
-        action: "session_status.update",
-        payload: {
-          session_id: 123,
-          feature_id: 7,
-          status: "idle",
-          kind: null,
-          seq: 3,
-        },
-      });
-    });
-
-    expect(result.current.turnTiming.completed).toEqual({
-      totalMs: 4_000,
-      activeMs: 4_000,
-      userPendingMs: 0,
-    });
-    expect(result.current.blocks.at(-1)).toMatchObject({
-      type: "turn_summary",
-      content: "Worked - 4s · Agent 4s · Waiting 0s",
-    });
-    vi.useRealTimers();
-  });
-
-  it("derives turn timing and summaries from backend live status updates", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(1_000);
-    const { result } = renderHook(() => useWebSocketSession("test-id"));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
     act(() => {
       useWsSessionStore.getState().setPersistedState("test-id", {
         blocks: [],
@@ -226,36 +164,37 @@ describe("useWebSocketSession", () => {
           session_id: 123,
           feature_id: 7,
           status: "agent",
-          kind: null,
           seq: 1,
-        },
-      });
-    });
-    vi.setSystemTime(4_000);
-    act(() => {
-      appWs.simulateMessage({
-        domain: "app",
-        action: "session_status.update",
-        payload: {
-          session_id: 123,
-          feature_id: 7,
-          status: "idle",
-          kind: null,
-          seq: 2,
+          turn_started_at_ms: 180_500,
+          waiting_ms: 2_000,
+          model: "claude-opus-5-5",
+          compacting: true,
         },
       });
     });
 
-    expect(result.current.turnTiming.completed).toEqual({
-      totalMs: 3_000,
-      activeMs: 3_000,
-      userPendingMs: 0,
+    expect(result.current.status).toBe("agent");
+    expect(result.current.turnClock).toEqual({
+      startedAtMs: 180_500,
+      waitingMs: 2_000,
+      waitingSinceMs: null,
+      model: "claude-opus-5-5",
     });
-    expect(result.current.blocks.at(-1)).toMatchObject({
-      type: "turn_summary",
-      content: "Worked - 3s · Agent 3s · Waiting 0s",
+    expect(result.current.isCompacting).toBe(true);
+
+    act(() => {
+      appWs.simulateMessage({
+        domain: "app",
+        action: "session_status.update",
+        payload: { session_id: 123, feature_id: 7, status: "idle", seq: 2, waiting_ms: 0 },
+      });
     });
-    vi.useRealTimers();
+
+    expect(result.current.turnClock).toBeNull();
+    // A device that missed the compaction's end is corrected by the idle event.
+    expect(result.current.isCompacting).toBe(false);
+    // The closing line is a persisted row the backend sends, never synthesized here.
+    expect(result.current.blocks.some((block) => block.type === "turn_summary")).toBe(false);
   });
 
   it("loads persisted history with the initial message limit", async () => {
@@ -304,10 +243,15 @@ describe("useWebSocketSession", () => {
     );
   });
 
-  it("settles persistedLoaded when the snapshot fetch fails so init is never blocked", async () => {
+  it("settles persistedLoaded with a visible failure when the snapshot fetch fails", async () => {
     const { useGetFeatureAgentState } = await import("@/api/generated");
     const mockedQuery = useGetFeatureAgentState as ReturnType<typeof vi.fn>;
-    mockedQuery.mockReturnValue({ data: undefined, isError: true });
+    mockedQuery.mockReturnValue({
+      data: undefined,
+      isError: true,
+      isFetching: false,
+      error: new Error("database is locked"),
+    });
 
     renderHook(() => useWebSocketSession("snapshot-error", 42));
     await act(async () => {
@@ -316,10 +260,58 @@ describe("useWebSocketSession", () => {
     });
 
     // The auto-init effect gates on `persistedLoaded`; a failed snapshot must
-    // still settle the gate or `session.init` would hang forever.
-    expect(useWsSessionStore.getState().sessions["snapshot-error"]?.persistedLoaded).toBe(true);
+    // still settle the gate or `session.init` would hang forever, and the
+    // conversation must say its history is missing instead of reading empty.
+    const session = useWsSessionStore.getState().sessions["snapshot-error"];
+    expect(session?.persistedLoaded).toBe(true);
+    expect(session?.historyLoadFailure).toEqual({
+      message: "database is locked",
+      retrying: false,
+    });
 
-    // Restore the default mock return so later tests aren't affected.
+    mockedQuery.mockReturnValue({ data: undefined, isLoading: false });
+  });
+
+  it("retries a failed snapshot and clears the failure once it loads", async () => {
+    const { useGetFeatureAgentState } = await import("@/api/generated");
+    const mockedQuery = useGetFeatureAgentState as ReturnType<typeof vi.fn>;
+    const failed = {
+      data: undefined,
+      isError: true,
+      isFetching: false,
+      error: new Error("database is locked"),
+    };
+    mockedQuery.mockReturnValue(failed);
+    const { rerender } = renderHook(() => useWebSocketSession("snapshot-retry", 42));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // While the refetch is in flight the query still reports its old error:
+    // that stale error must not settle the gate again.
+    mockedQuery.mockReturnValue({ ...failed, isFetching: true });
+    act(() => useWsSessionStore.getState().retryPersistedLoad("snapshot-retry"));
+    rerender();
+    let session = useWsSessionStore.getState().sessions["snapshot-retry"];
+    expect(session?.persistedLoaded).toBe(false);
+    expect(session?.historyLoadFailure).toEqual({
+      message: "database is locked",
+      retrying: true,
+    });
+
+    mockedQuery.mockReturnValue({
+      data: { sessions: [] },
+      isError: false,
+      isFetching: false,
+    });
+    rerender();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    session = useWsSessionStore.getState().sessions["snapshot-retry"];
+    expect(session?.persistedLoaded).toBe(true);
+    expect(session?.historyLoadFailure).toBeNull();
+
     mockedQuery.mockReturnValue({ data: undefined, isLoading: false });
   });
 
@@ -356,8 +348,8 @@ describe("useWebSocketSession", () => {
       result.current.sendPrompt("hello");
     });
     const ws = getWs();
-    // `buildQueuedInitEnvelopes` emits an init-time `mode.set` for every
-    // mode (closes the first-prompt permission-mode race); scan by action
+    // `buildQueuedInitEnvelopes` may precede the prompt with a `mode.set`
+    // replaying a mode picked while init was in flight; scan by action
     // rather than assuming sent[0].
     const sent = ws.sent.map((raw) => JSON.parse(raw)).find((m) => m.action === "prompt.send");
     expect(sent).toBeDefined();
@@ -397,7 +389,7 @@ describe("useWebSocketSession", () => {
     });
     expect(result.current.blocks).toHaveLength(1);
     expect(result.current.blocks[0].content).toBe("hi");
-    expect(result.current.status).toBe("agent");
+    expect(result.current.lifecycle.phase).toBe("active");
   });
 
   it("incoming permission.request sets pendingPermission", async () => {
@@ -427,7 +419,7 @@ describe("useWebSocketSession", () => {
       options: [],
       requestId: "r1",
     });
-    expect(result.current.status).toBe("question");
+    expect(result.current.lifecycle.phase).toBe("paused");
   });
 
   it("permission.request stores request_id in pendingRequestId", async () => {
@@ -531,7 +523,7 @@ describe("useWebSocketSession", () => {
       result.current.respondToPermission("r2", "deny");
     });
     expect(result.current.pendingPermission?.requestId).toBe("r2");
-    expect(result.current.status).toBe("question");
+    expect(result.current.lifecycle.phase).toBe("paused");
     const sent = getWs()
       .sent.map((raw) => JSON.parse(raw))
       .find((m) => m.action === "permission.respond");
@@ -675,7 +667,7 @@ describe("useWebSocketSession", () => {
         },
       });
     });
-    expect(result.current.status).toBe("agent");
+    expect(result.current.lifecycle.phase).toBe("active");
 
     act(() => {
       getWs().simulateMessage({
@@ -710,7 +702,7 @@ describe("useWebSocketSession", () => {
       });
     });
 
-    expect(result.current.status).toBe("agent");
+    expect(result.current.lifecycle.phase).toBe("active");
   });
 
   it("multi-turn conversation accumulates blocks across turns", async () => {
@@ -731,7 +723,7 @@ describe("useWebSocketSession", () => {
       ws.simulateMessage({
         domain: "session",
         action: "initialized",
-        payload: { session_id: "srv-multi" },
+        payload: { session_id: "srv-multi", session_db_id: 1 },
       });
     });
     expect(result.current.status).toBe("idle");
@@ -815,6 +807,21 @@ describe("useWebSocketSession", () => {
       });
     });
     expect(result.current.status).toBe("idle");
+    // The backend persists the turn's closing line and pushes it to every device.
+    act(() => {
+      ws.simulateMessage({
+        domain: "session",
+        action: "transcript_block",
+        payload: {
+          session_id: "1",
+          block: {
+            id: "msg-2",
+            type: "turn_summary",
+            content: '{"totalMs":1000,"waitingMs":0,"agentMs":1000,"models":["claude-opus-4-6"]}',
+          },
+        },
+      });
+    });
 
     // 6. Second prompt
     act(() => {
@@ -895,6 +902,18 @@ describe("useWebSocketSession", () => {
         action: "ended",
         payload: { reason: "done" },
       });
+      ws.simulateMessage({
+        domain: "session",
+        action: "transcript_block",
+        payload: {
+          session_id: "1",
+          block: {
+            id: "msg-5",
+            type: "turn_summary",
+            content: '{"totalMs":1000,"waitingMs":0,"agentMs":1000,"models":["claude-opus-4-6"]}',
+          },
+        },
+      });
     });
     expect(result.current.status).toBe("idle");
 
@@ -963,7 +982,7 @@ describe("useWebSocketSession", () => {
       });
     });
 
-    expect(result.current.status).toBe("agent");
+    expect(result.current.lifecycle.phase).toBe("active");
     expect(result.current.pendingPlanApproval).toBeNull();
 
     // turn_complete is terminal; plan approval only comes from permission.request
@@ -1032,7 +1051,7 @@ describe("useWebSocketSession", () => {
     expect(result.current.status).toBe("idle");
   });
 
-  it("approvePlan clears approval, sends permission.respond, defers mode change to backend", async () => {
+  it("approvePlan sends permission.respond, clears approval on the ack, defers mode to backend", async () => {
     const { result } = renderHook(() => useWebSocketSession("test-id"));
     await act(async () => {
       await Promise.resolve();
@@ -1065,21 +1084,25 @@ describe("useWebSocketSession", () => {
     expect(result.current.pendingPlanApproval).toEqual({});
 
     // Approve — snapshot the wire boundary first so the post-approval
-    // `mode.set` check ignores the init-time mode replay that
-    // `buildQueuedInitEnvelopes` emits for every mode.
+    // `mode.set` check ignores anything sent during initialization.
     const sentBeforeApproval = ws.sent.length;
     act(() => {
       result.current.approvePlan();
     });
+    // In flight until the backend acknowledges it.
+    expect(result.current.pendingPlanApproval).toEqual({});
+    expect(result.current.isSubmittingPermission).toBe(true);
+    await acknowledgeLastPermission(ws);
 
     expect(result.current.pendingPlanApproval).toBeNull();
+    expect(result.current.isSubmittingPermission).toBe(false);
     // Chip stays at the pre-approval mode (the FE never observed an
     // EnterPlanMode signal in this test, so it's the post-init default
-    // `acceptEdits`) — the backend bridge owns the post-approval mode
+    // `auto`) — the backend bridge owns the post-approval mode
     // transition and will broadcast `mode.changed` once the live CLI has
     // accepted the new mode.
-    expect(result.current.permissionMode).toBe("acceptEdits");
-    expect(result.current.status).toBe("agent");
+    expect(result.current.permissionMode).toBe("auto");
+    expect(result.current.lifecycle.phase).toBe("active");
 
     // FE must NOT send `mode.set` — backend bridge does it atomically
     // with returning Allow on the can_use_tool callback.
@@ -1104,7 +1127,7 @@ describe("useWebSocketSession", () => {
     expect(result.current.permissionMode).toBe("auto");
   });
 
-  it("requestPlanChanges clears approval, echoes feedback, sends prompt", async () => {
+  it("requestPlanChanges clears approval once acknowledged and sends the feedback", async () => {
     const { result } = renderHook(() => useWebSocketSession("test-id"));
     await act(async () => {
       await Promise.resolve();
@@ -1138,9 +1161,11 @@ describe("useWebSocketSession", () => {
     act(() => {
       result.current.requestPlanChanges("Use a different approach");
     });
+    expect(result.current.pendingPlanApproval).toEqual({});
+    await acknowledgeLastPermission(ws);
 
     expect(result.current.pendingPlanApproval).toBeNull();
-    expect(result.current.status).toBe("agent");
+    expect(result.current.lifecycle.phase).toBe("active");
 
     const sentMessages = ws.sent.map((s) => JSON.parse(s));
     const permissionRespond = sentMessages.find((m) => m.action === "permission.respond");
@@ -1187,8 +1212,7 @@ describe("useWebSocketSession", () => {
 
     const initialMode = result.current.permissionMode;
     // Snapshot the wire boundary so the assertion targets the user-driven
-    // `mode.set` rather than the init-time mode replay that
-    // `buildQueuedInitEnvelopes` emits for every mode.
+    // `mode.set` rather than anything sent during initialization.
     const sentBeforeToggle = ws.sent.length;
 
     act(() => {
@@ -1219,9 +1243,20 @@ describe("useWebSocketSession", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    const ws = getWs();
+
+    // mode.changed is validated against the active provider's catalog, so a
+    // confirmed selection must exist first.
+    act(() => {
+      ws.simulateMessage({
+        domain: "session",
+        action: "initialized",
+        payload: { session_id: "srv-1", provider: "claude_code", model: "opus" },
+      });
+    });
 
     act(() => {
-      getWs().simulateMessage({
+      ws.simulateMessage({
         domain: "session",
         action: "initialized",
         payload: { session_id: "srv-1", provider: "claude_code", model: "opus" },
@@ -2652,6 +2687,37 @@ describe("useWebSocketSession", () => {
     });
   });
 
+  it("reports a persisted paused session idle while the status book has no entry", async () => {
+    const { useGetFeatureAgentState } = await import("@/api/generated");
+    (useGetFeatureAgentState as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: {
+        sessions: [
+          {
+            status: "paused",
+            runtimeSessionId: "runtime-1",
+            blocks: [{ id: "b1", type: "user_message", content: "old prompt" }],
+          },
+        ],
+      },
+      isLoading: false,
+    });
+
+    const { result } = renderHook(() => useWebSocketSession("test-id", 44));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.lifecycle).toEqual({ phase: "paused", reason: "user" });
+    // `paused` is a backend resting state, not a gate: no question badge.
+    expect(result.current.status).toBe("idle");
+
+    (useGetFeatureAgentState as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: undefined,
+      isLoading: false,
+    });
+  });
+
   it("restores persisted 'completed' status as-is", async () => {
     const { useGetFeatureAgentState } = await import("@/api/generated");
     (useGetFeatureAgentState as ReturnType<typeof vi.fn>).mockReturnValue({
@@ -2758,30 +2824,6 @@ describe("useWebSocketSession", () => {
     unmount();
     // Connection should still be open — cached in the store
     expect(ws.readyState).toBe(MockWebSocket.OPEN);
-  });
-
-  it("explicit destroy sends destroy and closes WebSocket", async () => {
-    const { result } = renderHook(() => useWebSocketSession("test-id"));
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    const ws = getWs();
-    act(() => {
-      ws.simulateMessage({
-        domain: "session",
-        action: "initialized",
-        payload: { session_id: "srv-session-1" },
-      });
-    });
-    act(() => {
-      result.current.destroy();
-    });
-    expect(ws.sent.length).toBeGreaterThan(0);
-    const destroyMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
-    expect(destroyMsg.action).toBe("destroy");
-    expect(destroyMsg.payload.session_id).toBe("srv-session-1");
-    expect(ws.readyState).toBe(MockWebSocket.CLOSED);
   });
 
   it("reuses existing WebSocket connection across unmount/remount", async () => {
@@ -2923,10 +2965,9 @@ describe("useWebSocketSession", () => {
     const before = {
       sendPrompt: result.current.sendPrompt,
       interrupt: result.current.interrupt,
-      destroy: result.current.destroy,
       setPermissionMode: result.current.setPermissionMode,
       approvePlan: result.current.approvePlan,
-      loadOlderMessages: result.current.loadOlderMessages,
+      fillHistoryGap: result.current.fillHistoryGap,
     };
 
     // Streaming a chunk mutates this session's slice, which would otherwise
@@ -2962,9 +3003,15 @@ describe("useWebSocketSession", () => {
     expect(result.current.blocks.length).toBe(1);
     expect(result.current.sendPrompt).toBe(before.sendPrompt);
     expect(result.current.interrupt).toBe(before.interrupt);
-    expect(result.current.destroy).toBe(before.destroy);
     expect(result.current.setPermissionMode).toBe(before.setPermissionMode);
     expect(result.current.approvePlan).toBe(before.approvePlan);
-    expect(result.current.loadOlderMessages).toBe(before.loadOlderMessages);
+    expect(result.current.fillHistoryGap).toBe(before.fillHistoryGap);
   });
 });
+
+// Exercise the same explicit composition that production installs before mounting.
+let disposeSessionIntegration: () => void;
+beforeEach(() => {
+  disposeSessionIntegration = installSessionIntegration();
+});
+afterEach(() => disposeSessionIntegration());

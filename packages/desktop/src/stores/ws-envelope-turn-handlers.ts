@@ -1,3 +1,7 @@
+import { scopedToastDescription } from "@/components/ToastScope";
+import { apiErrorMessage } from "@/lib/api-errors";
+import { historyReadText } from "@/lib/history-read-error";
+import { translateUi } from "@/lib/i18n/ui";
 import {
   parseEndedPayload,
   parseStreamStatusPayload,
@@ -12,7 +16,9 @@ import {
   markPromptsReceived,
   trimTailPromptTurnBoundary,
 } from "./ws-pending-prompts";
+import { isNetworkError } from "./ws-session-history-recovery";
 import { repairPersistedBlocksAfterTurn } from "./ws-session-resync";
+import { repairRecoveredPersistence } from "./ws-persistence-resync";
 import type { StoreAccessors } from "./ws-envelope-types";
 import { normalizeContextWindow, type ContextUsageState } from "@/types/agent";
 import { toast } from "sonner";
@@ -20,9 +26,9 @@ import { toast } from "sonner";
 /**
  * `session.stream_status` envelope handler. The backend emits this when
  * the underlying transport for an agent stream goes degraded or recovers
- * (today only OpenCode emits transitions away from `"ok"`). The shape is
- * provider-neutral. PR-A wires the store flag; PR-C will render an
- * inline "Reconnecting…" banner under the loader.
+ * (OpenCode on reconnect, Codex while it retries a stream error). The
+ * shape is provider-neutral; `AgentSessionStreamNotice` renders it above
+ * the composer, and the turn's `session.ended` clears it.
  *
  * This is the user-visible counterpart to plan finding #1: the smoking-
  * gun fix in the SDK now drops subscriber senders on reconnect, the
@@ -75,6 +81,28 @@ export function handleUsageUpdate(ctx: StoreAccessors, sessionId: string, payloa
   ctx.set(updateSession(ctx.get(), sessionId, { contextUsage: next }));
 }
 
+/**
+ * The transcript may show a truncated answer until the next turn's end repairs
+ * it. A network error once the socket is gone is the service going away right
+ * after the turn: like a closed-socket resync, it is left to that retry.
+ */
+function reportTailRepairFailure(ctx: StoreAccessors, sessionId: string, error: unknown): void {
+  if (isNetworkError(error) && !ctx.transport.get(sessionId)?.conn?.isOpen()) return;
+  const featureId = ctx.get().sessions[sessionId]?.featureId ?? undefined;
+  toast.error(
+    translateUi("conversation.history.refreshError", "Could not refresh this conversation"),
+    {
+      // One per session: a repeated failure replaces it.
+      id: `tail-repair:${sessionId}`,
+      // Names the conversation, which may be a hidden one.
+      description: scopedToastDescription(
+        { featureId },
+        apiErrorMessage(error, historyReadText({ issue: "incomplete" }, translateUi)),
+      ),
+    },
+  );
+}
+
 export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
   const session = ctx.getSession(sessionId);
   if (session.pendingPlanApproval != null) {
@@ -84,11 +112,18 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
   if (!ended) {
     console.warn("[ws-session] dropped malformed session.ended envelope", payload);
     toast.error(
-      "The agent sent an invalid turn-complete update. The conversation was not changed.",
+      translateUi(
+        "conversation.stream.invalidTurn",
+        "The agent sent an invalid turn-complete update. The conversation was not changed.",
+      ),
     );
     return;
   }
   const state = session.streamingState;
+  // A dropped `content_block_stop` must not retain raw structured chunks past
+  // the turn. Complete JSON has already published at its scanner boundary;
+  // anything left here is malformed/incomplete and cannot become authoritative.
+  state.structuredToolStreams.clear();
   // A seq gap was detected mid-turn: now that no more deltas can arrive, the
   // persisted transcript is authoritative — overwrite any truncated blocks.
   if (state.tailRepairNeeded) {
@@ -98,7 +133,7 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
     state.tailRepairNeeded = false;
     repairPersistedBlocksAfterTurn(ctx, sessionId).catch((err: unknown) => {
       state.tailRepairNeeded = true;
-      console.warn("[ws-session] post-turn transcript repair failed; will retry", err);
+      reportTailRepairFailure(ctx, sessionId, err);
     });
   }
   // The turn only ends once every subagent — foreground and background — has
@@ -116,26 +151,42 @@ export function handleTurnComplete(ctx: StoreAccessors, sessionId: string, paylo
   const receivedBlocks = markPromptsReceived(session.blocks, ended.receivedPromptMessageUuids);
   const terminalBlocks = markPendingPromptsUnknown(receivedBlocks);
   const tailPromptBoundary = trimTailPromptTurnBoundary(terminalBlocks);
-  const blocks = tailPromptBoundary.blocks;
+  // The backend persisted a "stopped by you" marker for this turn; show it now
+  // (a reload reads the persisted row instead).
+  const blocks =
+    ended.reason === "turn_interrupted"
+      ? [
+          ...tailPromptBoundary.blocks,
+          { id: `interrupted-${Date.now()}`, type: "turn_interrupted" as const, content: "" },
+        ]
+      : tailPromptBoundary.blocks;
   const lifecycle = transitionTurn(session.lifecycle, {
     type: "turn_ended",
     reason: mapTerminalReason(ended.reason),
   });
-  const shouldClearRuntimeCompacting = session.runtimeCompacting;
+  // A retry the provider never reported recovering from ends with the turn.
+  const streamRecovered = session.streamHealth.state === "degraded";
+  // A manual compaction whose turn ended (completed, interrupted, or stream
+  // closed) without a compact_boundary must not leave the UI stuck compacting.
+  const clearingCompacting = session.pendingManualCompact;
   if (
     blocks === session.blocks &&
     lifecycle === session.lifecycle &&
-    !shouldClearRuntimeCompacting
+    !streamRecovered &&
+    !clearingCompacting
   ) {
+    repairRecoveredPersistence(ctx, sessionId);
     return;
   }
   ctx.set(
     updateSession(ctx.get(), sessionId, {
       ...(blocks === session.blocks ? {} : blocksPatchWithDerived(state, blocks)),
       lifecycle,
-      ...(shouldClearRuntimeCompacting ? { runtimeCompacting: false } : {}),
+      ...(streamRecovered ? { streamHealth: { state: "ok", since: Date.now() } } : {}),
+      ...(clearingCompacting ? { pendingManualCompact: false } : {}),
     }),
   );
+  repairRecoveredPersistence(ctx, sessionId);
 }
 
 function mapTerminalReason(reason: string | undefined): TurnTerminalReason {

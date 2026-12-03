@@ -1,5 +1,9 @@
+import { translateUi, type UiTranslator } from "@/lib/i18n/ui";
 import { favoriteModelKey } from "@/lib/favorite-models";
-import type { RuntimeModelPickerProvider } from "./RuntimeModelPicker.types";
+import type {
+  RuntimeModelPickerModel,
+  RuntimeModelPickerProvider,
+} from "./RuntimeModelPicker.types";
 
 export interface ModelEntry {
   providerId: string;
@@ -9,6 +13,13 @@ export interface ModelEntry {
   description?: string;
   value: string;
   keywords: string[];
+}
+
+/** A provider whose picker models are its last known catalog. */
+export interface CatalogRefreshNotice {
+  providerId: string;
+  providerLabel: string;
+  reason: string;
 }
 
 export interface ProviderStateEntry {
@@ -98,13 +109,14 @@ function partitionModelEntries(
 export function groupCatalogEntries(
   entries: ModelEntry[],
   favorites: ReadonlySet<string>,
+  t: UiTranslator = translateUi,
 ): ModelGroupSpec[] {
   const { favorite, rest } = partitionModelEntries(entries, favorites);
   const groups: ModelGroupSpec[] = [];
   if (favorite.length > 0) {
     groups.push({
       id: "starred",
-      heading: "Starred",
+      heading: t("conversation.composer.runtimeModelPickerGroups.starred", "Starred"),
       providerId: "",
       kind: "starred",
       entries: favorite,
@@ -194,12 +206,39 @@ export function displayModelDescription(
   return description;
 }
 
+/** Picker entry for an available catalog provider, keeping its model type. */
+export function pickerProviderFromCatalog<Model extends RuntimeModelPickerModel>(provider: {
+  id: string;
+  label: string;
+  models: Model[];
+  refresh_error?: string;
+}): Omit<RuntimeModelPickerProvider, "models"> & { models: Model[] } {
+  return {
+    id: provider.id,
+    label: provider.label,
+    disabled: false,
+    refreshError: provider.refresh_error,
+    models: provider.models,
+  };
+}
+
+export function getCatalogRefreshNotices(
+  providers: RuntimeModelPickerProvider[],
+): CatalogRefreshNotice[] {
+  return providers.flatMap((provider) =>
+    !provider.disabled && provider.models.length > 0 && provider.refreshError
+      ? [{ providerId: provider.id, providerLabel: provider.label, reason: provider.refreshError }]
+      : [],
+  );
+}
+
 export function getProviderStateEntries(
   providers: RuntimeModelPickerProvider[],
+  t: UiTranslator = translateUi,
 ): ProviderStateEntry[] {
   return providers.flatMap((provider) => {
     if (!provider.disabled && provider.models.length > 0) return [];
-    const statusLabel = getProviderStatusLabel(provider);
+    const statusLabel = getProviderStatusLabel(provider, t);
     return [
       {
         providerId: provider.id,
@@ -307,8 +346,13 @@ function splitVendors(providerId: string, entries: ModelEntry[]): VendorSection[
   });
 }
 
-function getProviderStatusLabel(provider: RuntimeModelPickerProvider): string {
-  if (!provider.disabled) return "No models available";
-  if (provider.status === "unavailable") return provider.statusMessage ?? "Unavailable";
-  return "Coming soon";
+function getProviderStatusLabel(provider: RuntimeModelPickerProvider, t: UiTranslator): string {
+  if (!provider.disabled)
+    return t("conversation.composer.runtimeModelPickerGroups.emptyProvider", "No models available");
+  if (provider.status === "unavailable")
+    return (
+      provider.statusMessage ??
+      t("conversation.composer.runtimeModelPickerGroups.unavailable", "Unavailable")
+    );
+  return t("conversation.composer.runtimeModelPickerGroups.comingSoon", "Coming soon");
 }

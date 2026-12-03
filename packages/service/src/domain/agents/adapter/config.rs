@@ -38,9 +38,9 @@ pub struct RuntimeTokenUsageEntry {
 /// Provider-native accounting attached to a runtime event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeTokenUsage {
-    /// Final usage for one completed turn. `event_id` makes replay idempotent.
+    /// Usage for one turn or provider response. `event_id` makes replay idempotent.
     Delta {
-        /// Provider-native result/request identity.
+        /// Stable result/request identity.
         event_id: Option<String>,
         /// Correlation identity shared with history import. Claimed alongside
         /// `event_id` without replacing the provider-native replay key.
@@ -125,23 +125,25 @@ impl RuntimeTokenUsage {
     }
 
     /// Add a history/live correlation key while preserving the provider's own
-    /// replay identity. `fallback` is used only when the provider supplied no
-    /// event id at all.
-    pub fn correlate_event_id(&mut self, correlation: Option<String>, fallback: Option<String>) {
-        if let Self::Delta {
+    /// replay identity. The correlation key is built only for reports that
+    /// accept it. `fallback` is used only when the provider supplied no event id.
+    pub fn correlate_event_id(
+        &mut self,
+        correlation: impl FnOnce() -> Option<String>,
+        fallback: Option<&str>,
+    ) {
+        let Self::Delta {
             event_id,
             correlation_id,
-            correlate_provider_message,
+            correlate_provider_message: true,
             ..
         } = self
-        {
-            if !*correlate_provider_message {
-                return;
-            }
-            *correlation_id = correlation.filter(|id| Some(id) != event_id.as_ref());
-            if event_id.is_none() {
-                *event_id = fallback;
-            }
+        else {
+            return;
+        };
+        *correlation_id = correlation().filter(|id| Some(id) != event_id.as_ref());
+        if event_id.is_none() {
+            *event_id = fallback.map(str::to_owned);
         }
     }
 
@@ -181,6 +183,19 @@ pub enum RuntimeAccessMode {
     AutoReview,
 }
 
+/// How a live runtime takes an access-mode change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeAccessModeChange {
+    /// Only a respawn applies it: the mode lives in launch flags.
+    Respawn,
+    /// The live runtime adopts it now; the next prompt still respawns with
+    /// matching launch flags (Codex's app server).
+    LiveThenRespawn,
+    /// The live runtime adopts all of it (an installed connector's config
+    /// option, which restarts its own agent when the launch flags differ).
+    Live,
+}
+
 pub fn parse_access_mode_wire(mode: &str) -> Option<RuntimeAccessMode> {
     match mode {
         "default" => Some(RuntimeAccessMode::Default),
@@ -214,14 +229,61 @@ pub struct RuntimeMcpServerStatus {
     pub status: String,
 }
 
+/// Fully resolved provider profile used to start (or resume) a runtime.
+///
+/// `identity` is the stable persisted selection, while `revision` changes when
+/// the selected profile's effective configuration changes. `state_identity`
+/// identifies provider state which must remain compatible across resume (for
+/// example Codex's effective `CODEX_HOME`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRuntimeProfile {
+    pub identity: String,
+    pub revision: String,
+    pub env: HashMap<String, String>,
+    pub env_unset: Vec<String>,
+    pub state_identity: Option<String>,
+}
+
+/// User-authored overrides layered over a provider profile's native config.
+/// `None` means inherit; notably, `Some(false)` is an explicit fast-mode
+/// override and must never be collapsed into inheritance.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+pub struct RuntimeConfigOverrides {
+    pub model: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub fast_mode: Option<bool>,
+}
+
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+pub struct RuntimeEffectiveConfig {
+    pub model: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub fast_mode: bool,
+}
+
+/// One-shot work performed by a runtime instead of an interactive coding turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimePurpose {
+    AutoName,
+}
+
+#[derive(Clone)]
 pub struct RuntimeSpawnConfig {
     pub cwd: PathBuf,
     pub permission_mode: Option<RuntimePermissionMode>,
+    /// The saved mode could not be checked because discovery failed during init.
+    pub validate_restored_permission_mode: bool,
     pub access_mode: Option<RuntimeAccessMode>,
     pub model: Option<String>,
     pub thinking_effort: Option<String>,
     pub fast_mode: bool,
     pub system_prompt: Option<String>,
+    /// Optional task hint for runtimes that support specialized launch modes.
+    pub purpose: Option<RuntimePurpose>,
     pub resume_session_id: Option<String>,
     /// Allows a provider process to switch into its dangerous Bypass mode
     /// later without starting in that mode. Providers that do not have a
@@ -233,6 +295,24 @@ pub struct RuntimeSpawnConfig {
     /// to apply this (Claude Code merges it into the CLI subprocess env;
     /// ACP-backed providers may ignore it when configuration is handled elsewhere).
     pub env: Option<HashMap<String, String>>,
+    /// Stable provider-owned profile identity selected for this runtime.
+    pub profile: Option<String>,
+    /// Environment keys which must be removed after the inherited environment
+    /// and profile overlay have been composed.
+    pub env_unset: Vec<String>,
+    pub overrides: RuntimeConfigOverrides,
+    pub profile_revision: Option<String>,
+    pub profile_state_identity: Option<String>,
+}
+
+impl RuntimeSpawnConfig {
+    /// Non-empty trimmed `system_prompt`, or `None` when unset or blank.
+    pub fn trimmed_system_prompt(&self) -> Option<&str> {
+        self.system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+    }
 }
 
 impl Default for RuntimeSpawnConfig {
@@ -240,16 +320,23 @@ impl Default for RuntimeSpawnConfig {
         Self {
             cwd: PathBuf::new(),
             permission_mode: None,
+            validate_restored_permission_mode: false,
             access_mode: None,
             model: None,
             thinking_effort: None,
             fast_mode: false,
             system_prompt: None,
+            purpose: None,
             resume_session_id: None,
             allow_bypass_permissions: false,
             mcp_servers: None,
             permission_handler: None,
             env: None,
+            profile: None,
+            env_unset: Vec::new(),
+            overrides: RuntimeConfigOverrides::default(),
+            profile_revision: None,
+            profile_state_identity: None,
         }
     }
 }

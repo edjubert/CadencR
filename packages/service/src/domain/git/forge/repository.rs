@@ -3,12 +3,13 @@ use std::path::Path;
 
 use futures::{stream, StreamExt};
 
+mod batch;
+
 use super::auth::{forge_to_app_error, host_configs, resolve_credentials};
 use super::provider::{ForgeContext, ForgeProvider};
 use super::{api_base_url, effective_kind, provider_for};
 use crate::app_state::AppState;
 use crate::domain::git::host::{detect_origin_remote, GitHost, RemoteInfo};
-use crate::domain::git::service;
 use crate::error::AppError;
 
 /// A feature's forge, resolved end to end: which provider speaks for it, where
@@ -31,7 +32,7 @@ pub async fn feature_forge_context(
 ) -> Result<FeatureForge, AppError> {
     let target = resolve_feature_target(state, feature_id).await;
     if let Some(error) = target.error {
-        return Err(AppError::Internal(error));
+        return Err(AppError::internal(error));
     }
     let remote = target
         .remote
@@ -42,11 +43,11 @@ pub async fn feature_forge_context(
     let provider = provider_for(kind)
         .ok_or_else(|| AppError::BadRequest("Configure this remote's forge kind".into()))?;
     let api_base_url = api_base_url(&remote.hostname, kind, config)
-        .map_err(forge_to_app_error)?
+        .map_err(|error| forge_to_app_error(error))?
         .ok_or_else(|| AppError::BadRequest("Configure this forge's API base URL".into()))?;
     let credentials = resolve_credentials(&state.forge_auth, &remote.hostname, kind, config)
         .await
-        .map_err(forge_to_app_error)?
+        .map_err(|error| forge_to_app_error(error))?
         .ok_or_else(|| AppError::BadRequest("Connect this forge in Settings first".into()))?;
     Ok(FeatureForge {
         context: ForgeContext {
@@ -63,38 +64,84 @@ pub async fn feature_forge_context(
 #[derive(Debug, Clone)]
 pub struct FeatureForgeTarget {
     pub feature_id: i64,
+    /// The conversation's current branch.
     pub branch: Option<String>,
+    /// Every branch to look proposals up for: the current one first, then
+    /// the conversation's other linked branches.
+    pub tracked: Vec<TrackedBranch>,
     pub remote: Option<RemoteInfo>,
     pub error: Option<String>,
 }
 
-pub async fn active_feature_targets(state: &AppState) -> Result<Vec<FeatureForgeTarget>, AppError> {
-    let feature_ids =
-        sqlx::query_scalar::<_, i64>("SELECT id FROM features WHERE status = 'active' ORDER BY id")
-            .fetch_all(&state.read_pool)
-            .await?;
-    Ok(stream::iter(feature_ids)
-        .map(|feature_id| resolve_feature_target(state, feature_id))
-        .buffered(8)
-        .collect()
-        .await)
+#[derive(Debug, Clone)]
+pub struct TrackedBranch {
+    pub name: String,
+    /// Stored as one of the conversation's branches, so its proposal is worth
+    /// remembering. False for the checkout a worktree-free conversation only
+    /// follows: remembering it would link every branch the user visits.
+    pub linked: bool,
+    /// The proposal last recorded for it (number, state), which survives a
+    /// restart where the in-memory snapshot does not.
+    pub stored_pr: Option<(u64, String)>,
 }
 
+pub async fn active_feature_targets(state: &AppState) -> Result<Vec<FeatureForgeTarget>, AppError> {
+    batch::active_feature_targets(&state.read_pool).await
+}
+
+/// Resolve one feature's forge target with the same rules as the poller.
 pub async fn resolve_feature_target(state: &AppState, feature_id: i64) -> FeatureForgeTarget {
-    match try_resolve_feature_target(state, feature_id).await {
-        Ok((branch, remote)) => FeatureForgeTarget {
-            feature_id,
-            branch,
-            remote,
-            error: None,
-        },
-        Err(error) => FeatureForgeTarget {
-            feature_id,
-            branch: None,
-            remote: None,
-            error: Some(error.to_string()),
-        },
+    batch::feature_target(&state.read_pool, feature_id).await
+}
+
+pub(super) fn failed_target(feature_id: i64, error: impl Into<String>) -> FeatureForgeTarget {
+    FeatureForgeTarget {
+        feature_id,
+        branch: None,
+        tracked: Vec::new(),
+        remote: None,
+        error: Some(error.into()),
     }
+}
+
+pub(super) fn linked_branch_entry(
+    branch: String,
+    pr_number: Option<i64>,
+    pr_state: Option<String>,
+) -> TrackedBranch {
+    TrackedBranch {
+        stored_pr: pr_number
+            .and_then(|number| u64::try_from(number).ok())
+            .map(|number| (number, pr_state.unwrap_or_default())),
+        name: branch,
+        linked: true,
+    }
+}
+
+pub(super) fn assemble_tracked(
+    mut tracked: Vec<TrackedBranch>,
+    recorded: Option<String>,
+    current: Option<&str>,
+) -> Vec<TrackedBranch> {
+    if let Some(name) = recorded.filter(|n| !tracked.iter().any(|branch| branch.name == *n)) {
+        tracked.push(TrackedBranch {
+            name,
+            linked: true,
+            stored_pr: None,
+        });
+    }
+    if let Some(current) = current {
+        let entry = match tracked.iter().position(|branch| branch.name == current) {
+            Some(index) => tracked.remove(index),
+            None => TrackedBranch {
+                name: current.to_string(),
+                linked: false,
+                stored_pr: None,
+            },
+        };
+        tracked.insert(0, entry);
+    }
+    tracked
 }
 
 pub async fn detected_project_remotes(state: &AppState) -> Result<Vec<RemoteInfo>, AppError> {
@@ -109,7 +156,7 @@ pub async fn detected_project_remotes(state: &AppState) -> Result<Vec<RemoteInfo
     let mut remotes = Vec::new();
     let mut seen = HashSet::new();
     for remote in discovered {
-        let Some(remote) = remote else {
+        let Some(remote) = remote? else {
             continue;
         };
         let key = format!("{}:{}/{}", remote.hostname, remote.owner, remote.repo);
@@ -120,26 +167,9 @@ pub async fn detected_project_remotes(state: &AppState) -> Result<Vec<RemoteInfo
     Ok(remotes)
 }
 
-async fn try_resolve_feature_target(
-    state: &AppState,
-    feature_id: i64,
-) -> Result<(Option<String>, Option<RemoteInfo>), AppError> {
-    let path = service::resolve_feature_git_path(state, feature_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::NotFound(format!("No repository found for feature {feature_id}"))
-        })?;
-    // The branch the feature is *bound to*, not whatever the resolved
-    // repository happens to have checked out: a feature whose worktree was
-    // removed, or one created by the worktree-free "From branch" flow, both
-    // resolve to the project directory, whose HEAD is usually the default
-    // branch. Matching PRs against that would report the wrong proposal.
-    let branch =
-        service::resolve_feature_branch(&state.read_pool, feature_id, Path::new(&path)).await?;
-    let remote = remote_for_path(Path::new(&path)).await;
-    Ok((branch, remote))
-}
-
-async fn remote_for_path(path: &Path) -> Option<RemoteInfo> {
+async fn remote_for_path(path: &Path) -> Result<Option<RemoteInfo>, AppError> {
+    if !crate::shared::git_context::has_git_metadata(path).await? {
+        return Ok(None);
+    }
     detect_origin_remote(path).await
 }

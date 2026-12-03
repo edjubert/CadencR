@@ -7,7 +7,7 @@ use crate::domain::git::models::*;
 use crate::domain::git::repository;
 use crate::error::AppError;
 
-use super::resolve_feature_git_path;
+use super::{resolve_feature_git_dir, resolve_feature_git_path};
 
 pub async fn get_branch(
     state: &AppState,
@@ -19,64 +19,52 @@ pub async fn get_branch(
 }
 
 pub async fn get_stats(state: &AppState, params: GetStatsParams) -> Result<GitStats, AppError> {
-    let git_path = resolve_feature_git_path(state, params.feature_id).await?;
-    let git_path = match git_path {
-        Some(p) => p,
-        None => {
-            return Ok(GitStats {
-                files_changed: 0,
-                insertions: 0,
-                deletions: 0,
-            })
-        }
+    let Some(dir) = resolve_feature_git_dir(state, params.feature_id).await? else {
+        return Ok(GitStats::default());
     };
-    commands::get_stats(
-        Path::new(&git_path),
+    dir.checked(commands::get_stats(
+        &dir.root,
         &params.mode,
         params.target_branch.as_deref(),
-    )
+    ))
     .await
 }
 
 pub async fn get_diff(state: &AppState, params: GetDiffParams) -> Result<DiffResponse, AppError> {
-    let git_path = resolve_feature_git_path(state, params.feature_id).await?;
-    let git_path = match git_path {
-        Some(p) => p,
-        None => {
-            return Ok(DiffResponse {
-                diff: String::new(),
-            })
-        }
+    let Some(dir) = resolve_feature_git_dir(state, params.feature_id).await? else {
+        return Ok(DiffResponse::default());
     };
 
-    let diff = if let Some(ref commit_sha) = params.commit_sha {
-        commands::get_commit_diff(Path::new(&git_path), commit_sha).await?
-    } else {
-        commands::get_diff(
-            Path::new(&git_path),
-            &params.mode,
-            params.target_branch.as_deref(),
-        )
-        .await?
-    };
-    Ok(DiffResponse { diff })
+    if let Some(ref commit_sha) = params.commit_sha {
+        let diff = dir
+            .checked(commands::get_commit_diff(&dir.root, commit_sha))
+            .await?;
+        return Ok(DiffResponse {
+            diff,
+            ..DiffResponse::default()
+        });
+    }
+    dir.checked(commands::get_diff(
+        &dir.root,
+        &params.mode,
+        params.target_branch.as_deref(),
+    ))
+    .await
 }
 
 pub async fn get_changed_files(
     state: &AppState,
     params: GetChangedFilesParams,
 ) -> Result<Vec<ChangedFile>, AppError> {
-    let git_path = resolve_feature_git_path(state, params.feature_id).await?;
-    let git_path = match git_path {
-        Some(p) => p,
-        None => return Ok(vec![]),
+    let Some(dir) = resolve_feature_git_dir(state, params.feature_id).await? else {
+        return Ok(vec![]);
     };
-    commands::get_changed_files(
-        Path::new(&git_path),
+    dir.checked(commands::get_changed_files(
+        &dir.root,
         &params.mode,
         params.target_branch.as_deref(),
         params.commit_sha.as_deref(),
-    )
+    ))
     .await
 }
 
@@ -86,25 +74,23 @@ pub async fn get_file_diff(
     state: &AppState,
     params: GetFileDiffParams,
 ) -> Result<DiffResponse, AppError> {
-    let git_path = resolve_feature_git_path(state, params.feature_id).await?;
-    let git_path = match git_path {
-        Some(p) => p,
-        None => {
-            return Ok(DiffResponse {
-                diff: String::new(),
-            })
-        }
+    let Some(dir) = resolve_feature_git_dir(state, params.feature_id).await? else {
+        return Ok(DiffResponse::default());
     };
-    let diff = commands::get_file_diff(
-        Path::new(&git_path),
-        &params.mode,
-        params.target_branch.as_deref(),
-        params.commit_sha.as_deref(),
-        &params.file_path,
-        params.old_file_path.as_deref(),
-    )
-    .await?;
-    Ok(DiffResponse { diff })
+    let diff = dir
+        .checked(commands::get_file_diff(
+            &dir.root,
+            &params.mode,
+            params.target_branch.as_deref(),
+            params.commit_sha.as_deref(),
+            &params.file_path,
+            params.old_file_path.as_deref(),
+        ))
+        .await?;
+    Ok(DiffResponse {
+        diff,
+        ..DiffResponse::default()
+    })
 }
 
 /// Resolve which (old_ref, new_ref) pair the diff endpoints should use for a
@@ -154,8 +140,7 @@ pub(super) async fn resolve_diff_refs(
         return Ok((explicit, Some("HEAD".to_string())));
     }
     let base = crate::domain::git::workflow_service::resolve_target_branch(state, feature_id, path)
-        .await
-        .unwrap_or_else(|_| "main".to_string());
+        .await?;
     Ok((base, Some("HEAD".to_string())))
 }
 
@@ -193,37 +178,40 @@ pub async fn get_file_content(
     .await?;
 
     if new_ref.is_none() {
-        if let Ok(metadata) = tokio::fs::symlink_metadata(path.join(&params.file_path)).await {
-            if !metadata.file_type().is_file() {
-                return Err(AppError::BadRequest(
-                    "Unsupported worktree file type cannot be opened as text".into(),
-                ));
-            }
-        }
+        commands::ensure_worktree_side_is_a_file(&path.join(&params.file_path)).await?;
     }
 
-    let (old_content, new_content) = tokio::join!(
-        commands::get_file_bytes(path, &params.file_path, Some(&old_ref), usize::MAX),
-        commands::get_file_bytes(path, &params.file_path, new_ref.as_deref(), usize::MAX),
+    // A side absent from its tree is an addition or deletion; any other read
+    // failure is an error rather than that false diff.
+    let sides = tokio::try_join!(
+        commands::get_diff_side_bytes(path, &params.file_path, Some(&old_ref)),
+        commands::get_diff_side_bytes(path, &params.file_path, new_ref.as_deref()),
     );
-    // A missing Git-ref side is an addition/deletion. A missing worktree
-    // Result stays an explicit error so the UI can offer deletion guidance.
-    let old_content = old_content.unwrap_or_default();
-    let (new_content, new_missing) = match (new_ref.is_some(), new_content) {
-        (true, result) => (result.unwrap_or_default(), false),
-        (false, Ok(content)) => (content, false),
-        (false, Err(AppError::NotFound(_))) => (Vec::new(), true),
-        (false, Err(error)) => return Err(error),
+    let (old_content, new_content) = match sides {
+        Ok(sides) => sides,
+        Err(error) => {
+            return Err(commands::content_read_error(
+                path,
+                &old_ref,
+                &new_ref,
+                &params.commit_sha,
+                error,
+            )
+            .await)
+        }
     };
+    // A file deleted from the working tree keeps `new_content: None` so the UI
+    // can offer deletion guidance.
+    let worktree_missing = new_ref.is_none() && new_content.is_none();
 
     let mut content: FileContent = classify_content_bytes(
         params.file_path,
-        old_content,
-        new_content,
+        old_content.unwrap_or_default(),
+        new_content.unwrap_or_default(),
         /* keep_large_content */ true,
     )
     .into();
-    if new_missing {
+    if worktree_missing {
         content.new_content = None;
     }
     Ok(content)
@@ -252,7 +240,18 @@ pub async fn get_file_content_batch(
     )
     .await?;
 
-    commands::get_file_content_batch(path, &body.file_paths, &old_ref, new_ref.as_deref()).await
+    let batch =
+        commands::get_file_content_batch(path, &body.file_paths, &old_ref, new_ref.as_deref())
+            .await;
+    match batch {
+        Ok(items) => Ok(items),
+        Err(error) => {
+            Err(
+                commands::content_read_error(path, &old_ref, &new_ref, &body.commit_sha, error)
+                    .await,
+            )
+        }
+    }
 }
 
 pub async fn get_commit_log(
@@ -290,8 +289,7 @@ pub async fn get_commit_log(
     // `origin/main`, not silently fall back to local `main` here.
     let base_branch =
         crate::domain::git::workflow_service::resolve_target_branch(state, params.feature_id, path)
-            .await
-            .unwrap_or_else(|_| "main".to_string());
+            .await?;
 
     let head_rev = &scope.revision;
 
@@ -310,22 +308,60 @@ pub async fn get_commit_log(
     })
 }
 
+/// The diff viewer deletes pending review comments whose file is missing from
+/// this map, so it must only describe the directory those comments were made
+/// in: a feature whose recorded worktree is gone gets an error, never the main
+/// checkout's SHAs.
 pub async fn get_file_blob_shas(
     state: &AppState,
     params: GetFileBlobShasParams,
 ) -> Result<Vec<FileBlobSha>, AppError> {
-    let wt_path = repository::get_feature_setting(
-        &state.read_pool,
-        params.feature_id,
-        super::SETTING_WORKTREE_PATH,
-    )
-    .await?;
-    let wt_path = match wt_path {
-        Some(p) => p,
-        None => return Ok(vec![]),
+    let Some(dir) =
+        crate::domain::git::feature_dir::resolve_feature_dir(&state.read_pool, params.feature_id)
+            .await?
+    else {
+        return Ok(vec![]);
     };
+    dir.checked_read(async |git_path| {
+        collect_feature_blob_shas(state, params.feature_id, git_path).await
+    })
+    .await
+}
 
-    let map = commands::get_file_blob_shas(Path::new(&wt_path)).await?;
+async fn collect_feature_blob_shas(
+    state: &AppState,
+    feature_id: i64,
+    git_path: &Path,
+) -> Result<Vec<FileBlobSha>, AppError> {
+    let cwd = git_path.display();
+    match tokio::fs::metadata(git_path).await {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(AppError::Conflict(format!(
+                "The feature's directory {cwd} is not a directory"
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::Conflict(format!(
+                "The feature's directory {cwd} is not available"
+            )))
+        }
+        Err(error) => {
+            return Err(AppError::internal(format!(
+                "Failed to inspect the feature's directory {cwd}: {error}",
+            )))
+        }
+    }
+    // A missing directory (renamed project, unmounted volume) is refused above;
+    // an existing one without Git has no blob SHAs, and comments made there
+    // carry no SHA either, so nothing is retired.
+    if !crate::shared::git_context::has_git_metadata(git_path).await? {
+        return Ok(vec![]);
+    }
+    let base_branch =
+        crate::domain::git::workflow_service::resolve_target_branch(state, feature_id, git_path)
+            .await?;
+    let map = commands::get_file_blob_shas(git_path, &base_branch).await?;
     Ok(map
         .into_iter()
         .map(|(file_path, sha)| FileBlobSha { file_path, sha })
@@ -429,5 +465,51 @@ mod tests {
                 "mode={mode} must compare against working tree (None)"
             );
         }
+    }
+
+    /// The viewer deletes comments whose file is missing from the map, so an
+    /// unavailable directory must be an error, never an empty success.
+    #[tokio::test]
+    async fn blob_shas_refuse_unavailable_feature_directories() {
+        let pool = setup_diff_refs_schema().await;
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::shared::git_cli::run_git(&["init", "-q"], &repo)
+            .await
+            .unwrap();
+        let residual = root.path().join("gone-worktree");
+        std::fs::create_dir_all(&residual).unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, name, path) VALUES (1, 'repo', ?), (2, 'gone', '/nonexistent/cadencr-project')",
+        )
+        .bind(repo.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO features (id, project_id, title) VALUES (1, 1, 'dead worktree'), (2, 2, 'missing project')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        repository::set_feature_setting(&pool, 1, "worktree_path", &residual.to_string_lossy())
+            .await
+            .unwrap();
+        let state = AppState::with_pool(pool);
+
+        let worktree_error = get_file_blob_shas(&state, GetFileBlobShasParams { feature_id: 1 })
+            .await
+            .unwrap_err();
+        assert!(crate::domain::git::feature_dir::is_worktree_unavailable(
+            &worktree_error
+        ));
+        let project_error = get_file_blob_shas(&state, GetFileBlobShasParams { feature_id: 2 })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(project_error, AppError::Conflict(_)),
+            "{project_error:?}"
+        );
     }
 }

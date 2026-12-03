@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * Editor view for a never-saved "untitled" scratch buffer. Renders a
  * blank CodeMirror, skips read/blame/LSP entirely (none of them have a
@@ -33,11 +34,13 @@ export default function UntitledCodeMirrorEditor({
   const viewRef = useRef<EditorView | null>(null);
 
   const setCursorPosition = useEditorStore((s) => s.setCursorPosition);
+  // The tab can disappear before this subscriber unmounts. Keep the snapshot
+  // stable then: allocating a fallback inside the selector loops in React (#185).
   const cursorPosition = useEditorStore(
     (s) =>
       s.features[featureId]?.panes[paneId]?.tabs.find((t) => t.filePath === filePath)
-        ?.cursorPosition ?? { line: 1, col: 1 },
-  );
+        ?.cursorPosition,
+  ) ?? { line: 1, col: 1 };
   const suggestedName = useEditorStore(
     (s) =>
       s.features[featureId]?.panes[paneId]?.tabs.find((t) => t.filePath === filePath)?.fileName ??
@@ -54,7 +57,7 @@ export default function UntitledCodeMirrorEditor({
     } catch (err) {
       // useSaveAsDialog already surfaces toasts for known errors, but a
       // bubbling unexpected error still deserves user-visible feedback.
-      toastError(err, "Failed to save buffer");
+      toastError(err, translateUi("workspace.editor.untitled.saveFailed", "Failed to save buffer"));
     }
   }, [saveAs, filePath, suggestedName]);
 

@@ -1,18 +1,16 @@
 import { upsertPendingPermission } from "@/lib/pending-permission-queue";
-import { parseAskUserQuestions, type AgentQuestion } from "@/components/AgentQuestionDrawer";
-import type { PendingPermission } from "@/components/ToolPermissionPrompt";
-import {
-  blocksPatchWithDerived,
-  injectPlanIntoBlocks,
-  parseTodosFromBlocks,
-} from "./ws-message-processing";
+import { snapshotHistoryGaps } from "./ws-history-gaps";
+import { parseAskUserQuestions } from "@/lib/agent-question-parser";
+import type { AgentQuestion } from "@/types/agent-question";
+import type { PendingPermission } from "@/types/agent-permission";
+import { blocksPatchWithDerived, parseTodosFromBlocks } from "./ws-message-processing";
 import type { StoreAccessors } from "./ws-envelope-handler";
 import { parsePermissionPayload } from "./ws-envelope-payload";
-import { movePendingPromptBlocksToTail, trimTailPromptTurnBoundary } from "./ws-pending-prompts";
+import { trimTailPromptTurnBoundary } from "./ws-pending-prompts";
 import { type PersistedStatePayload, type SessionEntry, updateSession } from "./ws-session-types";
 import { transitionTurn } from "./ws-turn-lifecycle";
 import { parseAccessMode } from "@/types/access-mode";
-import { mergeCanonicalBlocks } from "./ws-user-message-reconciliation";
+import { mergeCanonicalBlocks, orderPendingPrompts } from "./ws-user-message-reconciliation";
 
 interface DecodedQuestion {
   questions: AgentQuestion[];
@@ -22,8 +20,9 @@ interface DecodedQuestion {
 
 // `pending_permission` and `pending_questions` are filtered by tool_name so a
 // payload mis-routed into the wrong column (or stored under a tool the other
-// gate owns) doesn't double-render. The plan-approval and question gates
-// have their own columns and code paths.
+// gate owns) doesn't double-render. A persisted plan gate is not hydrated from
+// here: `session.init` re-sends it as a live `permission.request`, and the
+// backend answers it even when its agent process is gone.
 function decodeSnapshotPermission(value: unknown): PendingPermission | null {
   const parsed = parsePermissionPayload(value);
   if (!parsed?.request_id || !parsed.tool_name) return null;
@@ -67,43 +66,37 @@ function buildSessionMetaPatch(options: SessionMetaPatchOptions): Partial<Sessio
     decodedQuestion,
     restoredRequestId,
   } = options;
-  const resolvedProviderId = payload.currentProviderId ?? payload.runtimeProvider ?? undefined;
-  const resolvedRuntimeProvider = payload.runtimeProvider ?? payload.currentProviderId ?? undefined;
+  // Race guard: a live WS `initialized` envelope can confirm the selection
+  // before this REST snapshot resolves; once a serverSessionId is set, the
+  // live value is always fresher, so a stale snapshot must never clobber it.
   const canHydrateSelection = !existing?.serverSessionId;
-  const hasSelectionSnapshot =
-    payload.currentProviderId !== undefined ||
-    payload.runtimeProvider !== undefined ||
-    payload.currentModelId !== undefined;
-  const selectionPatch: Partial<SessionEntry> =
-    canHydrateSelection && hasSelectionSnapshot
-      ? {
-          currentProviderId: resolvedProviderId ?? "",
-          currentModelId: payload.currentModelId ?? "",
-        }
-      : {};
+  const resolvedSelection = payload.currentSelection
+    ? payload.currentSelection
+    : payload.currentProviderId && payload.currentModelId
+      ? { providerId: payload.currentProviderId, modelId: payload.currentModelId }
+      : undefined;
   return {
     persistedLoaded: true,
+    historyLoadFailure: null,
     historyPrependDisplayOffset: 0,
-    hasMore: payload.hasMore ?? false,
-    oldestMessageId: payload.oldestMessageId ?? null,
+    historyGaps: snapshotHistoryGaps({
+      blocks: payload.blocks,
+      hasMore: payload.hasMore ?? false,
+      oldestMessageId: payload.oldestMessageId ?? null,
+    }),
     lastAppliedMessageId: payload.maxMessageId ?? null,
+    lastAppliedContentRevision: payload.maxContentRevision ?? null,
     featureId: payload.featureId ?? null,
     sessionDbId: payload.sessionDbId ?? null,
     lifecycle:
       shouldPreservePromptLifecycle && existing ? existing.lifecycle : lifecycleWithPendingGate,
-    ...selectionPatch,
+    ...(canHydrateSelection && resolvedSelection ? { currentSelection: resolvedSelection } : {}),
     ...(payload.currentProfile ? { currentProfile: payload.currentProfile } : {}),
     ...(payload.permissionMode ? { permissionMode: payload.permissionMode } : {}),
     ...(payload.accessMode ? { accessMode: parseAccessMode(payload.accessMode) } : {}),
-    ...(canHydrateSelection && resolvedRuntimeProvider
-      ? { runtimeProvider: resolvedRuntimeProvider }
-      : {}),
     ...(payload.runtimeSessionId ? { runtimeSessionId: payload.runtimeSessionId } : {}),
     ...(payload.contextUsage !== undefined ? { contextUsage: payload.contextUsage } : {}),
     ...(payload.hasFileChanges !== undefined ? { hasFileChanges: payload.hasFileChanges } : {}),
-    ...(payload.pendingPlanApproval != null
-      ? { pendingPlanApproval: payload.pendingPlanApproval }
-      : {}),
     ...(permissionQueuePatch ?? {}),
     ...(decodedQuestion
       ? {
@@ -119,12 +112,10 @@ export function applyPersistedState(
   ctx: StoreAccessors,
   sessionId: string,
   payload: PersistedStatePayload,
-  planRestorePrefix: string,
 ): void {
   const {
     blocks,
     lifecycle,
-    pendingPlanApproval,
     pendingPermission: pendingPermissionSnapshot,
     pendingQuestions: pendingQuestionsSnapshot,
   } = payload;
@@ -144,9 +135,7 @@ export function applyPersistedState(
       : null;
 
   let lifecycleWithPendingGate = lifecycle;
-  if (pendingPlanApproval != null) {
-    lifecycleWithPendingGate = transitionTurn(lifecycle, { type: "plan_approval_requested" });
-  } else if (decodedPermission) {
+  if (decodedPermission) {
     lifecycleWithPendingGate = transitionTurn(lifecycle, { type: "permission_requested" });
   } else if (decodedQuestion) {
     lifecycleWithPendingGate = transitionTurn(lifecycle, { type: "question_requested" });
@@ -163,9 +152,7 @@ export function applyPersistedState(
     ? decodedPermission.requestId
     : decodedQuestion
       ? decodedQuestion.requestId
-      : pendingPlanApproval != null
-        ? existing?.pendingRequestId || `${planRestorePrefix}${Date.now()}`
-        : "";
+      : "";
 
   const tailPromptBoundary =
     existing && existing.blocks.length > 0 ? trimTailPromptTurnBoundary(existing.blocks) : null;
@@ -183,10 +170,13 @@ export function applyPersistedState(
     restoredRequestId,
   });
 
-  const enrichedBlocks = injectPlanIntoBlocks(blocks, pendingPlanApproval);
   if (existing && existing.blocks.length > 0) {
     const liveBlocks = tailPromptBoundary?.blocks ?? existing.blocks;
-    const mergedBlocks = mergeCanonicalBlocks(liveBlocks, enrichedBlocks);
+    const mergedBlocks = mergeCanonicalBlocks(
+      liveBlocks,
+      blocks,
+      existing.promptReceiptsAtSubmission,
+    );
     const todos = parseTodosFromBlocks(mergedBlocks);
     ctx.set(
       updateSession(ctx.get(), sessionId, {
@@ -200,7 +190,7 @@ export function applyPersistedState(
     return;
   }
 
-  const orderedBlocks = movePendingPromptBlocksToTail(enrichedBlocks);
+  const orderedBlocks = orderPendingPrompts(blocks, existing?.promptReceiptsAtSubmission);
   const todos = parseTodosFromBlocks(orderedBlocks);
   const session = ctx.getSession(sessionId);
 

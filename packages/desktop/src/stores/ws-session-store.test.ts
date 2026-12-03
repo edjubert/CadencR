@@ -1,9 +1,14 @@
+import { installSessionPresentationEffects } from "./ws-session-store";
+import { updateQuestionDraft, useQuestionDraftStore } from "./question-drafts";
+// @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { toast } from "sonner";
 import { useWsSessionStore, applyMutations, createStreamingState } from "./ws-session-store";
 import { BLOCK_CONTENT_MAX_CHARS, TRUNCATION_NOTICE } from "@/lib/block-content-budget";
 import { updateSession } from "./ws-session-types";
 import { invalidateWorktreeQueries } from "@/lib/worktreeQueries";
 import { forceReconnectAll } from "@/lib/ws-reconnect";
+import { setProviderCatalogMetadata } from "@/lib/provider-catalog-registry";
 
 vi.mock("@/lib/worktreeQueries", () => ({
   invalidateWorktreeQueries: vi.fn(),
@@ -58,7 +63,11 @@ class MockWebSocket {
 
 Object.assign(MockWebSocket, { OPEN: 1, CONNECTING: 0, CLOSED: 3 });
 
+let disposePresentation: () => void;
+
 beforeEach(() => {
+  disposePresentation = installSessionPresentationEffects({ onUserPromptDispatched: vi.fn() });
+  useQuestionDraftStore.setState({ drafts: new Map() });
   MockWebSocket.reset();
   canonicalMessageSequence = 1000;
   useWsSessionStore.setState({ sessions: {} });
@@ -69,6 +78,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  disposePresentation();
   // Disconnect all sessions to close WebSocket connections and clear pending state
   const store = useWsSessionStore.getState();
   for (const sessionId of Object.keys(store.sessions)) {
@@ -245,7 +255,7 @@ describe("ws-session-store", () => {
     expect(useWsSessionStore.getState().sessions["s1"]).toBeUndefined();
   });
 
-  it("destroy sends destroy envelope and closes connection", async () => {
+  it("release closes the connection without stopping the runtime", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
     await tick();
@@ -255,15 +265,11 @@ describe("ws-session-store", () => {
       action: "initialized",
       payload: { session_id: "srv-1" },
     });
-    store.destroy("s1");
-    const destroyMsg = JSON.parse(ws.sent[ws.sent.length - 1]);
-    expect(destroyMsg.action).toBe("destroy");
-    expect(destroyMsg.payload.session_id).toBe("srv-1");
+    store.release("s1");
+    const actions = ws.sent.map((raw) => JSON.parse(raw).action);
+    expect(actions).not.toContain("destroy");
     expect(ws.readyState).toBe(MockWebSocket.CLOSED);
-    expect(useWsSessionStore.getState().sessions["s1"].lifecycle).toEqual({
-      phase: "terminal",
-      reason: "completed",
-    });
+    expect(useWsSessionStore.getState().sessions["s1"]).toBeUndefined();
   });
 
   it("sendPrompt waits for the canonical backend event without marking the agent running", async () => {
@@ -339,6 +345,67 @@ describe("ws-session-store", () => {
         profile: "bedrock",
       },
     });
+  });
+
+  it("sends presence-aware runtime override patches including explicit null and false", async () => {
+    const { store, ws } = await connectInitializedSession();
+    const pending = store.setRuntimeOverrides("s1", { model: null, fast_mode: false });
+    const envelope = ws.sent.map((raw) => JSON.parse(raw)).at(-1);
+    expect(envelope).toMatchObject({
+      domain: "session",
+      action: "runtime_overrides.set",
+      payload: { session_id: "srv-1", runtime_overrides: { model: null, fast_mode: false } },
+    });
+    ws.simulateMessage({
+      domain: "session",
+      action: "runtime_overrides.set.ok",
+      ref: envelope.id,
+      payload: { ok: true },
+    });
+    await pending;
+  });
+
+  it("applies the confirmed snapshot from a correlated runtime override reply", async () => {
+    const { store, ws } = await connectInitializedSession();
+    const pending = store.setRuntimeOverrides("s1", { thinking_effort: null });
+    const envelope = JSON.parse(ws.sent[ws.sent.length - 1]);
+
+    expect(useWsSessionStore.getState().sessions["s1"].runtimeOverridesPending).toBe(true);
+    ws.simulateMessage({
+      domain: "session",
+      action: "runtime_overrides.changed",
+      ref: envelope.id,
+      payload: {
+        runtime_overrides: { model: null, thinking_effort: null, fast_mode: null },
+        effective: { model: "gpt-5", thinking_effort: "low", fast_mode: false },
+      },
+    });
+    await pending;
+
+    const session = useWsSessionStore.getState().sessions["s1"];
+    expect(session.runtimeOverrides).toEqual({
+      model: null,
+      thinking_effort: null,
+      fast_mode: null,
+    });
+    expect(session.currentThinkingEffort).toBe("low");
+    expect(session.runtimeOverridesPending).toBe(false);
+  });
+
+  it("rejects a failed runtime override without changing confirmed state", async () => {
+    const { store, ws } = await connectInitializedSession();
+    const pending = store.setRuntimeOverrides("s1", { fast_mode: false });
+    const envelope = JSON.parse(ws.sent[ws.sent.length - 1]);
+    expect(useWsSessionStore.getState().sessions["s1"].runtimeOverridesPending).toBe(true);
+    ws.simulateMessage({
+      domain: "session",
+      action: "error",
+      ref: envelope.id,
+      payload: { error: "Profile rejected" },
+    });
+    await expect(pending).rejects.toThrow("Profile rejected");
+    expect(useWsSessionStore.getState().sessions["s1"].runtimeOverrides).toBeUndefined();
+    expect(useWsSessionStore.getState().sessions["s1"].runtimeOverridesPending).toBe(false);
   });
 
   it("sendPrompt marks mid-turn messages as pending when prompt receipts are supported", async () => {
@@ -699,6 +766,7 @@ describe("ws-session-store", () => {
     store.setPermissionMode("s1", "plan");
     expect(ws.sent).toHaveLength(0);
     expect(useWsSessionStore.getState().sessions["s1"].permissionMode).toBe("plan");
+    expect(useWsSessionStore.getState().sessions["s1"].pendingInitPermissionMode).toBe("plan");
 
     ws.simulateMessage({
       domain: "session",
@@ -713,6 +781,159 @@ describe("ws-session-store", () => {
       session_id: "srv-1",
       mode: "plan",
     });
+    expect(useWsSessionStore.getState().sessions["s1"].pendingInitPermissionMode).toBeNull();
+  });
+
+  it("does not replay a permission mode already acknowledged by initialization", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPermissionMode("s1", "plan");
+    store.sendPrompt("s1", "hello");
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "codex_cli", permission_mode: "plan" },
+    });
+    expect(ws.sent.map((raw) => JSON.parse(raw).action)).toEqual(["prompt.send"]);
+    expect(useWsSessionStore.getState().sessions.s1).toMatchObject({
+      permissionMode: "plan",
+      pendingInitPermissionMode: null,
+    });
+  });
+
+  it.each(["autoReview", "default", "fullAccess"] as const)(
+    "replays a pre-init %s access choice before the first queued prompt",
+    async (mode) => {
+      const store = useWsSessionStore.getState();
+      store.connect("s1");
+      await tick();
+      const ws = getWs();
+      store.setAccessMode("s1", mode);
+      store.sendPrompt("s1", "hello");
+      const confirmedMode = mode === "default" ? "autoReview" : "default";
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "initialized",
+        payload: { session_id: "srv-1", provider: "codex_cli", access_mode: confirmedMode },
+      });
+
+      const sent = ws.sent.map((raw) => JSON.parse(raw));
+      expect(sent.map((envelope) => envelope.action)).toEqual(["access_mode.set", "prompt.send"]);
+      expect(sent[0].payload).toEqual({ session_id: "srv-1", mode });
+      expect(useWsSessionStore.getState().sessions["s1"].accessMode).toBe(confirmedMode);
+      expect(useWsSessionStore.getState().sessions["s1"].pendingInitAccessMode).toBeNull();
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "access_mode.changed",
+        payload: { mode },
+      });
+      expect(useWsSessionStore.getState().sessions["s1"].accessMode).toBe(mode);
+    },
+  );
+
+  it.each(["autoReview", "default", "fullAccess"] as const)(
+    "consumes a pre-init %s choice already confirmed by initialization without replay",
+    async (mode) => {
+      const store = useWsSessionStore.getState();
+      store.connect("s1");
+      await tick();
+      const ws = getWs();
+      store.setAccessMode("s1", mode);
+      store.sendPrompt("s1", "hello");
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "initialized",
+        payload: { session_id: "srv-1", provider: "codex_cli", access_mode: mode },
+      });
+
+      expect(ws.sent.map((raw) => JSON.parse(raw).action)).toEqual(["prompt.send"]);
+      expect(useWsSessionStore.getState().sessions["s1"].accessMode).toBe(mode);
+      expect(useWsSessionStore.getState().sessions["s1"].pendingInitAccessMode).toBeNull();
+    },
+  );
+
+  it.each([undefined, "unknown"])(
+    "replays an explicit default when initialization does not confirm its mode: %s",
+    async (reportedMode) => {
+      const store = useWsSessionStore.getState();
+      store.connect("s1");
+      await tick();
+      const ws = getWs();
+      store.setAccessMode("s1", "default");
+      store.sendPrompt("s1", "hello");
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "initialized",
+        payload: { session_id: "srv-1", provider: "codex_cli", access_mode: reportedMode },
+      });
+
+      const sent = ws.sent.map((raw) => JSON.parse(raw));
+      expect(sent.map((envelope) => envelope.action)).toEqual(["access_mode.set", "prompt.send"]);
+      expect(sent[0].payload.mode).toBe("default");
+      expect(useWsSessionStore.getState().sessions["s1"].pendingInitAccessMode).toBeNull();
+    },
+  );
+
+  it("consumes the latest pre-init access choice even without a queued prompt", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setAccessMode("s1", "fullAccess");
+    store.setAccessMode("s1", "autoReview");
+    const initialized = {
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "codex_cli", access_mode: "default" },
+    };
+
+    ws.simulateMessage(initialized);
+    ws.simulateMessage(initialized);
+
+    const accessChanges = ws.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((envelope) => envelope.action === "access_mode.set");
+    expect(accessChanges).toHaveLength(1);
+    expect(accessChanges[0].payload.mode).toBe("autoReview");
+    expect(useWsSessionStore.getState().sessions["s1"].pendingInitAccessMode).toBeNull();
+  });
+
+  it("keeps the initialized access policy when no pre-init choice was made", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "codex_cli", access_mode: "autoReview" },
+    });
+
+    expect(useWsSessionStore.getState().sessions["s1"].accessMode).toBe("autoReview");
+    // Nothing was picked before init: nothing is replayed.
+    expect(ws.sent).toHaveLength(0);
+  });
+
+  it("drops a pre-init access choice if the resolved provider has no access modes", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setAccessMode("s1", "autoReview");
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "claude_code" },
+    });
+
+    expect(ws.sent).toHaveLength(0);
+    expect(useWsSessionStore.getState().sessions["s1"].pendingInitAccessMode).toBeNull();
   });
 
   // Regression test for the first-prompt permission-mode race: pre-init
@@ -751,6 +972,114 @@ describe("ws-session-store", () => {
     });
   });
 
+  it("accepts an initialized provider with an empty model", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    getWs().simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "pi-acp", model: "" },
+    });
+    expect(useWsSessionStore.getState().sessions.s1.currentSelection).toEqual({
+      providerId: "pi-acp",
+      modelId: "",
+    });
+  });
+
+  it("does not replay a built-in permission mode to an installed ACP provider", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+
+    store.sendPrompt("s1", "hello");
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "pi-acp" },
+    });
+
+    const sent = ws.sent.map((raw) => JSON.parse(raw));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      action: "prompt.send",
+      payload: { session_id: "srv-1", text: "hello" },
+    });
+  });
+
+  // A new entry is seeded with Claude's `auto`; replaying it to a session that
+  // initialized on Codex made the backend answer MODE_NOT_SUPPORTED (a toast
+  // on every new non-Claude conversation). The backend already runs the mode
+  // it reports, so it is adopted and nothing is replayed.
+  it("adopts the backend's mode when the seeded one doesn't fit the provider", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    expect(useWsSessionStore.getState().sessions.s1.permissionMode).toBe("auto");
+
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "codex_cli", permission_mode: "default" },
+    });
+
+    expect(useWsSessionStore.getState().sessions.s1.permissionMode).toBe("default");
+    expect(ws.sent).toHaveLength(0);
+  });
+
+  it("adopts the confirmed provider default even when the provider also supports the UI seed", async () => {
+    const provider = "example-acp";
+    setProviderCatalogMetadata([
+      {
+        id: provider,
+        label: "Example ACP",
+        modes: [
+          { id: "default", label: "Default" },
+          { id: "auto", label: "Auto" },
+        ],
+      },
+    ]);
+    try {
+      useWsSessionStore.getState().connect("s1");
+      await tick();
+      const ws = getWs();
+      expect(useWsSessionStore.getState().sessions.s1.permissionMode).toBe("auto");
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "initialized",
+        payload: { session_id: "srv-1", provider, permission_mode: "default" },
+      });
+
+      expect(useWsSessionStore.getState().sessions.s1.permissionMode).toBe("default");
+      expect(ws.sent).toHaveLength(0);
+    } finally {
+      setProviderCatalogMetadata([]);
+    }
+  });
+
+  it("keeps a valid mode picked while session.init was in flight", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+
+    store.setPermissionMode("s1", "plan");
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1", provider: "codex_cli", permission_mode: "default" },
+    });
+
+    expect(useWsSessionStore.getState().sessions.s1.permissionMode).toBe("plan");
+    expect(JSON.parse(ws.sent[0])).toMatchObject({
+      action: "mode.set",
+      payload: { mode: "plan" },
+    });
+  });
+
   it("setPersistedState sets blocks and lifecycle", () => {
     // Ensure session exists first
     useWsSessionStore.getState().connect("s1");
@@ -768,20 +1097,140 @@ describe("ws-session-store", () => {
     expect(session.persistedLoaded).toBe(true);
   });
 
+  // Found in review: the history snapshot is read before the socket joins the
+  // stream, and the backend writes text deltas up to one flush window after
+  // forwarding them. The next delta then extended the snapshot's shorter copy
+  // and the text in between never showed. The reader's catch-up restates the
+  // whole block first.
+  it("a mid-stream catch-up restores text the history snapshot was missing", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPersistedState("s1", {
+      blocks: [{ id: "msg-5", type: "text" as const, content: "Hel" }],
+      lifecycle: { phase: "active" },
+    });
+    const stream = (seq: number, event: Record<string, unknown>): void =>
+      ws.simulateMessage({
+        domain: "session",
+        action: "message",
+        payload: {
+          seq,
+          blocks: [{ type: "stream_event", session_id: "rt", agent_message_id: 5, event }],
+        },
+      });
+    stream(1, {
+      type: "content_block_snapshot",
+      index: 0,
+      streaming: true,
+      content_block: { type: "text", text: "Hello" },
+    });
+    stream(2, {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text: " world" },
+    });
+
+    const blocks = useWsSessionStore.getState().sessions.s1.blocks;
+    expect(blocks.filter((block) => block.id === "msg-5")).toEqual([
+      expect.objectContaining({ type: "text", content: "Hello world" }),
+    ]);
+  });
+
+  it("a catch-up keeps the block's model and time, and claims only a free open index", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPersistedState("s1", {
+      blocks: [
+        {
+          id: "msg-5",
+          type: "text" as const,
+          content: "Hel",
+          model: "model-a",
+          createdAt: "2026-11-23 10:00:00",
+        },
+      ],
+      lifecycle: { phase: "active" },
+    });
+    const send = (seq: number, id: number, event: Record<string, unknown>): void =>
+      ws.simulateMessage({
+        domain: "session",
+        action: "message",
+        payload: {
+          seq,
+          blocks: [{ type: "stream_event", session_id: "rt", agent_message_id: id, event }],
+        },
+      });
+    send(1, 5, {
+      type: "content_block_snapshot",
+      index: 0,
+      streaming: true,
+      content_block: { type: "text", text: "Hello" },
+    });
+    // An ended block of another scope at index 0 must not take the index.
+    send(2, 4, {
+      type: "content_block_snapshot",
+      index: 0,
+      streaming: false,
+      content_block: { type: "text", text: "earlier", created_at: "2026-11-23 09:59:00" },
+    });
+    send(3, 5, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "!" } });
+
+    const blocks = useWsSessionStore.getState().sessions.s1.blocks;
+    expect(blocks.find((block) => block.id === "msg-5")).toMatchObject({
+      content: "Hello!",
+      model: "model-a",
+      createdAt: "2026-11-23 10:00:00",
+    });
+    expect(blocks.find((block) => block.id === "msg-4")?.content).toBe("earlier");
+  });
+
+  it("a catch-up for a block the snapshot lacks appends it once", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    store.setPersistedState("s1", { blocks: [], lifecycle: { phase: "active" } });
+    ws.simulateMessage({
+      domain: "session",
+      action: "message",
+      payload: {
+        seq: 1,
+        blocks: [
+          {
+            type: "stream_event",
+            session_id: "rt",
+            agent_message_id: 9,
+            event: {
+              type: "content_block_snapshot",
+              index: 1,
+              content_block: { type: "thinking", thinking: "weighing" },
+            },
+          },
+        ],
+      },
+    });
+    expect(useWsSessionStore.getState().sessions.s1.blocks).toEqual([
+      expect.objectContaining({ id: "msg-9", type: "thinking", content: "weighing" }),
+    ]);
+  });
+
   it("setPersistedState restores provider, model, and runtime session metadata", () => {
     useWsSessionStore.getState().connect("s1");
     useWsSessionStore.getState().setPersistedState("s1", {
       blocks: [{ id: "b1", type: "text" as const, content: "restored" }],
       lifecycle: { phase: "terminal", reason: "completed" },
-      currentProviderId: "opencode",
-      currentModelId: "openai/gpt-5.3-codex",
-      runtimeProvider: "opencode",
+      currentSelection: { providerId: "opencode", modelId: "openai/gpt-5.3-codex" },
       runtimeSessionId: "ses_live_123",
     });
     const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("opencode");
-    expect(session.currentModelId).toBe("openai/gpt-5.3-codex");
-    expect(session.runtimeProvider).toBe("opencode");
+    expect(session.currentSelection).toEqual({
+      providerId: "opencode",
+      modelId: "openai/gpt-5.3-codex",
+    });
     expect(session.runtimeSessionId).toBe("ses_live_123");
   });
 
@@ -789,13 +1238,13 @@ describe("ws-session-store", () => {
     // Regression: a re-seed (app relaunch, dev HMR reload, reconnect rebuild)
     // must rehydrate the persisted mode rather than keep the createSessionEntry
     // default. Without this, sticky bypassPermissions silently reverts to
-    // acceptEdits.
+    // the provider default.
     useWsSessionStore.getState().connect("s1");
-    expect(useWsSessionStore.getState().sessions["s1"].permissionMode).toBe("acceptEdits");
+    expect(useWsSessionStore.getState().sessions["s1"].permissionMode).toBe("auto");
     useWsSessionStore.getState().setPersistedState("s1", {
       blocks: [{ id: "b1", type: "text" as const, content: "restored" }],
       lifecycle: { phase: "terminal", reason: "completed" },
-      currentProviderId: "claude_code",
+      currentSelection: { providerId: "claude_code", modelId: "opus" },
       permissionMode: "bypassPermissions",
     });
     expect(useWsSessionStore.getState().sessions["s1"].permissionMode).toBe("bypassPermissions");
@@ -806,22 +1255,9 @@ describe("ws-session-store", () => {
     useWsSessionStore.getState().setPersistedState("s1", {
       blocks: [{ id: "b1", type: "text" as const, content: "restored" }],
       lifecycle: { phase: "terminal", reason: "completed" },
-      currentProviderId: "claude_code",
+      currentSelection: { providerId: "claude_code", modelId: "haiku" },
     });
-    expect(useWsSessionStore.getState().sessions["s1"].permissionMode).toBe("acceptEdits");
-  });
-
-  it("setPersistedState uses runtimeProvider as currentProviderId when provider field is omitted", () => {
-    useWsSessionStore.getState().connect("s1");
-    useWsSessionStore.getState().setPersistedState("s1", {
-      blocks: [{ id: "b1", type: "text" as const, content: "restored" }],
-      lifecycle: { phase: "terminal", reason: "completed" },
-      runtimeProvider: "opencode",
-      currentModelId: "openai/gpt-5.3-codex",
-    });
-    const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("opencode");
-    expect(session.runtimeProvider).toBe("opencode");
+    expect(useWsSessionStore.getState().sessions["s1"].permissionMode).toBe("auto");
   });
 
   it("runtime_session_id action sets runtimeSessionId on the session", async () => {
@@ -909,7 +1345,7 @@ describe("ws-session-store", () => {
     // to rebuild the per-connection handle on the backend.
     expect(session.serverSessionId).toBe("srv-1");
     expect(session.runtimeSessionId).toBe("uuid-abc-123");
-    expect(session.conn).toBeNull();
+    expect(session).not.toHaveProperty("conn");
   });
 
   it("re-emits session.init on reconnect to rebuild the backend handle", async () => {
@@ -1020,6 +1456,27 @@ describe("ws-session-store", () => {
     expect(session.lifecycle).toEqual({ phase: "terminal", reason: "denied" });
   });
 
+  it("drops a gate the backend reports already closed (STALE_GATE) without an error", async () => {
+    const { ws, store } = await connectInitializedSession();
+    simulatePermissionRequest(ws, "perm-1");
+    const blocksBefore = useWsSessionStore.getState().sessions["s1"].blocks.length;
+
+    store.closeGate("s1", "escape");
+    const closeEnvelope = JSON.parse(ws.sent[ws.sent.length - 1]);
+    // Answered over the API meanwhile: the backend has no open gate left.
+    ws.simulateMessage({
+      domain: "session",
+      action: "error",
+      ref: closeEnvelope.id,
+      payload: { code: "STALE_GATE", message: "no gate is open" },
+    });
+
+    const session = useWsSessionStore.getState().sessions["s1"];
+    expect(session.pendingPermission).toBeNull();
+    expect(session.pendingRequestId).toBe("");
+    expect(session.blocks).toHaveLength(blocksBefore);
+  });
+
   it("drops stale gate state when the backend reports SESSION_NOT_FOUND", async () => {
     const { ws } = await connectInitializedSession();
     simulatePermissionRequest(ws, "perm-1");
@@ -1118,13 +1575,14 @@ describe("ws-session-store", () => {
     const { store, ws } = await connectInitializedSession();
     simulatePermissionRequest(ws, "perm-retry");
 
-    store.respondToPermission("s1", "perm-retry", "allow_once");
-    const respondEnvelope = JSON.parse(ws.sent[ws.sent.length - 1]);
-    // Simulate the WS-level null payload that `sendRequest` resolves with on
-    // timeout — the gate stays so the user can retry once the WS recovers.
-    const session = useWsSessionStore.getState().sessions["s1"];
-    const cb = session.pendingWsRequests.get(respondEnvelope.id);
-    cb?.(null);
+    // Exercise the request timer: the gate stays so the user can retry.
+    vi.useFakeTimers();
+    try {
+      store.respondToPermission("s1", "perm-retry", "allow_once");
+      await vi.advanceTimersByTimeAsync(10_000);
+    } finally {
+      vi.useRealTimers();
+    }
     await tick();
 
     const after = useWsSessionStore.getState().sessions["s1"];
@@ -1132,77 +1590,162 @@ describe("ws-session-store", () => {
     expect(after.submittingPermissionRequestId).toBeNull();
   });
 
-  it("new session keeps provider and model empty until initialization", async () => {
+  it.each(["error", "timeout"])(
+    "keeps question and draft on %s, then cleans only after ack",
+    async (failure) => {
+      const { store, ws } = await connectInitializedSession();
+      useWsSessionStore.setState(
+        updateSession(useWsSessionStore.getState(), "s1", { sessionDbId: 7 }),
+      );
+      simulateQuestionRequest(ws, "q-retry");
+      updateQuestionDraft({ sessionId: 7, requestId: "q-retry" }, (draft) => ({
+        ...draft,
+        freeText: "kept",
+      }));
+      const toastError = vi.spyOn(toast, "error");
+      store.respondToQuestion("s1", [["Sonnet"]]);
+      const first = lastSentEnvelope(ws, "permission.respond");
+      store.respondToQuestion("s1", [["Sonnet"]]);
+      expect(lastSentEnvelope(ws, "permission.respond").id).toBe(first.id);
+      expect(useWsSessionStore.getState().sessions.s1.pendingRequestId).toBe("q-retry");
+      ws.simulateMessage({
+        domain: "session",
+        action: "error",
+        ref: String(first.id),
+        payload: failure === "timeout" ? null : { code: "DB_ERROR", message: "Disk full" },
+      });
+      await tick();
+      const after = useWsSessionStore.getState().sessions.s1;
+      expect(after.pendingQuestions).toHaveLength(1);
+      expect(after.submittingPermissionRequestId).toBeNull();
+      // The answer failed, not the turn: a toast names it, and the
+      // conversation gets no "the agent ended its turn" error.
+      expect(after.blocks.some((block) => block.type === "error")).toBe(false);
+      expect(after.lifecycle.phase).not.toBe("error");
+      expect(toastError).toHaveBeenCalledWith("Couldn't send your response", {
+        description: failure === "timeout" ? "Permission response timed out." : "Disk full",
+      });
+      toastError.mockRestore();
+      expect(useQuestionDraftStore.getState().drafts.get(7)?.draft.freeText).toBe("kept");
+      store.respondToQuestion("s1", [["Sonnet"]]);
+      const retry = lastSentEnvelope(ws, "permission.respond");
+      expect(retry.payload).toEqual(first.payload);
+      ws.simulateMessage({ domain: "session", action: "ack", ref: String(retry.id), payload: {} });
+      await tick();
+      expect(useWsSessionStore.getState().sessions.s1.pendingQuestions).toEqual([]);
+      expect(useQuestionDraftStore.getState().drafts.has(7)).toBe(false);
+    },
+  );
+
+  it("keeps a draft on failed close and removes it on confirmed close/replacement", async () => {
+    const { store, ws } = await connectInitializedSession();
+    useWsSessionStore.setState(
+      updateSession(useWsSessionStore.getState(), "s1", { sessionDbId: 7 }),
+    );
+    simulateQuestionRequest(ws, "q-close");
+    updateQuestionDraft({ sessionId: 7, requestId: "q-close" }, (draft) => ({
+      ...draft,
+      freeText: "kept",
+    }));
+    store.closeGate("s1", "escape");
+    ws.simulateMessage({
+      domain: "session",
+      action: "error",
+      payload: { code: "DB_ERROR", message: "Disk full" },
+    });
+    expect(useQuestionDraftStore.getState().drafts.has(7)).toBe(true);
+    ws.simulateMessage({
+      domain: "session",
+      action: "gate.closed",
+      payload: { request_id: "q-close", reason: "escape" },
+    });
+    expect(useQuestionDraftStore.getState().drafts.has(7)).toBe(false);
+    simulateQuestionRequest(ws, "q-new");
+    updateQuestionDraft({ sessionId: 7, requestId: "q-new" }, (draft) => ({
+      ...draft,
+      freeText: "new",
+    }));
+    store.respondToQuestion("s1", [["Sonnet"]]);
+    const response = lastSentEnvelope(ws, "permission.respond");
+    simulateQuestionRequest(ws, "q-replaced");
+    updateQuestionDraft({ sessionId: 7, requestId: "q-replaced" }, (draft) => ({
+      ...draft,
+      freeText: "replacement",
+    }));
+    ws.simulateMessage({ domain: "session", action: "ack", ref: String(response.id), payload: {} });
+    await tick();
+    expect(useWsSessionStore.getState().sessions.s1.pendingRequestId).toBe("q-replaced");
+    expect(
+      useWsSessionStore.getState().sessions.s1.permissionResponseMessageUuids.has("q-new"),
+    ).toBe(false);
+    expect(useQuestionDraftStore.getState().drafts.get(7)?.draft.freeText).toBe("replacement");
+  });
+
+  it("new session starts with no selection until the backend confirms one", async () => {
     useWsSessionStore.getState().connect("s1");
     await tick();
     const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("");
-    expect(session.currentModelId).toBe("");
+    expect(session.currentSelection).toBeNull();
   });
 
-  it("initSession waits for initialized before applying provider and model", async () => {
+  it("initSession does not optimistically write currentSelection", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
     await tick();
-    store.initSession("s1", {
-      provider: "opencode",
-      model: "lmstudio/qwen-3.6:35b-a3b",
-    });
+    store.initSession("s1", { provider: "claude_code", model: "claude-haiku-4-5-20251001" });
     const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("");
-    expect(session.currentModelId).toBe("");
+    expect(session.currentSelection).toBeNull();
   });
 
-  it("initSession without model keeps the pending selection empty", async () => {
+  it("session.initialized applies the server-confirmed provider/model pair", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
     await tick();
-    store.initSession("s1", { cwd: "/tmp" });
-    const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentModelId).toBe("");
-  });
-
-  it("session.initialized with model updates currentModelId from server", async () => {
-    const store = useWsSessionStore.getState();
-    store.connect("s1");
-    await tick();
+    // Frontend sends settings provider/model on init, but the pair is not
+    // written locally until the backend confirms it.
     store.initSession("s1", { provider: "claude_code", model: "opus[1m]" });
-    expect(useWsSessionStore.getState().sessions["s1"].currentModelId).toBe("");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toBeNull();
 
-    // Server responds with the stored model from the DB (last used)
+    // Server responds with the stored provider/model from the DB (last used)
     const ws = MockWebSocket.instances[0];
     ws.simulateMessage({
       domain: "session",
       action: "initialized",
-      payload: {
-        session_id: "42",
-        provider: "claude_code",
-        model: "claude-haiku-4-5-20251001",
-      },
+      payload: { session_id: "42", provider: "claude_code", model: "claude-haiku-4-5-20251001" },
     });
-    expect(useWsSessionStore.getState().sessions["s1"].currentModelId).toBe(
-      "claude-haiku-4-5-20251001",
-    );
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "claude-haiku-4-5-20251001",
+    });
   });
 
-  it("session.initialized without selection fields preserves a hydrated selection", async () => {
+  it("session.initialized clears an old model when the authoritative provider has no model", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
     await tick();
-    useWsSessionStore.setState((state) =>
-      updateSession(state, "s1", {
-        currentProviderId: "claude_code",
-        currentModelId: "opus[1m]",
-      }),
-    );
 
     const ws = MockWebSocket.instances[0];
     ws.simulateMessage({
       domain: "session",
       action: "initialized",
-      payload: { session_id: "42" },
+      payload: { session_id: "42", provider: "claude_code", model: "opus[1m]" },
     });
-    expect(useWsSessionStore.getState().sessions["s1"].currentModelId).toBe("opus[1m]");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "opus[1m]",
+    });
+
+    // The model is optional in the protocol. Do not retain the old
+    // provider and model when the backend confirms a different runtime.
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "42", provider: "codex_cli" },
+    });
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "codex_cli",
+      modelId: "",
+    });
   });
 
   it("session.initialized with codex permission mode updates the stored access chip", async () => {
@@ -1225,7 +1768,7 @@ describe("ws-session-store", () => {
     expect(session.accessMode).toBe("fullAccess");
   });
 
-  it("session.initialized with Cursor access mode updates the stored access chip", async () => {
+  it("session.initialized with a provider-neutral access mode updates the access chip", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
     await tick();
@@ -1235,7 +1778,7 @@ describe("ws-session-store", () => {
       action: "initialized",
       payload: {
         session_id: "42",
-        provider: "cursor",
+        provider: "codex_cli",
         access_mode: "autoReview",
       },
     });
@@ -1260,12 +1803,14 @@ describe("ws-session-store", () => {
     });
 
     const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("claude_code");
-    expect(session.currentModelId).toBe("claude-sonnet-4-5");
+    expect(session.currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "claude-sonnet-4-5",
+    });
     expect(session.currentProfile).toBe("bedrock");
   });
 
-  it("session.profile.changed updates profile without changing provider or model", async () => {
+  it("session.profile.changed applies its confirmed effective runtime snapshot", async () => {
     const store = useWsSessionStore.getState();
     store.connect("s1");
     await tick();
@@ -1287,13 +1832,35 @@ describe("ws-session-store", () => {
         provider: "claude_code",
         model: "claude-opus-4-5",
         profile: "bedrock",
+        effective: { model: "claude-haiku", thinking_effort: "low", fast_mode: false },
       },
     });
 
     const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("claude_code");
-    expect(session.currentModelId).toBe("claude-sonnet-4-5");
+    expect(session.currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "claude-haiku",
+    });
     expect(session.currentProfile).toBe("bedrock");
+    expect(session.currentThinkingEffort).toBe("low");
+  });
+
+  it("accepts only a complete confirmed runtime override snapshot", async () => {
+    const { ws } = await connectInitializedSession();
+    ws.simulateMessage({
+      domain: "session",
+      action: "runtime_overrides.changed",
+      payload: {
+        runtime_overrides: { model: null, thinking_effort: "high", fast_mode: false },
+        effective: { model: "gpt-5", thinking_effort: "high", fast_mode: false },
+      },
+    });
+    expect(useWsSessionStore.getState().sessions["s1"].runtimeOverrides).toEqual({
+      model: null,
+      thinking_effort: "high",
+      fast_mode: false,
+    });
+    expect(useWsSessionStore.getState().sessions["s1"].currentThinkingEffort).toBe("high");
   });
 
   it("session.access_mode.changed updates the stored access chip", async () => {
@@ -1321,7 +1888,7 @@ describe("ws-session-store", () => {
     ws.simulateMessage({
       domain: "session",
       action: "initialized",
-      payload: { session_id: "42", provider: "claude_code" },
+      payload: { session_id: "42", provider: "claude_code", model: "opus" },
     });
     ws.simulateMessage({
       domain: "session",
@@ -1351,9 +1918,10 @@ describe("ws-session-store", () => {
     });
 
     const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("opencode");
-    expect(session.runtimeProvider).toBe("opencode");
-    expect(session.currentModelId).toBe("openai/gpt-5.3-codex");
+    expect(session.currentSelection).toEqual({
+      providerId: "opencode",
+      modelId: "openai/gpt-5.3-codex",
+    });
   });
 
   it("setProvider waits for provider.set.ok before mutating local state", async () => {
@@ -1369,21 +1937,92 @@ describe("ws-session-store", () => {
 
     useWsSessionStore.setState((state) =>
       updateSession(state, "s1", {
-        currentProviderId: "stale-provider",
-        currentModelId: "stale-model",
+        currentSelection: { providerId: "stale-provider", modelId: "stale-model" },
       }),
     );
     store.setProvider("s1", "claude_code");
-    expect(useWsSessionStore.getState().sessions["s1"].currentProviderId).toBe("stale-provider");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "stale-provider",
+      modelId: "stale-model",
+    });
 
     ws.simulateMessage({
       domain: "session",
       action: "provider.set.ok",
-      payload: { provider: "claude_code" },
+      payload: { provider: "claude_code", model: "opus" },
     });
-    const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("claude_code");
-    expect(session.currentModelId).toBe("");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "opus",
+    });
+  });
+
+  it("provider confirmation replaces profile and override state together", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    useWsSessionStore.setState((state) =>
+      updateSession(state, "s1", {
+        currentSelection: { providerId: "claude_code", modelId: "opus" },
+        currentProfile: "bedrock",
+        currentThinkingEffort: "high",
+        fastMode: true,
+        runtimeOverrides: { model: "opus", thinking_effort: "high", fast_mode: true },
+      }),
+    );
+    ws.simulateMessage({
+      domain: "session",
+      action: "provider.set.ok",
+      payload: {
+        provider: "codex_cli",
+        model: "chosen-model",
+        profile: "codex-home",
+        thinking_effort: null,
+        fast_mode: false,
+        runtime_overrides: { model: "chosen-model", thinking_effort: null, fast_mode: false },
+      },
+    });
+    expect(useWsSessionStore.getState().sessions.s1).toMatchObject({
+      currentSelection: { providerId: "codex_cli", modelId: "chosen-model" },
+      currentProfile: "codex-home",
+      currentThinkingEffort: undefined,
+      fastMode: false,
+      runtimeOverrides: { model: "chosen-model", thinking_effort: null, fast_mode: false },
+    });
+    ws.simulateMessage({
+      domain: "session",
+      action: "provider.set.ok",
+      payload: {
+        provider: "cursor",
+        model: "auto",
+        profile: null,
+        thinking_effort: null,
+        fast_mode: false,
+        runtime_overrides: { model: null, thinking_effort: null, fast_mode: null },
+      },
+    });
+    expect(useWsSessionStore.getState().sessions.s1.currentProfile).toBeUndefined();
+  });
+
+  it("setProvider with modelId sends the model in the payload", async () => {
+    const store = useWsSessionStore.getState();
+    store.connect("s1");
+    await tick();
+    const ws = getWs();
+    ws.simulateMessage({
+      domain: "session",
+      action: "initialized",
+      payload: { session_id: "srv-1" },
+    });
+
+    store.setProvider("s1", "claude_code", "sonnet");
+    const sent = JSON.parse(ws.sent.at(-1) ?? "{}");
+    expect(sent).toMatchObject({
+      domain: "session",
+      action: "provider.set",
+      payload: { provider: "claude_code", model: "sonnet" },
+    });
   });
 
   it("setModel sends catalog ownership and waits for model.set.ok", async () => {
@@ -1398,10 +2037,15 @@ describe("ws-session-store", () => {
     });
 
     useWsSessionStore.setState((state) =>
-      updateSession(state, "s1", { currentModelId: "opus[1m]" }),
+      updateSession(state, "s1", {
+        currentSelection: { providerId: "claude_code", modelId: "opus[1m]" },
+      }),
     );
     store.setModel("s1", "haiku", "claude_code");
-    expect(useWsSessionStore.getState().sessions["s1"].currentModelId).toBe("opus[1m]");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "opus[1m]",
+    });
     const request = JSON.parse(ws.sent.at(-1) ?? "{}");
     expect(request.payload).toMatchObject({
       session_id: "srv-1",
@@ -1412,11 +2056,12 @@ describe("ws-session-store", () => {
     ws.simulateMessage({
       domain: "session",
       action: "model.set.ok",
-      payload: { provider: "claude_code", model: "haiku" },
+      payload: { model: "haiku", provider: "claude_code" },
     });
-    const session = useWsSessionStore.getState().sessions["s1"];
-    expect(session.currentProviderId).toBe("claude_code");
-    expect(session.currentModelId).toBe("haiku");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "haiku",
+    });
   });
 
   it("model.set.ok preserves tokens and drops the outgoing model's context window", async () => {
@@ -1431,7 +2076,7 @@ describe("ws-session-store", () => {
     });
     useWsSessionStore.setState((state) =>
       updateSession(state, "s1", {
-        currentModelId: "opus",
+        currentSelection: { providerId: "claude_code", modelId: "opus" },
         contextUsage: {
           inputTokens: 12345,
           outputTokens: 6789,
@@ -1444,16 +2089,19 @@ describe("ws-session-store", () => {
     ws.simulateMessage({
       domain: "session",
       action: "model.set.ok",
-      payload: { provider: "claude_code", model: "sonnet" },
+      payload: { model: "sonnet", provider: "claude_code" },
     });
 
     const usage = useWsSessionStore.getState().sessions["s1"].contextUsage;
-    expect(useWsSessionStore.getState().sessions["s1"].currentModelId).toBe("sonnet");
+    expect(useWsSessionStore.getState().sessions["s1"].currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "sonnet",
+    });
     expect(usage?.inputTokens).toBe(12345);
     expect(usage?.outputTokens).toBe(6789);
     // The backend could not seed a window for the incoming model, and the
-    // outgoing model's does not describe it — 200k against a 1M model reads 5x
-    // too high. Hide the bar until the next authoritative event instead.
+    // outgoing model's does not describe it — hide the bar until the next
+    // authoritative event instead of misscaling against the old window.
     expect(usage?.contextWindow).toBeNull();
   });
 
@@ -1469,7 +2117,7 @@ describe("ws-session-store", () => {
     });
     useWsSessionStore.setState((state) =>
       updateSession(state, "s1", {
-        currentModelId: "opus",
+        currentSelection: { providerId: "claude_code", modelId: "opus" },
         contextUsage: {
           inputTokens: 1000,
           outputTokens: 200,
@@ -1482,11 +2130,7 @@ describe("ws-session-store", () => {
     ws.simulateMessage({
       domain: "session",
       action: "model.set.ok",
-      payload: {
-        provider: "claude_code",
-        model: "claude-opus-4-7[1m]",
-        context_window: 1_000_000,
-      },
+      payload: { model: "claude-opus-4-7[1m]", provider: "claude_code", context_window: 1_000_000 },
     });
 
     const usage = useWsSessionStore.getState().sessions["s1"].contextUsage;
@@ -1494,6 +2138,59 @@ describe("ws-session-store", () => {
     expect(usage?.outputTokens).toBe(200);
     expect(usage?.contextWindow).toBe(1_000_000);
   });
+
+  it.each(["model.set.ok", "initialized"] as const)(
+    "%s invalidates the old configuration after a model switch or a provider switch on reconnect",
+    async (action) => {
+      const { ws } = await connectInitializedSession();
+      ws.simulateMessage({
+        domain: "session",
+        action: "runtime_session_id",
+        payload: { runtime_session_id: "runtime-1" },
+      });
+      ws.simulateMessage({
+        domain: "session",
+        action: "config.snapshot",
+        payload: {
+          session_id: "srv-1",
+          config: {
+            options: [
+              {
+                id: "model",
+                name: "Model",
+                type: "select",
+                current_value: "opus",
+                choices: {
+                  layout: "ungrouped",
+                  options: [{ name: "Opus", value: "opus" }],
+                },
+              },
+            ],
+          },
+        },
+      });
+
+      expect(useWsSessionStore.getState().sessions.s1.sessionConfigSupported).toBe(true);
+      ws.simulateMessage({
+        domain: "session",
+        action,
+        payload: {
+          session_id: "srv-1",
+          provider: action === "initialized" ? "codex_cli" : "claude_code",
+          model: action === "initialized" ? "gpt-5.4" : "sonnet",
+        },
+      });
+
+      const session = useWsSessionStore.getState().sessions.s1;
+      expect(session.currentSelection?.modelId).toBe(
+        action === "initialized" ? "gpt-5.4" : "sonnet",
+      );
+      expect(session.sessionConfig).toBeNull();
+      expect(session.sessionConfigSupported).toBeNull();
+      expect(session.sessionConfigLoading).toBe(false);
+      expect(session.sessionConfigError).toBeNull();
+    },
+  );
 
   it("clears optimistic thinking effort when initialized payload omits it", async () => {
     const store = useWsSessionStore.getState();
@@ -2305,6 +3002,19 @@ describe("ws-session-store", () => {
       });
     }
 
+    /** The backend's correlated acknowledgement of the last `permission.respond`. */
+    async function acknowledgePermission(ws: MockWebSocket) {
+      const sent = lastSentEnvelope(ws, "permission.respond");
+      ws.simulateMessage({
+        domain: "session",
+        action: "acknowledged",
+        ref: String(sent.id),
+        payload: { action: "permission.respond" },
+      });
+      // The response settles on the request's promise.
+      await Promise.resolve();
+    }
+
     function sendPlanPermissionRequest(ws: MockWebSocket) {
       ws.simulateMessage({
         domain: "session",
@@ -2351,40 +3061,15 @@ describe("ws-session-store", () => {
       });
     });
 
-    it("restores synthetic plan approval request id even when live blocks already exist", () => {
-      const store = useWsSessionStore.getState();
-      store.connect("s1");
-
-      useWsSessionStore.setState(
-        updateSession(useWsSessionStore.getState(), "s1", {
-          blocks: [{ id: "live-1", type: "text" as const, content: "live block" }],
-        }),
-      );
-
-      store.setPersistedState("s1", {
-        blocks: [
-          {
-            id: "plan-1",
-            type: "tool_call" as const,
-            content: "",
-            toolName: "ExitPlanMode",
-          },
-        ],
-        lifecycle: { phase: "terminal", reason: "completed" },
-        pendingPlanApproval: { plan: "## Restored Plan" },
-      });
-
-      const session = useWsSessionStore.getState().sessions["s1"];
-      expect(session.pendingPlanApproval).toEqual({ plan: "## Restored Plan" });
-      expect(session.pendingRequestId).toMatch(/^plan_restore_/);
-      expect(session.lifecycle).toEqual({
-        phase: "paused",
-        reason: "planApproval",
-      });
-    });
-
     it("approvePlan sends permission.respond and waits for backend mode.changed", async () => {
       const { ws } = await setupWithInit();
+      // mode.changed only applies once a provider is known — seed the pair as
+      // the `initialized` envelope normally would.
+      useWsSessionStore.setState((state) =>
+        updateSession(state, "s1", {
+          currentSelection: { providerId: "claude_code", modelId: "opus" },
+        }),
+      );
       streamExitPlanMode(ws);
       sendPlanPermissionRequest(ws);
 
@@ -2396,12 +3081,20 @@ describe("ws-session-store", () => {
 
       useWsSessionStore.getState().approvePlan("s1");
 
-      // Approval clears the gate immediately, but the chip is unchanged
-      // until the backend bridge has actually pushed
-      // `set_permission_mode` to the CLI and broadcast `mode.changed`.
-      // Anything else would let the chip lie about CLI state.
+      // The click only marks the decision in flight: the gate stays until
+      // the backend acknowledges the response.
       let session = useWsSessionStore.getState().sessions["s1"];
+      expect(session.pendingPlanApproval).not.toBeNull();
+      expect(session.submittingPermissionRequestId).toBe("req-plan-1");
+      await acknowledgePermission(ws);
+
+      // Acknowledged: the gate closes, but the chip is unchanged until the
+      // backend bridge has actually pushed `set_permission_mode` to the CLI
+      // and broadcast `mode.changed`. Anything else would let the chip lie
+      // about CLI state.
+      session = useWsSessionStore.getState().sessions["s1"];
       expect(session.pendingPlanApproval).toBeNull();
+      expect(session.submittingPermissionRequestId).toBeNull();
       expect(session.pendingRequestId).toBe("");
       expect(session.permissionMode).toBe(modeBeforeApproval);
       expect(session.lifecycle).toEqual({ phase: "active" });
@@ -2437,7 +3130,9 @@ describe("ws-session-store", () => {
       // the post-approval mode anymore. The backend resolves it from its
       // own adapter matrix and broadcasts via `mode.changed`.
       useWsSessionStore.setState((state) =>
-        updateSession(state, "s1", { currentProviderId: "codex_cli" }),
+        updateSession(state, "s1", {
+          currentSelection: { providerId: "codex_cli", modelId: "gpt-5-codex" },
+        }),
       );
       streamExitPlanMode(ws);
       sendPlanPermissionRequest(ws);
@@ -2474,6 +3169,7 @@ describe("ws-session-store", () => {
         throw new Error("missing permission message_uuid");
       }
       expect(messageUuid).toMatch(/^[0-9a-f-]{36}$/i);
+      await acknowledgePermission(ws);
       simulateCanonicalUserMessage(ws, "Plan approved.", messageUuid);
 
       const session = useWsSessionStore.getState().sessions["s1"];
@@ -2519,6 +3215,8 @@ describe("ws-session-store", () => {
       sendPlanPermissionRequest(ws);
 
       useWsSessionStore.getState().requestPlanChanges("s1", "Use a simpler approach");
+      expect(useWsSessionStore.getState().sessions["s1"].pendingPlanApproval).not.toBeNull();
+      await acknowledgePermission(ws);
 
       const session = useWsSessionStore.getState().sessions["s1"];
       expect(session.pendingPlanApproval).toBeNull();
@@ -2546,6 +3244,7 @@ describe("ws-session-store", () => {
         throw new Error("missing permission message_uuid");
       }
       expect(messageUuid).toMatch(/^[0-9a-f-]{36}$/i);
+      await acknowledgePermission(ws);
       simulateCanonicalUserMessage(ws, "Try again differently", messageUuid);
 
       const session = useWsSessionStore.getState().sessions["s1"];
@@ -2563,6 +3262,7 @@ describe("ws-session-store", () => {
       sendPlanPermissionRequest(ws);
 
       useWsSessionStore.getState().requestPlanChanges("s1", "");
+      await acknowledgePermission(ws);
 
       const session = useWsSessionStore.getState().sessions["s1"];
       const userMsgs = session.blocks.filter((b) => b.type === "user_message");
@@ -2572,11 +3272,99 @@ describe("ws-session-store", () => {
       expect(planBlock?.planApprovalStatus).toBe("rejected");
     });
 
+    it("never writes a prompt for a plan: one with no open gate sends nothing", async () => {
+      const { ws } = await setupWithInit();
+      streamExitPlanMode(ws);
+      const sentBefore = ws.sent.length;
+
+      useWsSessionStore.getState().approvePlan("s1");
+      useWsSessionStore.getState().requestPlanChanges("s1", "Revise it");
+
+      expect(ws.sent.slice(sentBefore)).toEqual([]);
+      expect(useWsSessionStore.getState().sessions["s1"].submittingPermissionRequestId).toBeNull();
+    });
+
+    it("records the plan's outcome when the status update closed the gate before the ack", async () => {
+      const { ws } = await setupWithInit();
+      streamExitPlanMode(ws);
+      sendPlanPermissionRequest(ws);
+      useWsSessionStore.getState().approvePlan("s1");
+      // The app socket's question→agent update lands first and closes the gate.
+      useWsSessionStore.setState((state) =>
+        updateSession(state, "s1", {
+          pendingPlanApproval: null,
+          pendingRequestId: "",
+          submittingPermissionRequestId: null,
+        }),
+      );
+
+      await acknowledgePermission(ws);
+
+      const session = useWsSessionStore.getState().sessions["s1"];
+      const planBlock = session.blocks.find((b) => b.toolName === "ExitPlanMode");
+      expect(planBlock?.planApprovalStatus).toBe("approved");
+    });
+
+    it("retries a failed plan response with the same idempotency key", async () => {
+      const { ws } = await setupWithInit();
+      streamExitPlanMode(ws);
+      sendPlanPermissionRequest(ws);
+
+      useWsSessionStore.getState().requestPlanChanges("s1", "Smaller steps");
+      const first = lastSentEnvelope(ws, "permission.respond");
+      ws.simulateMessage({
+        domain: "session",
+        action: "error",
+        ref: String(first.id),
+        payload: { code: "SDK_ERROR", message: "busy" },
+      });
+      await Promise.resolve();
+      useWsSessionStore.getState().requestPlanChanges("s1", "Smaller steps");
+      const second = lastSentEnvelope(ws, "permission.respond");
+
+      expect(second.id).not.toBe(first.id);
+      const uuid = (envelope: Record<string, unknown>) =>
+        (envelope.payload as Record<string, unknown>).message_uuid;
+      expect(uuid(second)).toBe(uuid(first));
+    });
+
+    it("a rejected plan response keeps the gate open with the reason", async () => {
+      const { ws } = await setupWithInit();
+      streamExitPlanMode(ws);
+      sendPlanPermissionRequest(ws);
+
+      const toastError = vi.spyOn(toast, "error");
+      useWsSessionStore.getState().approvePlan("s1");
+      const sent = lastSentEnvelope(ws, "permission.respond");
+      const blocksBefore = useWsSessionStore.getState().sessions["s1"].blocks.length;
+      ws.simulateMessage({
+        domain: "session",
+        action: "error",
+        ref: String(sent.id),
+        payload: { code: "SDK_ERROR", message: "CLI refused the response" },
+      });
+      await Promise.resolve();
+
+      const session = useWsSessionStore.getState().sessions["s1"];
+      expect(session.pendingPlanApproval).not.toBeNull();
+      expect(session.submittingPermissionRequestId).toBeNull();
+      // The decision failed, not the turn: no inline turn error.
+      expect(session.blocks).toHaveLength(blocksBefore);
+      expect(session.lifecycle.phase).not.toBe("error");
+      expect(toastError).toHaveBeenCalledWith("Couldn't send your plan decision", {
+        description: "CLI refused the response",
+      });
+      toastError.mockRestore();
+      const planBlock = session.blocks.find((b) => b.toolName === "ExitPlanMode");
+      expect(planBlock?.planApprovalStatus).toBeUndefined();
+    });
+
     it("turn_complete after gate-based approval does not re-trigger approval bar", async () => {
       const { ws } = await setupWithInit();
       streamExitPlanMode(ws);
       sendPlanPermissionRequest(ws);
       useWsSessionStore.getState().approvePlan("s1");
+      await acknowledgePermission(ws);
 
       // Simulate turn_complete after the CLI resumes
       ws.simulateMessage({
@@ -2875,59 +3663,14 @@ describe("ws-session-store", () => {
       });
     });
 
-    it("records active and user-pending timing across permission-gated turns", async () => {
+    it("leaves a turn's closing line to the backend instead of measuring it locally", async () => {
       const ws = await setupActiveSession();
-      vi.useFakeTimers();
-      vi.setSystemTime(1_000);
-      const store = useWsSessionStore.getState();
+      useWsSessionStore.getState().sendPrompt("s1", "build it");
+      streamTextMessage(ws, "done");
+      ws.simulateMessage({ domain: "session", action: "turn_complete", payload: {} });
 
-      store.sendPrompt("s1", "build it");
-      vi.setSystemTime(4_000);
-      ws.simulateMessage({
-        domain: "session",
-        action: "permission.request",
-        payload: { request_id: "req-1", tool_name: "Bash", tool_input: {} },
-      });
-      vi.setSystemTime(9_000);
-      streamTextMessage(ws, "resumed after permission");
-      vi.setSystemTime(11_000);
-      ws.simulateMessage({
-        domain: "session",
-        action: "turn_complete",
-        payload: {},
-      });
-
-      const session = useWsSessionStore.getState().sessions["s1"];
-      expect(session.turnTiming.completed).toEqual({
-        totalMs: 7_000,
-        activeMs: 2_000,
-        userPendingMs: 5_000,
-      });
-      expect(session.blocks.at(-1)).toMatchObject({
-        type: "turn_summary",
-        content: "Worked - 7s · Agent 2s · Waiting 5s",
-      });
-      vi.useRealTimers();
-    });
-
-    it("adds a visible turn summary even when a turn completes without output blocks", async () => {
-      const ws = await setupActiveSession();
-      vi.useFakeTimers();
-      vi.setSystemTime(1_000);
-
-      streamTextMessage(ws, "");
-      vi.setSystemTime(4_000);
-      ws.simulateMessage({
-        domain: "session",
-        action: "turn_complete",
-        payload: {},
-      });
-
-      expect(useWsSessionStore.getState().sessions["s1"].blocks.at(-1)).toMatchObject({
-        type: "turn_summary",
-        content: "Worked - 3s · Agent 3s · Waiting 0s",
-      });
-      vi.useRealTimers();
+      const blocks = useWsSessionStore.getState().sessions["s1"].blocks;
+      expect(blocks.some((block) => block.type === "turn_summary")).toBe(false);
     });
   });
 
@@ -3484,6 +4227,37 @@ describe("ws-session-store", () => {
       expect(errorBlock?.errorCode).toBe("SDK_ERROR");
     });
 
+    it("clears pendingManualCompact when the turn ends without a compact_boundary", async () => {
+      for (const reason of ["turn_interrupted", "turn_complete", "stream_closed"] as const) {
+        const sessionId = `s1-${reason}`;
+        const store = useWsSessionStore.getState();
+        store.connect(sessionId);
+        await tick();
+        const ws = getWs();
+        ws.simulateMessage({
+          domain: "session",
+          action: "initialized",
+          payload: { session_id: `srv-${reason}` },
+        });
+
+        store.compactSession(sessionId);
+        ws.simulateMessage({
+          domain: "session",
+          action: "compact.started",
+          payload: null,
+        });
+        expect(useWsSessionStore.getState().sessions[sessionId].pendingManualCompact).toBe(true);
+
+        ws.simulateMessage({
+          domain: "session",
+          action: "ended",
+          payload: { reason },
+        });
+
+        expect(useWsSessionStore.getState().sessions[sessionId].pendingManualCompact).toBe(false);
+      }
+    });
+
     it("sets contextUsage.wasCompacted when compact_boundary arrives", async () => {
       const store = useWsSessionStore.getState();
       store.connect("s1");
@@ -3646,7 +4420,7 @@ describe("ws-session-store", () => {
             userShell: true,
           },
           slashCommandsLoading: false,
-          slashCommandsKey: "claude_code::/repo",
+          slashCommandsKey: "claude_code::::/repo",
           slashCommandsRequestRef: firstRequest.id,
         }),
       );
@@ -3677,7 +4451,7 @@ describe("ws-session-store", () => {
         updateSession(state, "s1", {
           slashCommands: [{ name: "compact", description: "Compact", kind: "command" }],
           slashCommandsLoading: false,
-          slashCommandsKey: "codex_cli::/repo",
+          slashCommandsKey: "codex_cli::::/repo",
           slashCommandsRequestRef: "previous-request",
         }),
       );
@@ -3694,6 +4468,23 @@ describe("ws-session-store", () => {
       ]);
       expect(session.slashCommandsLoading).toBe(true);
       expect(session.slashCommandsRequestRef).toBe(request.id);
+    });
+
+    it("scopes slash command requests and cache identity to the selected profile", async () => {
+      const store = useWsSessionStore.getState();
+      store.connect("s1");
+      await tick();
+      const ws = getWs();
+      store.requestSlashCommands("s1", "/repo", "codex_cli", "work-id");
+      const request = JSON.parse(ws.sent[ws.sent.length - 1]);
+      expect(request.payload).toMatchObject({
+        cwd: "/repo",
+        provider: "codex_cli",
+        profile: "work-id",
+      });
+      expect(useWsSessionStore.getState().sessions["s1"].slashCommandsKey).toBe(
+        "codex_cli::work-id::/repo",
+      );
     });
 
     it("ignores stale slash command responses for an older provider", async () => {
@@ -3826,5 +4617,135 @@ describe("ws-session-store", () => {
       const updatedChild = streamState.toolUseIdToBlock.get("tu1")!.childBlocks![0];
       expect(updatedChild.toolArgs).toBe(validArgs);
     });
+  });
+
+  describe("negotiated session configuration", () => {
+    it("loads and updates authoritative snapshots without optimistic state", async () => {
+      const { store, ws } = await connectInitializedSession();
+      const load = store.requestSessionConfig("s1");
+      const getRequest = lastSentEnvelope(ws, "config.get");
+      expect(useWsSessionStore.getState().sessions.s1.sessionConfigLoading).toBe(true);
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "config.snapshot",
+        ref: getRequest.id as string,
+        payload: {
+          session_id: "srv-1",
+          config: {
+            options: [
+              {
+                id: "safe_mode",
+                name: "Safe mode",
+                category: "_fixture",
+                type: "boolean",
+                current_value: false,
+              },
+              {
+                id: "model",
+                name: "Model",
+                type: "select",
+                current_value: "small",
+                choices: {
+                  layout: "grouped",
+                  groups: [
+                    {
+                      id: "fixture",
+                      name: "Fixture",
+                      options: [{ name: "Small", value: "small" }],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      });
+      await load;
+      let session = useWsSessionStore.getState().sessions.s1;
+      expect(session.sessionConfigSupported).toBe(true);
+      expect(session.sessionConfig?.options).toHaveLength(2);
+
+      const update = store.setSessionConfigOption("s1", "safe_mode", true);
+      const setRequest = lastSentEnvelope(ws, "config.set");
+      session = useWsSessionStore.getState().sessions.s1;
+      expect(session.pendingSessionConfigId).toBe("safe_mode");
+      expect(session.sessionConfig?.options[0]).toMatchObject({ current_value: false });
+
+      ws.simulateMessage({
+        domain: "session",
+        action: "config.snapshot",
+        ref: setRequest.id as string,
+        payload: {
+          session_id: "srv-1",
+          config: {
+            options: [
+              {
+                id: "safe_mode",
+                name: "Safe mode",
+                type: "boolean",
+                current_value: true,
+              },
+            ],
+          },
+        },
+      });
+      await update;
+      session = useWsSessionStore.getState().sessions.s1;
+      expect(session.pendingSessionConfigId).toBeNull();
+      expect(session.sessionConfig?.options[0]).toMatchObject({ current_value: true });
+    });
+
+    it("hides a runtime that explicitly declines configuration", async () => {
+      const { store, ws } = await connectInitializedSession();
+      const load = store.requestSessionConfig("s1");
+      const request = lastSentEnvelope(ws, "config.get");
+      ws.simulateMessage({
+        domain: "session",
+        action: "error",
+        ref: request.id as string,
+        payload: {
+          code: "SESSION_CONFIG_UNSUPPORTED",
+          message: "not supported",
+        },
+      });
+      await load;
+      const session = useWsSessionStore.getState().sessions.s1;
+      expect(session.sessionConfigSupported).toBe(false);
+      expect(session.sessionConfigError).toBeNull();
+    });
+
+    it("treats a persisted inactive runtime as unavailable without surfacing a dead retry", async () => {
+      const { store, ws } = await connectInitializedSession();
+      const load = store.requestSessionConfig("s1");
+      const request = lastSentEnvelope(ws, "config.get");
+      ws.simulateMessage({
+        domain: "session",
+        action: "error",
+        ref: request.id as string,
+        payload: {
+          code: "SESSION_NOT_ACTIVE",
+          message: "Session configuration is available after the runtime starts",
+        },
+      });
+      await load;
+      const session = useWsSessionStore.getState().sessions.s1;
+      expect(session.sessionConfigSupported).toBe(false);
+      expect(session.sessionConfigError).toBeNull();
+    });
+  });
+
+  it("applies provider-advertised command updates without a request ref", async () => {
+    const { ws } = await connectInitializedSession();
+    ws.simulateMessage({
+      domain: "commands",
+      action: "updated",
+      payload: {
+        commands: [{ name: "review", description: "Review changes", kind: "command" }],
+      },
+    });
+    expect(useWsSessionStore.getState().sessions.s1.slashCommands).toEqual([
+      { name: "review", description: "Review changes", kind: "command" },
+    ]);
   });
 });

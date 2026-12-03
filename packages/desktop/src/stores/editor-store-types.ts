@@ -20,6 +20,7 @@ export interface EditorTab {
   cursorPosition: { line: number; col: number };
   /** When set, the editor scrolls to this line on next load and clears it. */
   pendingGoToLine?: number;
+  pendingGoToColumn?: number;
   isArtifact?: boolean;
   artifactFeatureId?: number;
   artifactPhaseSlug?: string;
@@ -44,6 +45,12 @@ export interface EditorFeatureState {
   panes: Record<string, EditorPaneState>;
   activePaneId: string;
   sidebarVisible: boolean;
+  /**
+   * Auto layout tucked the file tree away because the Editor opened in a
+   * narrow pane beside the agent. Session-only: the persisted preference
+   * must not reopen it, and the user's next toggle clears it.
+   */
+  sidebarAutoHidden?: boolean;
 }
 
 // Default max tabs — can be overridden via settings in the component layer
@@ -74,6 +81,7 @@ export interface EditorStore {
     filePath: string,
     maxTabs?: number,
     goToLine?: number,
+    goToColumn?: number,
   ) => void;
   /**
    * Open a new empty "untitled" scratch tab. Used by CMD+N before the
@@ -112,6 +120,8 @@ export interface EditorStore {
     pos: { line: number; col: number },
   ) => void;
   toggleSidebar: (featureId: number) => void;
+  /** Hide the file tree for an Editor opened beside the agent (not persisted). */
+  hideSidebarBesideAgent: (featureId: number) => void;
   splitEditorPane: (featureId: number, paneId: string, orientation: SplitOrientation) => void;
   removeEditorPane: (featureId: number, paneId: string) => void;
   navigatePane: (featureId: number, direction: Direction) => void;

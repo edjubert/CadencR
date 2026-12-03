@@ -7,22 +7,55 @@ use std::path::Path;
 use super::catalog::fallback_models;
 use super::custom_models;
 use super::events::context_window_for_model_from_raw;
-use super::prompt_receipts::ClaudePromptReceipts;
-use super::session::{
-    map_mcp_server_config, map_permission_mode, ClaudeCanUseToolAdapter, ClaudeCodeSession,
-};
 use super::worktree_config;
 use super::{ClaudeCodeAdapter, CLAUDE_CODE_ADAPTER};
 use crate::domain::agents::adapter::{
     static_config_paths, AgentRuntimeAdapter, AgentRuntimeSession, RuntimeError, RuntimeEvent,
-    RuntimePermissionMode, RuntimePromptCommandPlacement, RuntimePromptCommandPolicy,
-    RuntimeSkillReferenceTrigger, RuntimeSlashCommand, RuntimeSlashCommandKind, RuntimeSpawnConfig,
-    RuntimeUserShellStrategy,
+    RuntimePermissionMode, RuntimePermissionResponseRoute, RuntimePromptCommandPlacement,
+    RuntimePromptCommandPolicy, RuntimeSkillReferenceTrigger, RuntimeSlashCommand,
+    RuntimeSpawnConfig, RuntimeUserShellStrategy,
 };
 use crate::domain::agents::runtime::{ModelCatalogEntry, ProviderCatalogEntry, ProviderStatus};
 
 #[async_trait]
 impl AgentRuntimeAdapter for ClaudeCodeAdapter {
+    async fn bypass_permission_opt_in(
+        &self,
+        pool: &SqlitePool,
+        feature_id: Option<i64>,
+        project_id: Option<i64>,
+    ) -> Result<Option<bool>, crate::error::AppError> {
+        super::bypass_permissions::enabled(pool, feature_id, project_id)
+            .await
+            .map(Some)
+    }
+
+    async fn profile_catalog(
+        &self,
+        _cwd: Option<&Path>,
+    ) -> Result<Option<crate::domain::agents::runtime::ProviderProfilesResponse>, RuntimeError>
+    {
+        super::profile_adapter::catalog().map(Some)
+    }
+
+    fn default_profile_id(&self) -> Option<&'static str> {
+        Some(super::profiles::DEFAULT_PROFILE_NAME)
+    }
+
+    fn active_profile_id(&self) -> Result<Option<String>, RuntimeError> {
+        super::profiles::get_active_profile_name()
+            .map(Some)
+            .map_err(RuntimeError::Profile)
+    }
+
+    async fn resolve_profile(
+        &self,
+        selection: Option<&str>,
+        _cwd: &Path,
+    ) -> Result<Option<crate::domain::agents::adapter::ResolvedRuntimeProfile>, RuntimeError> {
+        super::profile_adapter::resolve(selection, _cwd).map(Some)
+    }
+
     fn user_shell_strategy(&self) -> RuntimeUserShellStrategy {
         RuntimeUserShellStrategy::CadencrManaged
     }
@@ -57,8 +90,10 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
         ProviderCatalogEntry {
             id: "claude_code".to_string(),
             label: "Claude".to_string(),
+            icon_data: None,
             status: ProviderStatus::Available,
             status_message: None,
+            refresh_error: None,
             models,
             modes: Vec::new(),
             access_modes: Vec::new(),
@@ -83,6 +118,13 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
         static_config_paths(worktree_config::CONFIG_PATHS)
     }
 
+    fn resume_command(&self) -> Option<crate::domain::agents::runtime::ProviderResumeCommand> {
+        Some(crate::domain::agents::runtime::ProviderResumeCommand::new(
+            "claude",
+            &["--resume", "{session_id}"],
+        ))
+    }
+
     fn supports_builtin_compact_command(&self) -> bool {
         false
     }
@@ -91,46 +133,42 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
         true
     }
 
-    fn uses_legacy_permission_channel_on_response_error(&self) -> bool {
-        true
+    /// Claude Code blocks inside the `can_use_tool` callback until the
+    /// user's answer for that control request id is routed to it.
+    fn permission_response_route(&self) -> RuntimePermissionResponseRoute {
+        RuntimePermissionResponseRoute::PermissionCallback
     }
 
     async fn runtime_slash_commands(
         &self,
         cwd: &str,
     ) -> Result<Vec<RuntimeSlashCommand>, RuntimeError> {
-        // Filesystem entries are cwd-specific and re-scanned per call;
-        // built-ins are cwd-invariant and cached. The two probes are
-        // independent, so run them concurrently. Filesystem entries come
-        // first so `resolve_commands`'s downstream first-seen dedup keeps
-        // user-defined commands over identically-named built-ins.
-        let (filesystem, builtins) = tokio::join!(
-            claude_agent_sdk_rs::list_filesystem_commands(cwd),
-            self.load_builtin_slash_commands(),
-        );
-        let filesystem = filesystem.map_err(RuntimeError::from)?;
+        self.discover_runtime_slash_commands(cwd, None).await
+    }
 
-        let mut commands: Vec<RuntimeSlashCommand> = filesystem
-            .into_iter()
-            .map(|command| RuntimeSlashCommand {
-                name: command.name,
-                description: command.description,
-                kind: RuntimeSlashCommandKind::Command,
-            })
-            .collect();
-        commands.extend(builtins);
-        Ok(commands)
+    async fn runtime_slash_commands_for_profile(
+        &self,
+        cwd: &str,
+        profile: Option<&str>,
+    ) -> Result<Vec<RuntimeSlashCommand>, RuntimeError> {
+        self.discover_runtime_slash_commands(cwd, profile).await
     }
 
     fn supports_permission_mode(&self, mode: &RuntimePermissionMode) -> bool {
         // Claude Code accepts its SDK permission modes, but not provider-level
-        // collaboration modes such as Cursor Ask or OpenCode custom agents.
+        // collaboration modes such as Ask or OpenCode custom agents.
         !matches!(
             mode,
             RuntimePermissionMode::Ask | RuntimePermissionMode::OpenCodeAgent(_)
         )
     }
-    // Default edit mode maps to Claude Code's primary edit mode.
+
+    /// New sessions start in the classifier-backed `auto` mode, matching the
+    /// Claude Code CLI's own default; `spawn_mode_fallback` covers models
+    /// without auto support.
+    fn default_permission_mode_wire(&self) -> Cow<'static, str> {
+        Cow::Borrowed("auto")
+    }
 
     /// Post-plan-approval target: prefer the classifier-backed `auto` mode
     /// when the active model can run it (Sonnet 4.6+ / Opus 4.6+), fall back
@@ -167,6 +205,13 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
         }
     }
 
+    async fn spawn_mode_fallback(
+        &self,
+        config: &RuntimeSpawnConfig,
+    ) -> Option<RuntimePermissionMode> {
+        self.auto_spawn_fallback(config).await
+    }
+
     async fn catalog_entry_live(&self) -> ProviderCatalogEntry {
         let models = self.load_models().await;
         if let Some(message) = self.model_probe_failure_message(None).await {
@@ -180,44 +225,54 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
         _read_pool: &SqlitePool,
         _cwd: Option<&Path>,
         profile: Option<&str>,
-    ) -> ProviderCatalogEntry {
+    ) -> Result<ProviderCatalogEntry, RuntimeError> {
+        // A missing CLI must not hide invalid settings and trigger provider fallback.
         // `profile` lets the prompt-area selector preview a non-active profile's
-        // models (Bedrock/Vertex model ids differ from Anthropic). When it is
-        // None we fall back to the active profile — and if a named profile fails
-        // to resolve we still degrade to the active env rather than break the
-        // catalog probe.
-        let profile_env = match super::profiles::resolve_profile_env_by_name(profile) {
-            Ok((_, env)) => env,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "failed to resolve claude_code profile env for catalog; using active profile"
-                );
-                super::profiles::resolve_active_profile_env().1
-            }
-        };
+        // models (Bedrock/Vertex model ids differ from Anthropic).
+        let (_, profile_env) =
+            super::profiles::resolve_profile_env_by_name(profile).map_err(RuntimeError::Profile)?;
+        if let Err(error @ claude_agent_sdk_rs::SdkError::CliNotFound { .. }) =
+            claude_agent_sdk_rs::transport::find_cli(None).await
+        {
+            return Ok(unavailable_catalog(error.to_string()));
+        }
         let models = self.load_models_with_env(profile_env.clone()).await;
         if let Some(message) = self.model_probe_failure_message(profile_env.as_ref()).await {
-            return unavailable_catalog(message);
+            return Ok(unavailable_catalog(message));
         }
-        provider_catalog_entry_from_models(models)
+        Ok(provider_catalog_entry_from_models(models))
     }
 
     async fn default_model_id(&self) -> Option<String> {
         ClaudeCodeAdapter::default_model_id(self).await
     }
 
-    async fn default_model_id_for_settings(&self, _read_pool: &SqlitePool) -> Option<String> {
-        let (_, profile_env) = super::profiles::resolve_active_profile_env();
-        ClaudeCodeAdapter::default_model_id_with_env(self, profile_env).await
+    async fn default_model_id_for_settings(
+        &self,
+        _read_pool: &SqlitePool,
+    ) -> Result<Option<String>, crate::error::AppError> {
+        let (_, profile_env) = super::profiles::resolve_active_profile_env()?;
+        Ok(ClaudeCodeAdapter::default_model_id_with_env(self, profile_env).await)
     }
 
     fn profile_name_for_new_session(&self) -> Option<String> {
-        Some(super::profiles::get_active_profile_name())
+        match super::profiles::get_active_profile_name() {
+            Ok(name) => Some(name),
+            Err(error) => {
+                tracing::warn!(%error, "could not determine the active Claude Code profile");
+                None
+            }
+        }
     }
 
     fn environment_for_new_session(&self) -> Option<std::collections::HashMap<String, String>> {
-        super::profiles::resolve_active_profile_env().1
+        match super::profiles::resolve_active_profile_env() {
+            Ok((_, env)) => env,
+            Err(error) => {
+                tracing::warn!(%error, "could not determine the active Claude Code profile's environment");
+                None
+            }
+        }
     }
 
     async fn extra_models(&self, read_pool: &sqlx::SqlitePool) -> Vec<ModelCatalogEntry> {
@@ -237,7 +292,7 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
     /// Used by the model-switch path to reseed the session window instead of
     /// leaving the previous model's in place.
     async fn context_window_for_model(&self, model_id: &str) -> Option<u64> {
-        self.context_window_for_model_id(model_id)
+        self.learned_context_window(model_id)
     }
 
     fn context_window_for_event(
@@ -262,14 +317,14 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
 
         runtime_event.context_window().or_else(|| {
             // The init model id is fully qualified (it keeps the `[1m]` marker,
-            // unlike `message_start`), so it can be resolved exactly. This is
-            // what makes the *first* turn correct for a model whose id
-            // advertises nothing: without it the window stays unknown until the
-            // turn's `result` lands.
+            // unlike `message_start`), so it matches the learned windows'
+            // keys exactly. This is what scales the bar from the first event of
+            // a turn on any model a previous `result` already reported; a model
+            // never seen before stays unknown until this turn's `result`.
             runtime_event
                 .init()
                 .and_then(|init| init.model.as_deref())
-                .and_then(|model| self.context_window_for_model_id(model))
+                .and_then(|model| self.learned_context_window(model))
         })
     }
 
@@ -278,71 +333,7 @@ impl AgentRuntimeAdapter for ClaudeCodeAdapter {
         content: Value,
         config: RuntimeSpawnConfig,
     ) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
-        // Resolve a stored bare alias (sonnet/opus/haiku) to the concrete model
-        // the active profile's catalog advertises. Under Bedrock/Vertex the
-        // bare alias is pinned by the CLI to a legacy version (e.g. `sonnet` →
-        // Sonnet 4.5), while the catalog/picker uses concrete ids. Probing with
-        // `config.env` (the active profile env) hits the same cache key the
-        // settings catalog populated, so this is a cache read in the common
-        // case. No-op under the default Anthropic backend, where the alias is
-        // itself the catalog id.
-        let model = match config.model {
-            Some(requested) => {
-                let catalog = self.load_models_with_env(config.env.clone()).await;
-                let resolved = super::model_alias::resolve_model_alias(&requested, &catalog);
-                if resolved != requested {
-                    tracing::debug!(
-                        %requested,
-                        %resolved,
-                        "rewrote Claude model alias to concrete catalog id for active profile"
-                    );
-                }
-                Some(resolved)
-            }
-            None => None,
-        };
-
-        // Claude Code CLI v2.1.x parses `--effort` but drops it before building
-        // the API request (anthropics/claude-code#41028). The CLI does honor
-        // `CLAUDE_CODE_EFFORT_LEVEL`, so set both: the env var is what actually
-        // reaches the model today, while `--effort` will start working once
-        // the upstream bug is fixed.
-        let env = match config.thinking_effort.as_ref() {
-            Some(effort) => {
-                let mut env = config.env.unwrap_or_default();
-                env.insert("CLAUDE_CODE_EFFORT_LEVEL".to_string(), effort.clone());
-                Some(env)
-            }
-            None => config.env,
-        };
-        let options = claude_agent_sdk_rs::Options::builder()
-            .cwd(config.cwd)
-            .maybe_permission_mode(config.permission_mode.map(map_permission_mode))
-            .maybe_model(model)
-            .maybe_effort(config.thinking_effort)
-            .maybe_system_prompt(config.system_prompt)
-            .maybe_resume(config.resume_session_id)
-            .allow_dangerously_skip_permissions(config.allow_bypass_permissions)
-            .maybe_mcp_servers(config.mcp_servers.map(|servers| {
-                servers
-                    .into_iter()
-                    .map(|(name, cfg)| (name, map_mcp_server_config(cfg)))
-                    .collect()
-            }))
-            .maybe_can_use_tool(config.permission_handler.map(|handler| {
-                std::sync::Arc::new(ClaudeCanUseToolAdapter { inner: handler })
-                    as std::sync::Arc<dyn claude_agent_sdk_rs::CanUseTool>
-            }))
-            .maybe_env(env)
-            .build();
-
-        let query = claude_agent_sdk_rs::query(content, options)
-            .await
-            .map_err(RuntimeError::from)?;
-        Ok(Box::new(ClaudeCodeSession {
-            query,
-            prompt_receipts: std::sync::Arc::new(ClaudePromptReceipts::default()),
-        }))
+        self.spawn_session(content, config).await
     }
 }
 
@@ -351,8 +342,10 @@ fn provider_catalog_entry_from_models(models: Vec<ModelCatalogEntry>) -> Provide
     ProviderCatalogEntry {
         id: "claude_code".to_string(),
         label: "Claude".to_string(),
+        icon_data: None,
         status: ProviderStatus::Available,
         status_message: None,
+        refresh_error: None,
         models,
         modes: Vec::new(),
         access_modes: Vec::new(),
@@ -371,8 +364,9 @@ mod tests {
     use super::super::events::normalize_event;
     use super::super::test_support::new_test_adapter;
     use crate::domain::agents::adapter::{
-        AgentRuntimeAdapter, RuntimePromptCommandPlacement, RuntimeSkillReferenceTrigger,
-        RuntimeSlashCommand, RuntimeSlashCommandKind, RuntimeUserShellStrategy,
+        AgentRuntimeAdapter, RuntimePermissionResponseRoute, RuntimePromptCommandPlacement,
+        RuntimeSkillReferenceTrigger, RuntimeSlashCommand, RuntimeSlashCommandKind,
+        RuntimeUserShellStrategy,
     };
 
     #[test]
@@ -446,15 +440,18 @@ mod tests {
     }
 
     #[test]
-    fn resolves_1m_window_at_init_for_a_natively_1m_model() {
-        // The bug: the CLI reports `claude-fable-5` (no `[1m]` — 1M is its
-        // default), so the whole turn ran with no window and the bar divided
-        // by the session's stale one until the turn's result landed.
+    fn never_infers_a_window_from_the_init_model_id() {
+        // Neither the `[1m]` marker nor a "natively 1M" family name is a
+        // window: both went stale (Opus 5.5 is 1M with no marker). Unknown
+        // until the CLI reports it beats a confident guess.
         let adapter = new_test_adapter();
-        assert_eq!(
-            adapter.context_window_for_event(&init_event("claude-fable-5"), None),
-            Some(1_000_000)
-        );
+        for model in ["claude-fable-5", "claude-opus-5-5", "claude-sonnet-5[1m]"] {
+            assert_eq!(
+                adapter.context_window_for_event(&init_event(model), None),
+                None,
+                "{model}"
+            );
+        }
     }
 
     #[test]
@@ -496,11 +493,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answers_context_window_for_model_from_marker_and_learned_history() {
+    async fn answers_context_window_for_model_from_learned_history_only() {
         let adapter = new_test_adapter();
         assert_eq!(
             adapter.context_window_for_model("claude-fable-5[1m]").await,
-            Some(1_000_000)
+            None
         );
         assert_eq!(adapter.context_window_for_model("seed-unknown").await, None);
 
@@ -518,8 +515,11 @@ mod tests {
     }
 
     #[test]
-    fn adapter_owns_the_legacy_permission_channel_fallback() {
-        assert!(new_test_adapter().uses_legacy_permission_channel_on_response_error());
+    fn adapter_routes_permission_answers_to_the_callback() {
+        assert_eq!(
+            new_test_adapter().permission_response_route(),
+            RuntimePermissionResponseRoute::PermissionCallback
+        );
     }
 
     #[test]

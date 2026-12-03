@@ -39,10 +39,10 @@ async fn dispatch_status(
     match status.as_deref() {
         Some("dispatching") => Ok(DispatchClaim::InProgress),
         Some("dispatched") => Ok(DispatchClaim::Dispatched),
-        Some(other) => Err(AppError::Internal(format!(
+        Some(other) => Err(AppError::internal(format!(
             "message {message_id} has unclaimable dispatch status '{other}'"
         ))),
-        None => Err(AppError::Internal(format!(
+        None => Err(AppError::internal(format!(
             "message {message_id} has no dispatch lifecycle"
         ))),
     }
@@ -63,6 +63,30 @@ pub async fn mark_failed(
     error: &str,
 ) -> Result<(), AppError> {
     update_claim(pool, message_id, token, "error", Some(error)).await
+}
+
+/// A message a user Stop withdrew after it was handed over: its dispatch
+/// failed, so a retry can claim it again and a late receipt does not count.
+pub async fn mark_withdrawn(
+    pool: &sqlx::SqlitePool,
+    session_id: i64,
+    message_uuid: &str,
+    error: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE agent_message_dispatches
+         SET status = 'error', error = ?, claim_token = NULL, claimed_at = NULL,
+             dispatched_at = NULL, updated_at = datetime('now')
+         WHERE status = 'dispatched'
+           AND message_id = (SELECT id FROM agent_messages
+                             WHERE session_id = ? AND message_uuid = ?)",
+    )
+    .bind(error)
+    .bind(session_id)
+    .bind(message_uuid)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn update_claim(
@@ -87,7 +111,7 @@ async fn update_claim(
     .execute(pool)
     .await?;
     if result.rows_affected() != 1 {
-        return Err(AppError::Internal(format!(
+        return Err(AppError::internal(format!(
             "dispatch claim for message {message_id} is no longer current"
         )));
     }
@@ -105,27 +129,8 @@ pub async fn recover_orphaned_claims(pool: &sqlx::SqlitePool) -> anyhow::Result<
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    recovered += sqlx::query(
-        "UPDATE agent_session_message_queue
-         SET status = 'error', error = 'service restarted during delivery',
-             claim_token = NULL, claimed_at = NULL
-         WHERE status = 'delivering'",
-    )
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    sqlx::query(
-        "UPDATE agent_messages SET delivery_state = 'delivery_unknown'
-         WHERE delivery_state = 'pending_agent' AND EXISTS (
-             SELECT 1 FROM agent_session_message_queue q
-             WHERE q.target_session_id = agent_messages.session_id
-               AND q.message_uuid = agent_messages.message_uuid
-               AND q.status = 'error'
-               AND q.error = 'service restarted during delivery'
-         )",
-    )
-    .execute(&mut *tx)
-    .await?;
+    // Queued messages (the user's and other agents') recover with their
+    // queue: `prompt_queue::store::recover_interrupted_deliveries`.
     // A schedule claimed but never finished was never delivered, so releasing
     // the claim (rather than marking it failed) lets the next poll re-attempt
     // it. That is safe to redo: the message uuid is derived from the schedule
@@ -198,7 +203,7 @@ mod tests {
             .unwrap();
         seed(&pool).await;
 
-        assert_eq!(recover_orphaned_claims(&pool).await.unwrap(), 5);
+        assert_eq!(recover_orphaned_claims(&pool).await.unwrap(), 4);
         assert_eq!(
             claim(&pool, 1).await.unwrap(),
             DispatchClaim::Claimed {
@@ -252,6 +257,40 @@ mod tests {
         assert_eq!(delivered_wait, ("delivered".into(), None, None));
     }
 
+    /// A follow-up a Stop withdrew after its hand-over: a retry may dispatch
+    /// it again, and only the retry's receipt counts.
+    #[tokio::test]
+    async fn a_withdrawn_follow_up_can_be_retried_and_ignores_a_late_receipt() {
+        use crate::domain::sessions::user_messages::{reopen_delivery, update_delivery_state};
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        run_migrations(&MigrationContext::pool_only(&pool))
+            .await
+            .unwrap();
+        seed(&pool).await;
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        mark_succeeded(&pool, 1, "a").await.unwrap();
+
+        assert!(update_delivery_state(&pool, 1, uuid, "delivery_failed")
+            .await
+            .unwrap());
+        mark_withdrawn(&pool, 1, uuid, "stopped").await.unwrap();
+        assert!(
+            !update_delivery_state(&pool, 1, uuid, "received_agent")
+                .await
+                .unwrap(),
+            "a receipt after the Stop does not count"
+        );
+
+        let DispatchClaim::Claimed { token } = claim(&pool, 1).await.unwrap() else {
+            panic!("the retry claims the withdrawn dispatch");
+        };
+        reopen_delivery(&pool, 1, uuid).await.unwrap();
+        mark_succeeded(&pool, 1, &token).await.unwrap();
+        assert!(update_delivery_state(&pool, 1, uuid, "received_agent")
+            .await
+            .unwrap());
+    }
+
     async fn seed(pool: &sqlx::SqlitePool) {
         sqlx::query("INSERT INTO projects (id,name,path) VALUES (1,'p','/tmp/p')")
             .execute(pool)
@@ -261,7 +300,6 @@ mod tests {
         sqlx::query("INSERT INTO agent_sessions (id,feature_id,agent_type,status) VALUES (1,1,'session','paused')").execute(pool).await.unwrap();
         sqlx::query("INSERT INTO agent_messages (id,session_id,role,content,message_type,message_uuid,delivery_state) VALUES (1,1,'user','x','user_message','00000000-0000-0000-0000-000000000001','pending_agent'), (2,1,'user','<cadencr-reply status=\"completed\">ok</cadencr-reply>','user_message','00000000-0000-0000-0000-000000000002','received_agent')").execute(pool).await.unwrap();
         sqlx::query("INSERT INTO agent_message_dispatches (message_id,status,claim_token) VALUES (1,'dispatching','a')").execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO agent_session_message_queue (target_session_id,content,status,claim_token) VALUES (1,'q','delivering','b')").execute(pool).await.unwrap();
         sqlx::query("INSERT INTO schedules (id,feature_id,prompt,target_kind,recurrence_kind,timezone,next_run_at,claim_token,claimed_at) VALUES (1,1,'s','conversation','once','UTC',datetime('now'),'c',datetime('now'))").execute(pool).await.unwrap();
         sqlx::query("INSERT INTO agent_session_reply_waits (id,requester_session_id,responder_session_id,kind,status,delivery_claim_token,delivery_started_at,delivery_message_uuid) VALUES (1,1,1,'message','armed','d',datetime('now'),'00000000-0000-0000-0000-000000000001'), (2,1,1,'message','armed','e',datetime('now'),'00000000-0000-0000-0000-000000000002')").execute(pool).await.unwrap();
     }

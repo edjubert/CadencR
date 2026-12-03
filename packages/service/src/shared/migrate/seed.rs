@@ -6,7 +6,7 @@
 use sqlx::SqlitePool;
 use tracing::info;
 
-use super::support::{table_exists, table_has_column};
+use super::support::{table_columns, table_exists, table_has_column};
 
 /// Seed the `_sqlx_migrations` table so sqlx considers existing migrations already applied.
 /// One-time operation for databases originally created by the Electron migration runner.
@@ -68,6 +68,70 @@ pub(super) async fn repair_agent_messages_content_column(pool: &SqlitePool) -> a
     Ok(())
 }
 
+/// Backfill revision tracking for databases imported from the legacy Electron
+/// migration runner. Its history is seeded as applied, so newly embedded sqlx
+/// migrations do not run against those databases.
+pub(super) async fn repair_agent_message_content_revisions(
+    pool: &SqlitePool,
+) -> anyhow::Result<()> {
+    if !table_exists(pool, "agent_sessions").await? || !table_exists(pool, "agent_messages").await?
+    {
+        return Ok(());
+    }
+
+    if !table_has_column(pool, "agent_sessions", "message_revision").await? {
+        sqlx::query(
+            "ALTER TABLE agent_sessions
+             ADD COLUMN message_revision INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+    if !table_has_column(pool, "agent_messages", "content_revision").await? {
+        sqlx::query(
+            "ALTER TABLE agent_messages
+             ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(pool)
+        .await?;
+    }
+
+    if table_has_column(pool, "agent_messages", "content").await?
+        && table_has_column(pool, "agent_messages", "message_type").await?
+        && table_has_column(pool, "agent_messages", "session_id").await?
+    {
+        sqlx::raw_sql(
+            "DROP TRIGGER IF EXISTS agent_messages_content_revision;
+             CREATE TRIGGER agent_messages_content_revision
+             AFTER UPDATE OF content ON agent_messages
+             WHEN NEW.content IS NOT OLD.content
+              AND NEW.message_type = 'tool_call'
+             BEGIN
+                 UPDATE agent_sessions
+                 SET message_revision = message_revision + 1
+                 WHERE id = NEW.session_id;
+
+                 UPDATE agent_messages
+                 SET content_revision = (
+                     SELECT message_revision FROM agent_sessions WHERE id = NEW.session_id
+                 )
+                 WHERE id = NEW.id;
+             END;",
+        )
+        .execute(pool)
+        .await?;
+    }
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_content_revision
+         ON agent_messages(session_id, content_revision)
+         WHERE content_revision > 0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn repair_agent_messages_perf_indexes(pool: &SqlitePool) -> anyhow::Result<()> {
     if !table_exists(pool, "agent_messages").await? {
         return Ok(());
@@ -83,25 +147,76 @@ pub(super) async fn repair_agent_messages_perf_indexes(pool: &SqlitePool) -> any
     )
     .execute(pool)
     .await?;
+    // Same keys as `idx_agent_messages_session_id_desc` (`id` is the rowid).
+    sqlx::query("DROP INDEX IF EXISTS idx_agent_messages_session")
+        .execute(pool)
+        .await?;
 
-    if table_has_column(pool, "agent_messages", "message_type").await?
-        && table_has_column(pool, "agent_messages", "tool_name").await?
-    {
+    let message_columns = table_columns(pool, "agent_messages").await?;
+
+    if message_columns.contains("message_type") && message_columns.contains("tool_name") {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_type_tool
              ON agent_messages(session_id, message_type, tool_name)",
         )
         .execute(pool)
         .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_todo_tools
+             ON agent_messages(session_id, id)
+             WHERE message_type = 'tool_call'
+               AND tool_name IN ('TodoWrite', 'TaskCreate', 'TaskUpdate')",
+        )
+        .execute(pool)
+        .await?;
     }
 
-    if table_has_column(pool, "agent_messages", "tool_use_id").await? {
+    if message_columns.contains("tool_use_id") {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_tool_use
              ON agent_messages(session_id, tool_use_id)",
         )
         .execute(pool)
         .await?;
+    }
+
+    if message_columns.contains("created_at") {
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_created
+             ON agent_messages(session_id, created_at DESC)",
+        )
+        .execute(pool)
+        .await?;
+    }
+
+    if message_columns.contains("role") && message_columns.contains("created_at") {
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_role_created
+             ON agent_messages(session_id, role, created_at)",
+        )
+        .execute(pool)
+        .await?;
+    }
+
+    if table_has_column(pool, "agent_sessions", "feature_id").await? {
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_agent_sessions_feature_id
+             ON agent_sessions(feature_id, id)",
+        )
+        .execute(pool)
+        .await?;
+    }
+
+    if table_exists(pool, "features").await? {
+        let feature_columns = table_columns(pool, "features").await?;
+        if feature_columns.contains("project_id") && feature_columns.contains("status") {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_features_project_status
+                 ON features(project_id, status)",
+            )
+            .execute(pool)
+            .await?;
+        }
     }
 
     Ok(())
@@ -168,5 +283,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(old_count, 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_database_gets_content_revision_tracking() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE migrations (version INTEGER PRIMARY KEY);
+             CREATE TABLE agent_sessions (id INTEGER PRIMARY KEY);
+             CREATE TABLE agent_messages (
+                 id INTEGER PRIMARY KEY,
+                 session_id INTEGER NOT NULL,
+                 content TEXT NOT NULL,
+                 message_type TEXT NOT NULL
+             );
+             INSERT INTO agent_sessions (id) VALUES (1);
+             INSERT INTO agent_messages (id, session_id, content, message_type)
+             VALUES (10, 1, 'before', 'tool_call'),
+                    (11, 1, 'before', 'assistant_message');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&MigrationContext::pool_only(&pool))
+            .await
+            .unwrap();
+        run_migrations(&MigrationContext::pool_only(&pool))
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE agent_messages SET content = 'ignored' WHERE id = 11")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_messages SET content = 'after' WHERE id = 10")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let session_revision: i64 =
+            sqlx::query_scalar("SELECT message_revision FROM agent_sessions WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let revisions: Vec<i64> =
+            sqlx::query_scalar("SELECT content_revision FROM agent_messages ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(session_revision, 1);
+        assert_eq!(revisions, vec![1, 0]);
     }
 }

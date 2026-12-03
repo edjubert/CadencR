@@ -1,6 +1,9 @@
-import type { AgentQuestionAnswers } from "@/components/AgentQuestionDrawer";
-import type { PermissionDecisionValue } from "@/components/ToolPermissionPrompt";
-import type { DisplayRowMode } from "@/components/agentStreamDisplay";
+import type { HistoryReadDetail } from "@/lib/history-read-error";
+import type { AgentQuestionAnswers } from "@/types/agent-question";
+import type { PermissionDecisionValue } from "@/types/agent-permission";
+import type { DisplayRowMode } from "@/types/agent-stream";
+import type { HistoryGapFillDirection } from "./ws-history-gaps";
+import type { FillHistoryGapOptions } from "./ws-session-history-fill";
 import type {
   GateCloseReason,
   PromptDispatchOptions,
@@ -8,6 +11,7 @@ import type {
   WsEnvelope,
 } from "@/lib/ws-envelope";
 import type { AccessMode } from "@/types/access-mode";
+import type { RuntimeSessionConfigValue } from "@/api/generated";
 import type {
   PermissionMode,
   PersistedStatePayload,
@@ -58,11 +62,29 @@ export interface WsSessionStore {
   forkNavigation: ForkNavigation | null;
 
   connect: (sessionId: string) => void;
+  /** Close the session's socket and stop its agent runtime. */
   disconnect: (sessionId: string) => void;
+  /**
+   * Close the session's socket but leave its agent runtime to the backend,
+   * which stops it once it is idle with no background task still running
+   * (a stopped runtime kills the task and the agent never resumes).
+   */
+  release: (sessionId: string) => void;
 
   send: (sessionId: string, envelope: WsEnvelope) => void;
   initSession: (sessionId: string, config: SessionConfig) => void;
   sendPrompt: (sessionId: string, text: string, options?: PromptDispatchOptions) => void;
+  /**
+   * `sendPrompt` that settles once the prompt is on the wire: immediately when
+   * the socket takes it, otherwise after `session.initialized` or the
+   * reconnect flush. Rejects when initialization fails or the session is torn
+   * down first.
+   */
+  deliverPrompt: (
+    sessionId: string,
+    text: string,
+    options?: PromptDispatchOptions,
+  ) => Promise<void>;
   respondToPermission: (
     sessionId: string,
     requestId: string,
@@ -72,7 +94,10 @@ export interface WsSessionStore {
   ) => void;
   respondToQuestion: (sessionId: string, response: AgentQuestionAnswers) => void;
   interrupt: (sessionId: string) => void;
-  destroy: (sessionId: string) => void;
+  /** The status book reports the session stopped working: a pending Stop succeeded. */
+  settleInterrupt: (sessionId: string) => void;
+  /** Pause the session for an OS sleep (`session.suspend`). */
+  suspendForSleep: (sessionId: string) => void;
   clearSession: (sessionId: string) => void;
   /** Rewind conversation + code back to before `messageId`, in place. */
   rewindToMessage: (sessionId: string, messageId: number, confirmDiscard?: boolean) => void;
@@ -85,31 +110,78 @@ export interface WsSessionStore {
   /** Clear `forkNavigation` once the source session has navigated to the fork. */
   consumeForkNavigation: (sessionId: string) => void;
   compactSession: (sessionId: string) => void;
-  deleteSession: (sessionId: string) => void;
-  setProvider: (sessionId: string, providerId: string) => void;
+  setProvider: (sessionId: string, providerId: string, modelId?: string) => void;
   setModel: (sessionId: string, modelId: string, providerId: string) => void;
   setThinkingEffort: (sessionId: string, thinkingEffort?: string) => void;
   setFastMode: (sessionId: string, enabled: boolean) => Promise<void>;
   setProfile: (sessionId: string, profile: string) => void;
+  /** A request: resolves once the backend answers (fast mode waits on it). */
+  setRuntimeOverrides: (
+    sessionId: string,
+    patch: import("@/lib/ws-envelope").RuntimeConfigOverridePatch,
+  ) => Promise<void>;
+  /** A model or effort override, sent like `model.set`: it waits for a reconnect. */
+  queueRuntimeOverride: (
+    sessionId: string,
+    setting: import("@/lib/ws-envelope").RuntimeSettingOverride,
+  ) => void;
   setPermissionMode: (sessionId: string, mode: PermissionMode) => void;
   setAccessMode: (sessionId: string, mode: AccessMode) => void;
   approvePlan: (sessionId: string) => void;
   requestPlanChanges: (sessionId: string, feedback: string) => void;
   closeGate: (sessionId: string, reason: GateCloseReason) => void;
+  requestSessionConfig: (sessionId: string) => Promise<void>;
+  setSessionConfigOption: (
+    sessionId: string,
+    configId: string,
+    value: RuntimeSessionConfigValue,
+  ) => Promise<void>;
 
-  sendRequest: (sessionId: string, envelope: WsEnvelope) => Promise<unknown>;
+  /** Resolves with the correlated reply, or null after `timeoutMs` (default `WS_REPLY_TIMEOUT_MS`). */
+  sendRequest: (sessionId: string, envelope: WsEnvelope, timeoutMs?: number) => Promise<unknown>;
 
   retryWorktreeSetup: (sessionId: string) => void;
-  requestSlashCommands: (sessionId: string, cwd: string, provider: string) => void;
+  requestSlashCommands: (
+    sessionId: string,
+    cwd: string,
+    provider: string,
+    profile?: string,
+  ) => void;
 
+  /** Settle the history gate: there is no saved history to apply. */
   markPersistedLoaded: (sessionId: string) => void;
+  /** Settle the history gate with a visible failure (`historyLoadFailure`). */
+  failPersistedLoad: (sessionId: string, message: HistoryReadDetail) => void;
+  /** Re-open the history gate so the snapshot is fetched again. */
+  retryPersistedLoad: (sessionId: string) => void;
   setPersistedState: (sessionId: string, options: PersistedStatePayload) => void;
   /**
-   * Loads older messages for a session. Resolves with the number of blocks
-   * prepended to the conversation. The store also increments
-   * `historyPrependDisplayOffset` by the rendered row count for Virtuoso.
+   * Apply a snapshot fetched ahead of the conversation being opened: creates
+   * the entry when the session was never connected, then settles the history
+   * gate (`null`: the conversation has no saved history).
    */
-  loadOlderMessages: (sessionId: string, displayMode?: DisplayRowMode) => Promise<number>;
+  hydratePersistedState: (sessionId: string, snapshot: PersistedStatePayload | null) => void;
+  /**
+   * Loads a history gap's messages from the reader's side, a page at a time
+   * until a visible row appears or the gap closes. Rejects with the reason a
+   * page failed; the gap is left as it was.
+   */
+  fillHistoryGap: (
+    sessionId: string,
+    gapId: string,
+    direction: HistoryGapFillDirection,
+    options?: FillHistoryGapOptions,
+  ) => Promise<void>;
+  /**
+   * Loads one prompt sitting in unloaded history together with the start of
+   * its turn (message navigator). Resolves with whether the prompt is now in
+   * the transcript.
+   */
+  loadPromptTurn: (
+    sessionId: string,
+    messageDbId: number,
+    displayMode?: DisplayRowMode,
+  ) => Promise<boolean>;
   /**
    * Pull any messages persisted after the newest block we hold and merge them
    * in — the same catch-up path used on WS reconnect. Used after a manual

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub enum RuntimeError {
     /// Generic runtime failure with a free-form message.
     Generic(String),
+    /// Preserve the settings response through profile resolution.
+    Profile(crate::error::AppError),
     /// The provider's CLI binary could not be located on disk. Carries the
     /// directories that were probed so the host can render an actionable
     /// message and prompt the user to set an explicit path via onboarding.
@@ -26,12 +28,34 @@ pub enum RuntimeError {
     /// been accepted by Cadencr. The host can clear compact-specific UI state
     /// without treating unrelated steering failures as compact failures.
     CompactFailed(String),
+    /// The runtime ignored a Stop and was terminated to end the turn. Shown
+    /// even though the user asked for the stop: the process (and the state
+    /// it held) was lost, which a normal stop never does.
+    StopEscalated(String),
+    /// A follow-up waited for the running turn and a Stop ended that turn
+    /// first: the runtime dropped it rather than start a turn of its own.
+    InputWithdrawn(String),
+    /// An individual prompt failed after dispatch. The runtime stream settles
+    /// the logical turn independently of this receipt.
+    PromptDeliveryFailed {
+        message: String,
+        surfaced_on_stream: bool,
+    },
+    /// The runtime refused a request Cadencr sent it, without running it: a
+    /// protocol or request error (an unknown method, invalid parameters, a
+    /// state the request is not allowed in). Never a provider overload; the
+    /// host reports it with its own code.
+    RequestRejected(String),
+    /// A stop found no turn running in the runtime: nothing was interrupted,
+    /// so no stopped turn will be reported.
+    NothingToInterrupt,
 }
 
 impl Display for RuntimeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Generic(message) => f.write_str(message),
+            Self::Profile(error) => Display::fmt(error, f),
             Self::CliNotFound { provider, searched } => {
                 write!(
                     f,
@@ -42,7 +66,12 @@ impl Display for RuntimeError {
             Self::ControlRequestRejected { subtype, message } => {
                 write!(f, "CLI rejected control request `{subtype}`: {message}")
             }
-            Self::CompactFailed(message) => f.write_str(message),
+            Self::CompactFailed(message)
+            | Self::StopEscalated(message)
+            | Self::InputWithdrawn(message)
+            | Self::RequestRejected(message) => f.write_str(message),
+            Self::PromptDeliveryFailed { message, .. } => f.write_str(message),
+            Self::NothingToInterrupt => f.write_str("No turn was running to stop"),
         }
     }
 }
@@ -54,8 +83,51 @@ impl RuntimeError {
         Self::Generic(message.into())
     }
 
+    pub(crate) fn into_profile_error(self) -> crate::error::AppError {
+        use crate::error::AppError;
+        match self {
+            Self::Profile(AppError::NotFound(message)) => AppError::BadRequest(message),
+            Self::Profile(error) => error,
+            error => AppError::BadRequest(error.to_string()),
+        }
+    }
+
     pub fn compact_failed(message: impl Into<String>) -> Self {
         Self::CompactFailed(message.into())
+    }
+
+    pub fn stop_escalated(message: impl Into<String>) -> Self {
+        Self::StopEscalated(message.into())
+    }
+
+    pub fn is_stop_escalation(&self) -> bool {
+        matches!(self, Self::StopEscalated(_))
+    }
+
+    pub fn input_withdrawn(message: impl Into<String>) -> Self {
+        Self::InputWithdrawn(message.into())
+    }
+
+    pub fn is_input_withdrawn(&self) -> bool {
+        matches!(self, Self::InputWithdrawn(_))
+    }
+
+    pub fn request_rejected(message: impl Into<String>) -> Self {
+        Self::RequestRejected(message.into())
+    }
+
+    /// The `session.error` code a turn that failed with this error carries;
+    /// the client frames the failure from it.
+    pub fn session_error_code(&self) -> &'static str {
+        match self {
+            Self::CompactFailed(_) => "COMPACT_ERROR",
+            Self::RequestRejected(_) => "PROVIDER_REQUEST_REJECTED",
+            _ => "SDK_ERROR",
+        }
+    }
+
+    pub fn is_nothing_to_interrupt(&self) -> bool {
+        matches!(self, Self::NothingToInterrupt)
     }
 
     /// Build a structured "CLI not found" error so the host can surface an

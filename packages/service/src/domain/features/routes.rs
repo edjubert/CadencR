@@ -2,16 +2,15 @@ use axum::extract::{Json, Path, Query, State};
 use axum::routing::{get, post, put};
 use axum::Router;
 use serde::Deserialize;
+use tracing::debug;
 
 use crate::app_state::AppState;
 use crate::domain::feature_events::FeatureEventAction;
 use crate::domain::features::models::*;
 use crate::domain::features::service;
-use crate::domain::features::worktree_settings::{
-    normalize_feature_setting_value, validate_reuse_branch_for_project,
-};
+use crate::domain::features::title::lock_title_updates;
+use crate::domain::features::worktree_settings::validate_reuse_branch_for_project;
 use crate::domain::features::worktree_validation::validate_worktree_mode;
-use crate::domain::settings_allowlist;
 use crate::domain::terminal::activity::foreground_command_counts_by_feature;
 use crate::domain::workflow::ws_sender::{
     send_feature_renamed_envelope, send_feature_updated_envelope,
@@ -23,6 +22,13 @@ pub struct ListFeaturesParams {
     pub project_id: i64,
     #[serde(default)]
     pub include_archived: bool,
+    #[serde(default)]
+    pub archived_only: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ArchivedFeatureCountParams {
+    pub project_id: i64,
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -44,10 +50,24 @@ pub async fn list_features_handler(
     State(state): State<AppState>,
     Query(params): Query<ListFeaturesParams>,
 ) -> Result<Json<Vec<Feature>>, AppError> {
-    Ok(Json(
+    let rows = if params.archived_only {
+        service::list_archived_by_project(&state.read_pool, params.project_id).await?
+    } else {
         service::list_by_project(&state.read_pool, params.project_id, params.include_archived)
-            .await?,
-    ))
+            .await?
+    };
+    Ok(Json(rows))
+}
+
+#[utoipa::path(get, path = "/api/features/archived-count",
+    params(ArchivedFeatureCountParams),
+    responses((status = 200, body = ArchivedFeatureCount)))]
+pub async fn get_archived_feature_count_handler(
+    State(state): State<AppState>,
+    Query(params): Query<ArchivedFeatureCountParams>,
+) -> Result<Json<ArchivedFeatureCount>, AppError> {
+    let count = service::count_archived_by_project(&state.read_pool, params.project_id).await?;
+    Ok(Json(ArchivedFeatureCount { count }))
 }
 
 #[utoipa::path(post, path = "/api/features",
@@ -135,10 +155,33 @@ pub async fn delete_feature_handler(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    // `/api/terminal/kill` spares the editor PTY on purpose (it doubles as the
+    // sidebar's "close activity" action), so a deleted feature would otherwise
+    // leave its Neovim running against rows that no longer exist. Not running is
+    // the common case, hence the ignored error.
+    if let Err(error) = state.neovim_manager.stop(id).await {
+        debug!(%error, feature_id = id, "no neovim to stop before feature deletion");
+    }
+    // Before the rows go: the setup records its cancellation, then its
+    // settings are deleted with the feature.
+    crate::domain::workflow::worktree::cancel_setups(&state.worktree_setup_runs, &[id]).await;
     service::delete_feature(&state.write_pool, &state.read_pool, id).await?;
+    let runtime_cleanup = state.session_runtimes.retire_feature(id).await;
+    state.persistence_health.forget_feature(id).await;
+    // Its custom tabs' backends stop now, not when their leases lapse.
+    state.plugin_tab_presence.release_features(&[id]);
+    state
+        .session_status_tx
+        .forget_deleted_sessions(&state.write_pool)
+        .await?;
     state
         .feature_events_tx
         .emit(id, None, FeatureEventAction::Deleted);
+    if let Err(error) = runtime_cleanup {
+        return Err(crate::error::AppError::internal(format!(
+            "Feature was deleted, but runtime cleanup failed: {error}"
+        )));
+    }
     Ok(Json(SuccessResponse { success: true }))
 }
 
@@ -151,6 +194,7 @@ pub async fn update_feature_title_handler(
     Path(id): Path<i64>,
     Json(body): Json<UpdateTitleRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    let _title_update = lock_title_updates(id).await;
     service::update_title_manually(&state.write_pool, id, &body.title).await?;
     broadcast_title_update(&state, id, &body.title).await;
     Ok(Json(SuccessResponse { success: true }))
@@ -174,7 +218,19 @@ pub async fn update_feature_status_handler(
     Path(id): Path<i64>,
     Json(body): Json<UpdateStatusRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    service::update_status(&state.write_pool, id, body.status).await?;
+    // Hold the cleanup slot until the active status is persisted. A timed-out
+    // destructive step must leave the conversation archived and its plan intact.
+    let _cleanup_guard = if matches!(body.status, FeatureStatus::Archived) {
+        None
+    } else {
+        Some(super::archive_cleanup::runner::abandon(&state, id).await?)
+    };
+    let paused_schedule_ids = service::update_status(&state.write_pool, id, body.status).await?;
+    crate::domain::schedules::service::announce_changed(&state, &paused_schedule_ids);
+    if matches!(body.status, FeatureStatus::Archived) {
+        state.plugin_tab_presence.release_features(&[id]);
+        crate::domain::workflow::worktree::cancel_setups(&state.worktree_setup_runs, &[id]).await;
+    }
     // Archive/unarchive changes which features the sidebar shows.
     state
         .feature_events_tx
@@ -235,96 +291,6 @@ async fn broadcast_label_update(state: &AppState, feature_id: i64) {
     }
 }
 
-#[utoipa::path(get, path = "/api/features/{id}/settings",
-    params(("id" = i64, Path,)),
-    responses((status = 200, body = Vec<FeatureSetting>)))]
-pub async fn get_feature_settings_handler(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Result<Json<Vec<FeatureSetting>>, AppError> {
-    Ok(Json(
-        service::get_feature_settings(&state.read_pool, id).await?,
-    ))
-}
-
-#[utoipa::path(put, path = "/api/features/{id}/settings",
-    params(("id" = i64, Path,)),
-    request_body = SetFeatureSettingRequest,
-    responses((status = 200, body = SuccessResponse)))]
-pub async fn set_feature_setting_handler(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(body): Json<SetFeatureSettingRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    if !settings_allowlist::is_feature_key_allowed(&body.key) {
-        return Err(AppError::BadRequest(format!(
-            "unknown feature settings key: {}",
-            body.key
-        )));
-    }
-    let value =
-        normalize_feature_setting_value(&state.read_pool, id, &body.key, &body.value).await?;
-    service::set_feature_setting(&state.write_pool, id, &body.key, &value).await?;
-    Ok(Json(SuccessResponse { success: true }))
-}
-
-#[utoipa::path(get, path = "/api/features/{id}/model-settings",
-    params(("id" = i64, Path,)),
-    responses((status = 200, body = FeatureModelSettings)))]
-pub async fn get_feature_model_settings_handler(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Result<Json<FeatureModelSettings>, AppError> {
-    Ok(Json(
-        service::get_feature_model_settings(&state.read_pool, id).await?,
-    ))
-}
-
-#[utoipa::path(put, path = "/api/features/{id}/model-settings",
-    params(("id" = i64, Path,)),
-    request_body = SetFeatureModelSettingRequest,
-    responses((status = 200, body = SuccessResponse)))]
-pub async fn set_feature_model_setting_handler(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(body): Json<SetFeatureModelSettingRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    service::set_feature_model_setting(&state.write_pool, id, &body.model_type, &body.model)
-        .await?;
-    Ok(Json(SuccessResponse { success: true }))
-}
-
-#[utoipa::path(get, path = "/api/features/{id}/provider-settings",
-    params(("id" = i64, Path,)),
-    responses((status = 200, body = FeatureProviderSettings)))]
-pub async fn get_feature_provider_settings_handler(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Result<Json<FeatureProviderSettings>, AppError> {
-    Ok(Json(
-        service::get_feature_provider_settings(&state.read_pool, id).await?,
-    ))
-}
-
-#[utoipa::path(put, path = "/api/features/{id}/provider-settings",
-    params(("id" = i64, Path,)),
-    request_body = SetFeatureProviderSettingRequest,
-    responses((status = 200, body = SuccessResponse)))]
-pub async fn set_feature_provider_setting_handler(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(body): Json<SetFeatureProviderSettingRequest>,
-) -> Result<Json<SuccessResponse>, AppError> {
-    service::set_feature_provider_setting(
-        &state.write_pool,
-        id,
-        &body.provider_type,
-        &body.provider,
-    )
-    .await?;
-    Ok(Json(SuccessResponse { success: true }))
-}
-
 #[utoipa::path(get, path = "/api/features/{id}/working-dir",
     params(("id" = i64, Path,), ResolveWorkingDirParams),
     responses((status = 200, body = WorkingDirResponse)))]
@@ -351,6 +317,10 @@ pub fn features_router() -> Router<AppState> {
             get(list_features_handler).post(create_feature_handler),
         )
         .route("/api/features/activity", get(list_feature_activity_handler))
+        .route(
+            "/api/features/archived-count",
+            get(get_archived_feature_count_handler),
+        )
         .route("/api/features/pinned", get(list_pinned_features_handler))
         .route(
             "/api/features/{id}",
@@ -371,18 +341,6 @@ pub fn features_router() -> Router<AppState> {
         .route("/api/features/{id}/pin", put(update_feature_pinned_handler))
         .route("/api/features/{id}/empty", get(is_empty_handler))
         .route(
-            "/api/features/{id}/settings",
-            get(get_feature_settings_handler).put(set_feature_setting_handler),
-        )
-        .route(
-            "/api/features/{id}/model-settings",
-            get(get_feature_model_settings_handler).put(set_feature_model_setting_handler),
-        )
-        .route(
-            "/api/features/{id}/provider-settings",
-            get(get_feature_provider_settings_handler).put(set_feature_provider_setting_handler),
-        )
-        .route(
             "/api/features/{id}/working-dir",
             get(get_working_dir_handler),
         )
@@ -391,4 +349,6 @@ pub fn features_router() -> Router<AppState> {
             post(crate::domain::features::auto_name_route::auto_name_feature_handler),
         )
         .merge(crate::domain::features::pending_gate::pending_gate_routes())
+        .merge(crate::domain::features::archive_routes::archive_routes())
+        .merge(crate::domain::features::settings_routes::settings_routes())
 }
