@@ -8,7 +8,12 @@ import {
   type RegisterableHotkey,
 } from "@tanstack/hotkeys";
 import type { UseHotkeyOptions } from "@tanstack/react-hotkeys";
+import {
+  useWorkspaceActivity,
+  type WorkspaceActivity,
+} from "@/components/workspace-pool/workspace-activity";
 import { expandCharacterHotkey } from "@/lib/shortcuts/character-hotkeys";
+import { shellOwnsKeyEvent } from "@/lib/shortcuts/shell-keys";
 
 export type ShortcutKeys = string | string[];
 
@@ -52,6 +57,10 @@ function toTanStackOptions(options: ShortcutHotkeyOptions | undefined): UseHotke
   return {
     ...HOTKEY_DEFAULTS,
     ...tanStackOptions,
+    // Applied in `toHotkeyCallback` once the event is known to be ours, so a
+    // key left to the terminal (or an exact-key mismatch) keeps its default.
+    preventDefault: false,
+    stopPropagation: false,
     ignoreInputs: resolveIgnoreInputs(options),
   };
 }
@@ -82,9 +91,23 @@ function expandShortcutInput(keys: ShortcutKeys): ExpandedHotkey[] {
   );
 }
 
-function toHotkeyCallback(definition: ExpandedHotkey, callback: HotkeyCallback): HotkeyCallback {
+function toHotkeyCallback(
+  definition: ExpandedHotkey,
+  callback: HotkeyCallback,
+  options: ShortcutHotkeyOptions | undefined,
+  activity: WorkspaceActivity,
+): HotkeyCallback {
   return (event: KeyboardEvent, context: HotkeyCallbackContext) => {
+    // A workspace kept mounted but hidden (see `WorkspacePool`) handles no key.
+    // Read when the key arrives: re-binding on every switch would re-render
+    // each shortcut's host in two whole workspaces.
+    if (!activity.isActive()) return;
+    // Optional Shift is already expanded explicitly for layout-produced glyphs.
+    if (event.shiftKey !== context.parsedHotkey.shift) return;
     if (definition.exactKeys && !definition.exactKeys.includes(event.key)) return;
+    if (shellOwnsKeyEvent(event)) return;
+    if (options?.preventDefault) event.preventDefault();
+    if (options?.stopPropagation) event.stopPropagation();
     callback(event, context);
   };
 }
@@ -98,18 +121,24 @@ export function useAppHotkeys(
   const callbackRef = useRef(callback);
   callbackRef.current = callback;
 
+  const activity = useWorkspaceActivity();
   const hotkeys = useMemo(() => expandShortcutInput(keys), [keys]);
   const tanStackOptions = useMemo(() => toTanStackOptions(options), [options]);
   const definitions = useMemo(
     () =>
       hotkeys.map((definition) => ({
         hotkey: definition.hotkey as RegisterableHotkey,
-        callback: toHotkeyCallback(definition, (event, context) => {
-          callbackRef.current(event, context);
-        }),
+        callback: toHotkeyCallback(
+          definition,
+          (event, context) => {
+            callbackRef.current(event, context);
+          },
+          options,
+          activity,
+        ),
         options: tanStackOptions,
       })),
-    [hotkeys, tanStackOptions],
+    [activity, hotkeys, options, tanStackOptions],
   );
 
   useTanStackHotkeys(definitions);

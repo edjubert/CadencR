@@ -18,6 +18,7 @@ use super::super::events_stream_blocks::{
     stream_stop_event, EventIndexer,
 };
 use super::super::events_tool_call::{map_tool_call_start, MappedUpdate};
+use super::super::events_tool_call_parent::parent_tool_use_id;
 use super::super::events_tool_call_update::map_tool_call_update;
 use super::super::provider_hooks::AcpProviderHooks;
 
@@ -51,12 +52,21 @@ pub fn session_update_to_events(
         "agent_message_chunk" | "agent_thought_chunk" => {
             map_agent_chunk(kind, body, indexer, active_model, metadata)
         }
-        "tool_call" => {
-            let mapped = map_tool_call_start(body, indexer, metadata.clone(), hooks);
-            prepend_streaming_stops(indexer, &metadata, mapped)
-        }
-        "tool_call_update" => {
-            let mapped = map_tool_call_update(body, indexer, metadata.clone(), hooks);
+        "tool_call" | "tool_call_update" => {
+            let mapped = if kind == "tool_call" {
+                map_tool_call_start(body, indexer, metadata.clone(), hooks)
+            } else {
+                map_tool_call_update(body, indexer, metadata.clone(), hooks)
+            };
+            // A background tool can run between two chunks of the root reply.
+            if parent_tool_use_id(body).is_some()
+                || mapped
+                    .events
+                    .iter()
+                    .all(RuntimeEvent::is_subagent_signal_only)
+            {
+                return mapped;
+            }
             prepend_streaming_stops(indexer, &metadata, mapped)
         }
         "plan" => {
@@ -304,7 +314,9 @@ fn map_session_info_update(body: &Value, mut metadata: RuntimeEventMetadata) -> 
 ///
 /// ACP wire shape: `{ availableCommands: [{ name, description?, … }] }`.
 /// Each entry maps to `RuntimeSlashCommand` with kind `Command` (ACP
-/// doesn't distinguish skills today). The provider-neutral
+/// doesn't distinguish skills) unless it carries `_meta.cadencr.kind:
+/// "skill"`, the same kind a provider package's `slash-commands` listing
+/// reports for it. The provider-neutral
 /// `RuntimeEventKind::SlashCommandsUpdated` lets the WS bridge fan
 /// updates out to live FE pickers; the per-cwd snapshot store the
 /// synchronous `commands.get` reads back is mirrored separately by the
@@ -337,10 +349,14 @@ fn parse_available_command(value: &Value) -> Option<RuntimeSlashCommand> {
         .get("description")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let kind = match value.pointer("/_meta/cadencr/kind").and_then(Value::as_str) {
+        Some("skill") => RuntimeSlashCommandKind::Skill,
+        _ => RuntimeSlashCommandKind::Command,
+    };
     Some(RuntimeSlashCommand {
         name,
         description,
-        kind: RuntimeSlashCommandKind::Command,
+        kind,
     })
 }
 

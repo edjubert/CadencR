@@ -1,12 +1,20 @@
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import { memo, useCallback, useMemo, type RefObject, type ReactElement } from "react";
 import { parseThinkingEffort } from "@/shared/thinking-effort";
-import { normalizeContextWindow } from "@/types/agent";
+import { contextUsageToShow } from "@/types/agent";
 import { AgentPromptBar, type AgentPromptBarHandle } from "../AgentPromptBar";
 import { ContextUsageBar } from "../ContextUsageBar";
 import type { AgentSessionProps } from "./types";
-import { MetaBar, type MetaBarHandle } from "./MetaBar";
-import { MetaBarSecondary } from "./MetaBarSecondary";
+import { MetaBar, type MetaBarHandle, type MetaBarSection } from "./MetaBar";
+import { findProviderMode } from "@/lib/provider-modes";
 import { useSessionSchedules } from "./SessionSchedules";
+import { LaunchManifest } from "../composer/LaunchManifest";
+import { useIsNewConversation } from "./AgentSessionHistoryFailure";
+import { AgentTodoList } from "../AgentTodoList";
+import { AutoScrollChip } from "./AutoScrollChip";
+import { useComposerSessionInfo } from "./ComposerSessionSlots";
+import { SideConversations } from "../side-conversation/SideConversations";
+import { composerPropsEqual } from "./composer-props-equal";
 
 export interface AgentSessionComposerProps {
   sessionProps: AgentSessionProps;
@@ -17,14 +25,10 @@ export interface AgentSessionComposerProps {
   onToggleAutoScroll: () => void;
   shouldShowPromptBar: boolean;
   hasMeta: boolean;
-  isNarrow: boolean;
-  hasSecondaryMeta: boolean;
   showAutoScrollChip: boolean;
   autoScrollEnabled: boolean;
   showWorktreeChip: boolean;
   activeProviderId: string;
-  currentModelLabel: string;
-  modelSelectionStatus: AgentSessionMetaProps["modelSelectionStatus"];
   models: AgentSessionMetaProps["models"];
   providers: AgentSessionMetaProps["providers"];
   canChangeProvider: boolean;
@@ -41,8 +45,8 @@ export interface AgentSessionComposerProps {
   claudeProfiles: AgentSessionMetaProps["claudeProfiles"];
   claudeProfilesLoading: boolean;
   claudeProfilesError: boolean;
-  activeClaudeProfile: string;
   onClaudeProfileChange: (profile: string) => void;
+  activeClaudeProfile: string;
 }
 
 type AgentSessionMetaProps = Parameters<typeof MetaBar>[0];
@@ -73,9 +77,14 @@ const COLLAPSIBLE_ROOT_CLASS = "shrink-0";
 // The home-indicator clearance sits on this root so it applies whichever
 // optional row happens to be last. It used to hang off `ComposerContextUsage`,
 // which returns null until a session reports context usage — so before the
-// first prompt the bottom chips sat flush against the screen edge.
+// first prompt the bottom chips sat flush against the screen edge. It reads
+// `--app-inset-bottom`, which drops to 0 while the on-screen keyboard is up.
+//
+// `overflow-y-auto` alone computes `overflow-x` to `auto` too, so anything
+// poking past the card's sides (the running sweep did) let a sideways swipe
+// scroll the whole composer out of its column. It only ever scrolls vertically.
 const FULL_PAGE_ROOT_CLASS =
-  "flex min-h-0 flex-col overflow-y-auto pb-[env(safe-area-inset-bottom)]";
+  "flex min-h-0 flex-col overflow-x-hidden overflow-y-auto pb-[var(--app-inset-bottom)]";
 
 // Bottom safe-area clearance lives on the composer root (see above), so this row
 // only owns its own spacing — the same in both layouts.
@@ -86,44 +95,71 @@ export const AgentSessionComposer = memo(function AgentSessionComposer(
 ): ReactElement {
   const { contextUsage } = props.sessionProps;
   const schedules = useSessionSchedules(props.sessionProps.featureId, props.sessionProps.projectId);
-  // A schedule banner above the chips reads better with the tighter row, so the
-  // bar drops to its standalone padding.
-  const scheduledActive = props.shouldShowPromptBar && schedules.armed.length > 0;
-  const metaBar = props.hasMeta ? (
-    <AgentSessionMeta {...props} metaVariant={scheduledActive ? "standalone" : "session"} />
+  const sessionInfo = useComposerSessionInfo(props);
+  // Everything lives inside the composer card: auto-scroll opens its bottom
+  // row, then the instruments (autonomy, model, access); the todos sit beside
+  // its menus, and the session details open from its "…" menu.
+  // Without a prompt bar the original strip above stands in.
+  const instruments = props.hasMeta ? (
+    <AgentSessionMeta {...props} metaVariant="session" section="instruments" />
   ) : null;
   const promptBar = props.shouldShowPromptBar ? (
-    <AgentSessionPrompt {...props} onScheduleRequest={schedules.requestSchedule} />
+    <AgentSessionPrompt
+      {...props}
+      instruments={instruments}
+      sessionInfo={sessionInfo}
+      onScheduleRequest={schedules.requestSchedule}
+      schedules={schedules.section}
+    />
   ) : null;
-  const secondaryBar =
-    props.isNarrow && props.hasSecondaryMeta && props.shouldShowPromptBar ? (
-      <AgentSessionSecondary {...props} />
+  const utilities =
+    props.hasMeta && !promptBar ? (
+      <AgentSessionMeta {...props} metaVariant="session" section="utilities" />
     ) : null;
 
   return (
     <div className={props.collapsible ? COLLAPSIBLE_ROOT_CLASS : FULL_PAGE_ROOT_CLASS}>
-      {props.shouldShowPromptBar && schedules.element}
-      {metaBar}
-      {promptBar}
-      {secondaryBar}
-      <ComposerContextUsage
-        contextUsage={contextUsage}
-        isAgentWorking={props.isAgentWorking}
-        collapsible={props.collapsible}
-      />
+      {props.shouldShowPromptBar && schedules.dialog}
+      {utilities}
+      {promptBar ?? instruments}
+      {!promptBar && (
+        <ComposerContextUsage contextUsage={contextUsage} isAgentWorking={props.isAgentWorking} />
+      )}
     </div>
   );
-});
+}, composerPropsEqual);
+
+/** Why the active mode won't hold with this model, or null when it will. */
+function modeIncompatibleReason(session: AgentSessionProps, t: UiTranslator): string | null {
+  if (session.modelSupportsAutoMode !== false || !session.permissionMode) return null;
+  const mode = findProviderMode(
+    session.selection?.providerId,
+    session.permissionMode,
+    session.providerModes,
+  );
+  if (mode?.risk !== "auto") return null;
+  return t(
+    "conversation.stream.agentSessionComposer.thisModelCanTRunSoThe",
+    "This model can't run {{mode}}, so the session falls back to accepting edits only. Pick a model that supports it, or another mode.",
+    { mode: mode.label },
+  );
+}
 
 function AgentSessionMeta(
-  props: AgentSessionComposerProps & { metaVariant: "session" | "standalone" },
+  props: AgentSessionComposerProps & {
+    metaVariant: "session" | "standalone";
+    section: MetaBarSection;
+  },
 ): ReactElement {
+  const { t } = useUiTranslation();
   const session = props.sessionProps;
   return (
     <MetaBar
-      ref={props.metaBarRef}
+      ref={props.section === "utilities" ? undefined : props.metaBarRef}
+      section={props.section}
+      onPermissionModeSet={session.onPermissionModeSet}
+      modeIncompatibleReason={modeIncompatibleReason(session, t)}
       variant={props.metaVariant}
-      secondaryBelow={props.isNarrow}
       showAutoScrollChip={props.showAutoScrollChip}
       autoScrollEnabled={props.autoScrollEnabled}
       onToggleAutoScroll={props.onToggleAutoScroll}
@@ -145,7 +181,6 @@ function AgentSessionMeta(
       worktreeSelectedBranch={session.worktreeSelectedBranch}
       onWorktreeBranchChange={session.onWorktreeBranchChange}
       onProviderChange={session.onProviderChange}
-      currentProviderId={props.activeProviderId}
       onModelChange={session.onModelChange}
       currentThinkingEffort={parseThinkingEffort(session.currentThinkingEffort)}
       supportedThinkingEfforts={props.supportedThinkingEfforts}
@@ -159,17 +194,14 @@ function AgentSessionMeta(
       claudeProfiles={props.claudeProfiles}
       claudeProfilesLoading={props.claudeProfilesLoading}
       claudeProfilesError={props.claudeProfilesError}
-      activeClaudeProfile={props.activeClaudeProfile}
       onClaudeProfileChange={props.onClaudeProfileChange}
+      activeClaudeProfile={props.activeClaudeProfile}
       showReadOnlyModel={session.showReadOnlyModel}
-      currentModelId={session.currentModelId}
-      currentModelLabel={props.currentModelLabel}
-      modelSelectionStatus={props.modelSelectionStatus}
+      currentSelection={session.selection ?? null}
       models={props.models}
       providers={props.providers}
       canChangeProvider={props.canChangeProvider}
       todos={session.todos}
-      runtimeProvider={session.runtimeProvider}
       runtimeSessionId={session.runtimeSessionId}
       featureId={session.featureId}
       wsSessionId={session.wsSessionId}
@@ -177,16 +209,15 @@ function AgentSessionMeta(
       isRunning={session.status === "agent"}
       onPause={session.onStop}
       onModelSelected={() => props.promptBarRef.current?.focusInput()}
+      sessionConfigControls={session.sessionConfigControls}
     />
   );
 }
 
-function AgentSessionPrompt(
-  props: AgentSessionComposerProps & {
-    onScheduleRequest?: (prompt: string, onSaved: () => void) => void;
-  },
-): ReactElement {
+/** The prompt bar's derived inputs, kept stable across composer renders. */
+function useAgentSessionPromptInputs(props: AgentSessionComposerProps) {
   const session = props.sessionProps;
+  const isNewConversation = useIsNewConversation(session.wsSessionId, session.blocks.length);
   const selectReferencedWorktree = useCallback(
     (branch: string): void => {
       session.onWorktreeBranchChange?.(branch);
@@ -196,7 +227,7 @@ function AgentSessionPrompt(
   );
   const referencedWorktreeSelection = useMemo(
     () =>
-      session.blocks.length === 0 &&
+      isNewConversation &&
       session.worktreeMode != null &&
       session.onWorktreeBranchChange &&
       session.onWorktreeModeChange
@@ -208,13 +239,36 @@ function AgentSessionPrompt(
         : undefined,
     [
       selectReferencedWorktree,
-      session.blocks.length,
+      isNewConversation,
       session.onWorktreeBranchChange,
       session.onWorktreeModeChange,
       session.worktreeMode,
       session.worktreeSelectedBranch,
     ],
   );
+  const { metaBarRef } = props;
+  const openModelPicker = useCallback(() => metaBarRef.current?.openModelPicker(), [metaBarRef]);
+  const sideConversations = useMemo(
+    () =>
+      session.sessionId != null && props.projectPath ? (
+        <SideConversations sourceSessionId={session.sessionId} cwd={props.projectPath} />
+      ) : undefined,
+    [props.projectPath, session.sessionId],
+  );
+  return { referencedWorktreeSelection, openModelPicker, sideConversations, isNewConversation };
+}
+
+function AgentSessionPrompt(
+  props: AgentSessionComposerProps & {
+    instruments: ReactElement | null;
+    sessionInfo: ReturnType<typeof useComposerSessionInfo>;
+    onScheduleRequest?: (prompt: string, onSaved: () => void) => void;
+    schedules: ReactElement | null;
+  },
+): ReactElement {
+  const session = props.sessionProps;
+  const { referencedWorktreeSelection, openModelPicker, sideConversations, isNewConversation } =
+    useAgentSessionPromptInputs(props);
   return (
     <AgentPromptBar
       ref={props.promptBarRef}
@@ -224,6 +278,7 @@ function AgentSessionPrompt(
       status={session.status}
       disabled={session.disabled}
       pendingQuestions={session.pendingQuestions}
+      pendingQuestionRequestId={session.pendingQuestionRequestId}
       onQuestionResponse={session.onAnswerSubmit}
       disableShortcuts={session.disableShortcuts}
       onCollapse={props.collapsible ? props.onCollapse : undefined}
@@ -236,9 +291,7 @@ function AgentSessionPrompt(
       onPlanRequestChanges={session.onPlanRequestChanges}
       onPlanReject={session.onPlanReject}
       onGateClose={session.onGateClose}
-      onOpenModelPicker={
-        session.onModelChange ? () => props.metaBarRef.current?.openModelPicker() : undefined
-      }
+      onOpenModelPicker={session.onModelChange ? openModelPicker : undefined}
       agentTabActive={props.agentTabActive}
       featureId={session.featureId}
       projectId={session.projectId}
@@ -247,8 +300,19 @@ function AgentSessionPrompt(
       providerId={props.activeProviderId}
       onToggleMaximize={session.onToggleMaximize}
       noTopPadding={props.hasMeta}
+      isFirstPrompt={isNewConversation}
+      contextUsage={session.contextUsage}
+      sessionInfo={props.sessionInfo}
+      instrumentStart={composerAutoScroll(props)}
+      instrumentTrailing={composerUtilities(props)}
+      steeringAcknowledged={session.steeringAcknowledged}
+      launchManifest={launchManifest(props)}
+      sideConversations={sideConversations}
+      schedules={props.schedules}
+      instrumentLeading={props.instruments}
       slashCommandsOverride={session.slashCommandsOverride}
       slashCommandsLoading={session.slashCommandsLoading}
+      slashCommandsError={session.slashCommandsError}
       promptCommandPolicy={session.promptCommandPolicy}
       pendingPermission={session.pendingPermission}
       referencedWorktreeSelection={referencedWorktreeSelection}
@@ -258,52 +322,50 @@ function AgentSessionPrompt(
   );
 }
 
-function AgentSessionSecondary(props: AgentSessionComposerProps): ReactElement {
+/** Where the first prompt will run (branch/worktree), atop the composer card. */
+function launchManifest(props: AgentSessionComposerProps): ReactElement | undefined {
   const session = props.sessionProps;
+  if (!props.showWorktreeChip) return undefined;
   return (
-    <MetaBarSecondary
-      showWorktreeChip={props.showWorktreeChip}
-      worktreeMode={session.worktreeMode}
-      onWorktreeModeChange={session.onWorktreeModeChange}
+    <LaunchManifest
       worktreeProjectId={session.worktreeProjectId}
       worktreeDefaultBranch={session.worktreeDefaultBranch}
       worktreeProjectPath={session.worktreeProjectPath}
+      worktreeMode={session.worktreeMode}
+      onWorktreeModeChange={session.onWorktreeModeChange}
       worktreeSelectedBranch={session.worktreeSelectedBranch}
       onWorktreeBranchChange={session.onWorktreeBranchChange}
-      showAutoScrollChip={props.showAutoScrollChip}
-      autoScrollEnabled={props.autoScrollEnabled}
-      onToggleAutoScroll={props.onToggleAutoScroll}
-      todos={session.todos}
-      runtimeProvider={session.runtimeProvider}
-      runtimeSessionId={session.runtimeSessionId}
-      featureId={session.featureId}
-      wsSessionId={session.wsSessionId}
-      projectPath={props.projectPath}
-      isRunning={session.status === "agent"}
-      onPause={session.onStop}
-      claudeProfile={props.claudeProfile}
-      claudeProfiles={props.claudeProfiles}
-      claudeProfilesLoading={props.claudeProfilesLoading}
-      claudeProfilesError={props.claudeProfilesError}
-      activeClaudeProfile={props.activeClaudeProfile}
-      onClaudeProfileChange={props.onClaudeProfileChange}
     />
   );
+}
+
+/** Follow-output, opening the composer's instrument row. */
+function composerAutoScroll(props: AgentSessionComposerProps): ReactElement | undefined {
+  if (!props.hasMeta || !props.showAutoScrollChip) return undefined;
+  return (
+    <AutoScrollChip
+      variant="instrument"
+      enabled={props.autoScrollEnabled}
+      onToggle={props.onToggleAutoScroll}
+    />
+  );
+}
+
+/** The agent's todos, beside the composer's menus. */
+function composerUtilities(props: AgentSessionComposerProps): ReactElement | undefined {
+  const todos = props.sessionProps.todos;
+  if (!props.hasMeta || !todos || todos.length === 0) return undefined;
+  return <AgentTodoList todos={todos} variant="instrument" />;
 }
 
 function ComposerContextUsage({
   contextUsage,
   isAgentWorking,
-  collapsible,
 }: {
   contextUsage: AgentSessionProps["contextUsage"];
   isAgentWorking: boolean;
-  collapsible: boolean;
 }) {
-  const shouldShow = collapsible
-    ? !!contextUsage
-    : normalizeContextWindow(contextUsage?.contextWindow) != null;
-  if (!contextUsage || !shouldShow) return null;
+  if (!contextUsageToShow(contextUsage, isAgentWorking)) return null;
 
   return (
     <div className={CONTEXT_USAGE_CLASS}>

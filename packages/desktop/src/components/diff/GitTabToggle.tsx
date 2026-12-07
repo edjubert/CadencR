@@ -1,21 +1,14 @@
-import {
-  ArchiveIcon,
-  GitBranchIcon,
-  GitCommitVerticalIcon,
-  GitCompareArrowsIcon,
-  GitPullRequestIcon,
-  Loader2Icon,
-  PencilLineIcon,
-  type LucideIcon,
-} from "lucide-react";
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
+import { Loader2Icon, type LucideIcon } from "lucide-react";
 import { memo, useMemo, type ReactElement, type ReactNode } from "react";
 import { ShortcutTooltip } from "@/components/ShortcutTooltip";
-import { PR_TONE_DOT, type PrIndicatorTone } from "@/components/PrStatusIndicators";
+import { PR_ICON_STYLE, PR_TONE_DOT, type PrIndicatorTone } from "@/components/PrStatusIndicators";
 import { useDelayedPending } from "@/hooks/useDelayedPending";
 import { useResolvedShortcut } from "@/lib/shortcuts/overrides";
 import type { ShortcutId } from "@/lib/shortcuts/registry";
 import { formatCombo } from "@/lib/shortcuts/format";
 import { cn } from "@/lib/utils";
+import { GIT_VIEW_SPINNER_DELAY_MS, gitTargetLabel, gitViews } from "./gitViews";
 import { useSegmentedThumb } from "./useSegmentedThumb";
 
 export type GitViewMode = "uncommitted" | "vs-target" | "pr" | "graph" | "branches" | "stashes";
@@ -31,39 +24,6 @@ export type GitViewMode = "uncommitted" | "vs-target" | "pr" | "graph" | "branch
  */
 const COMPACT_LABELS = "@max-[30rem]:hidden";
 
-/** Below this, a wait is not a wait — it is a flicker. */
-const SPINNER_DELAY_MS = 400;
-
-const SECOND_RANK: {
-  mode: GitViewMode;
-  icon: LucideIcon;
-  label: string;
-  hint: string;
-  shortcutId: ShortcutId;
-}[] = [
-  {
-    mode: "graph",
-    icon: GitCommitVerticalIcon,
-    label: "Commits",
-    hint: "Commit history graph",
-    shortcutId: "git-show-commits",
-  },
-  {
-    mode: "branches",
-    icon: GitBranchIcon,
-    label: "Branches",
-    hint: "Local and remote branches",
-    shortcutId: "git-show-branches",
-  },
-  {
-    mode: "stashes",
-    icon: ArchiveIcon,
-    label: "Stashes",
-    hint: "Stashed changes",
-    shortcutId: "git-show-stashes",
-  },
-];
-
 export interface GitTabToggleProps {
   value: GitViewMode;
   onChange: (value: GitViewMode) => void;
@@ -74,6 +34,9 @@ export interface GitTabToggleProps {
   /** Colours the proposal's dot, so its health reads from any other sub-view. */
   prTone?: PrIndicatorTone;
   prAttention?: boolean;
+  /** Open proposals on the conversation's other branches, and the most urgent one's tone. */
+  prOtherCount?: number;
+  prOtherTone?: PrIndicatorTone;
   /** Working-tree file count shown on the Changes tab. */
   uncommittedCount?: number;
   conflictCount?: number;
@@ -99,36 +62,38 @@ export const GitTabToggle = memo(function GitTabToggle({
   value,
   onChange,
   targetBranch,
-  prLabel = "Pull request",
+  prLabel: providedPrLabel,
   prNumber,
   prTone = "neutral",
   prAttention = false,
+  prOtherCount = 0,
+  prOtherTone = "neutral",
   uncommittedCount,
   conflictCount = 0,
   pendingValue = null,
 }: GitTabToggleProps) {
-  const targetLabel = useMemo(
-    () => (targetBranch && targetBranch.trim() ? `vs ${targetBranch}` : "vs target"),
-    [targetBranch],
-  );
+  const { t } = useUiTranslation();
+  const [CHANGES_VIEW, TARGET_VIEW, PR_VIEW, ...SECOND_RANK] = useMemo(() => gitViews(t), [t]);
+  const prLabel = providedPrLabel ?? PR_VIEW.label;
+  const targetLabel = gitTargetLabel(targetBranch, t);
   // Every label and badge that can change the thumb's target width, in one
   // cheap string — see `useSegmentedThumb`.
   // `prAttention` belongs here even though it only rings a dot: the ring grows
   // the PR tab without changing the strip's own box, so neither the resize
   // observer nor any other field would notice, and the thumb would sit a couple
   // of pixels short until the next tab switch.
-  const signature = `${targetLabel}|${prLabel}|${prNumber ?? ""}|${uncommittedCount ?? ""}|${conflictCount}|${prAttention}`;
+  const signature = `${targetLabel}|${prLabel}|${prNumber ?? ""}|${prOtherCount}|${uncommittedCount ?? ""}|${conflictCount}|${prAttention}`;
   const { listRef, thumb } = useSegmentedThumb(value, signature);
   // The spinner takes the tab's icon slot, so a save that lands in a couple of
   // frames — which is every save, against a local database — would swap the
   // glyph out and back before the eye resolves it. That reads as the icon
   // blinking, not as progress.
-  const slowPending = useDelayedPending(pendingValue, SPINNER_DELAY_MS);
+  const slowPending = useDelayedPending(pendingValue, GIT_VIEW_SPINNER_DELAY_MS);
 
   return (
     <div
       role="tablist"
-      aria-label="Git view mode"
+      aria-label={t("workspace.git.gitTabToggle.gitViewMode", "Git view mode")}
       ref={listRef}
       className="relative flex min-w-0 items-center gap-0.5 rounded-lg border border-border bg-card/70 p-1"
     >
@@ -143,43 +108,48 @@ export const GitTabToggle = memo(function GitTabToggle({
         />
       )}
       <Tab
-        mode="uncommitted"
-        active={value === "uncommitted"}
-        pending={slowPending === "uncommitted"}
-        icon={PencilLineIcon}
-        label="Changes"
-        statusLabel={changesStatusLabel(uncommittedCount, conflictCount)}
-        hint="Working-tree changes"
-        shortcutId="git-show-uncommitted"
+        mode={CHANGES_VIEW.mode}
+        active={value === CHANGES_VIEW.mode}
+        pending={slowPending === CHANGES_VIEW.mode}
+        icon={CHANGES_VIEW.icon}
+        label={CHANGES_VIEW.label}
+        statusLabel={changesStatusLabel(uncommittedCount, conflictCount, t)}
+        hint={CHANGES_VIEW.hint}
+        shortcutId={CHANGES_VIEW.shortcutId}
         onChange={onChange}
       >
         <ChangesBadge uncommittedCount={uncommittedCount} conflictCount={conflictCount} />
       </Tab>
       <Tab
-        mode="vs-target"
-        active={value === "vs-target"}
-        pending={slowPending === "vs-target"}
-        icon={GitCompareArrowsIcon}
+        mode={TARGET_VIEW.mode}
+        active={value === TARGET_VIEW.mode}
+        pending={slowPending === TARGET_VIEW.mode}
+        icon={TARGET_VIEW.icon}
         label={targetLabel}
         labelClassName="max-w-36"
-        hint={`Diff against ${targetBranch?.trim() || "the target branch"}`}
-        shortcutId="git-show-vs-target"
+        hint={targetHint(targetBranch, t)}
+        shortcutId={TARGET_VIEW.shortcutId}
         onChange={onChange}
       />
       <Tab
-        mode="pr"
-        active={value === "pr"}
-        pending={slowPending === "pr"}
-        icon={GitPullRequestIcon}
+        mode={PR_VIEW.mode}
+        active={value === PR_VIEW.mode}
+        pending={slowPending === PR_VIEW.mode}
+        icon={PR_VIEW.icon}
         label={prNumber == null ? prLabel : `#${prNumber}`}
         // The visible label sheds the noun once there is a number to show, but
         // "#128" on its own is not a name — screen readers get the whole thing.
         name={prNumber == null ? prLabel : `${prLabel} #${prNumber}`}
-        hint={`${prLabel} status, checks, and comments`}
-        shortcutId="git-show-pull-request"
+        hint={t(
+          "workspace.git.gitTabToggle.proposalDetails",
+          "{{proposal}} status, checks, and comments",
+          { proposal: prLabel },
+        )}
+        shortcutId={PR_VIEW.shortcutId}
         onChange={onChange}
       >
         <PrTabSignal tone={prTone} attention={prAttention} hasPr={prNumber != null} />
+        <PrOthersBadge count={prOtherCount} tone={prOtherTone} />
       </Tab>
       <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />
       {SECOND_RANK.map((tab) => (
@@ -330,11 +300,18 @@ function Tab({
 function changesStatusLabel(
   uncommittedCount: number | undefined,
   conflictCount: number,
+  t: UiTranslator,
 ): string | undefined {
   if (conflictCount > 0)
-    return `${conflictCount} conflicted ${conflictCount === 1 ? "file" : "files"}`;
+    return t("workspace.git.gitTabToggle.conflictCount", "{{count, number}} conflicted files", {
+      count: conflictCount,
+      defaultValue_one: "{{count, number}} conflicted file",
+    });
   if (!uncommittedCount) return undefined;
-  return `${uncommittedCount} uncommitted ${uncommittedCount === 1 ? "change" : "changes"}`;
+  return t("workspace.git.gitTabToggle.uncommittedCount", "{{count, number}} uncommitted changes", {
+    count: uncommittedCount,
+    defaultValue_one: "{{count, number}} uncommitted change",
+  });
 }
 
 function ChangesBadge({
@@ -344,11 +321,15 @@ function ChangesBadge({
   uncommittedCount: number | undefined;
   conflictCount: number;
 }): ReactElement | null {
+  const { t } = useUiTranslation();
   if (conflictCount > 0) {
     return (
       <span
         className="shrink-0 rounded px-1 font-mono text-[10px] leading-[15px] text-[var(--acc-red)] ring-1 ring-[var(--acc-red)]/40 ring-inset"
-        title={`${conflictCount} conflicted ${conflictCount === 1 ? "file" : "files"}`}
+        title={t("workspace.git.gitTabToggle.conflictCount", "{{count, number}} conflicted files", {
+          count: conflictCount,
+          defaultValue_one: "{{count, number}} conflicted file",
+        })}
       >
         {conflictCount}
       </span>
@@ -358,7 +339,14 @@ function ChangesBadge({
   return (
     <span
       className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted-foreground"
-      title={`${uncommittedCount} uncommitted ${uncommittedCount === 1 ? "change" : "changes"}`}
+      title={t(
+        "workspace.git.gitTabToggle.uncommittedCount",
+        "{{count, number}} uncommitted changes",
+        {
+          count: uncommittedCount,
+          defaultValue_one: "{{count, number}} uncommitted change",
+        },
+      )}
     >
       {uncommittedCount}
     </span>
@@ -391,4 +379,37 @@ function PrTabSignal({
       aria-hidden
     />
   );
+}
+
+/** "+N" for the conversation's other open proposals, in the most urgent one's tone. */
+function PrOthersBadge({
+  count,
+  tone,
+}: {
+  count: number;
+  tone: PrIndicatorTone;
+}): ReactElement | null {
+  const { t } = useUiTranslation();
+  if (count <= 0) return null;
+  return (
+    <span
+      data-pr-tab-others
+      className={cn("shrink-0 font-mono text-[10px] tabular-nums", PR_ICON_STYLE[tone])}
+      title={t(
+        "workspace.git.gitTabToggle.otherBranches",
+        "{{count, number}} more on this conversation's other branches",
+        { count },
+      )}
+    >
+      +{count}
+    </span>
+  );
+}
+
+function targetHint(targetBranch: string | undefined, t: UiTranslator): string {
+  return targetBranch?.trim()
+    ? t("workspace.git.gitTabToggle.diffAgainstBranch", "Diff against {{branch}}", {
+        branch: targetBranch,
+      })
+    : t("workspace.git.gitTabToggle.diffAgainstTarget", "Diff against the target branch");
 }

@@ -1,20 +1,42 @@
+import type { DiagnosticContext } from "../../src/shared/renderer-diagnostics";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type {
   BrowserBounds,
+  BrowserBookmark,
   BrowserCommentBadgeClick,
-  BrowserProfileMetadata,
+  BrowserDownloadSnapshot,
+  BrowserFindRequest,
+  BrowserFindResult,
+  BrowserGuestShortcutBindings,
+  BrowserLibraryChange,
+  BrowserOmniboxQueryResult,
+  BrowserResponsiveRequest,
+  BrowserPopupRequest,
+  BrowserSiteInfo,
+  BrowserSitePermission,
+  BrowserSitePermissionDecision,
+  BrowserSitePermissionRequest,
   BrowserShortcut,
   BrowserStateSnapshot,
   BrowserTabMetadata,
+  BrowserAgentAccessRequest,
+  BrowserAgentActivity,
 } from "../main/browser-types";
+import type { ChangelogImageBytes } from "../../src/shared/changelog-image";
+import type { RendererErrorReportPayload } from "../../src/shared/renderer-error";
+import type { AppCloseRequest } from "../../src/shared/app-close";
+import type { ServiceStatus } from "../../src/shared/service-status";
+import { UPDATE_STATE_CHANNEL, type UpdateSnapshot } from "../../src/shared/update-state";
+import type { RuntimeConfig } from "../../src/lib/desktop-bridge-types";
+import { applyDocumentAppZoom, setAppZoom } from "./app-zoom";
+import { cliHostBridge } from "./cli-host-bridge";
+import { notchHostBridge } from "./notch-host-bridge";
+import { installPluginTabPortRelay, pluginTabsHostBridge } from "./plugin-tabs-host-bridge";
+
+applyDocumentAppZoom();
 
 type RouteType = "workflow" | "session";
 type DesktopTheme = "light" | "dark";
-
-interface RuntimeConfig {
-  baseUrl: string;
-  authToken: string | null;
-}
 
 interface NotificationClickPayload {
   feature_id: number;
@@ -39,16 +61,6 @@ interface NotifyOptions {
   mode: NotifyMode;
 }
 
-interface RendererErrorReportPayload {
-  source: "error" | "unhandledrejection" | "react-boundary";
-  message: string;
-  stack?: string | null;
-  componentStack?: string | null;
-  url?: string | null;
-  line?: number | null;
-  column?: number | null;
-}
-
 interface FileDropItem {
   handle: string;
   name: string;
@@ -59,40 +71,6 @@ interface FileDropPayload {
   files: FileDropItem[];
   targetPromptId?: string;
   message?: string;
-}
-
-type UpdateEvent =
-  | { kind: "checking" }
-  | { kind: "available"; version: string }
-  | { kind: "changelog"; version: string; markdown: string | null }
-  | { kind: "not-available"; version: string }
-  | { kind: "error"; message: string }
-  | { kind: "download-progress"; percent: number; bytesPerSecond: number }
-  | { kind: "downloaded"; version: string };
-
-function onUpdateEvent(cb: (event: UpdateEvent) => void): () => void {
-  const unsubs = [
-    onIpc<void>("update:checking", () => cb({ kind: "checking" })),
-    onIpc<{ version: string }>("update:available", (p) =>
-      cb({ kind: "available", version: p.version }),
-    ),
-    onIpc<{ version: string; markdown: string | null }>("update:changelog", (p) =>
-      cb({ kind: "changelog", version: p.version, markdown: p.markdown }),
-    ),
-    onIpc<{ version: string }>("update:not-available", (p) =>
-      cb({ kind: "not-available", version: p.version }),
-    ),
-    onIpc<{ message: string }>("update:error", (p) => cb({ kind: "error", message: p.message })),
-    onIpc<{ percent: number; bytesPerSecond: number }>("update:download-progress", (p) =>
-      cb({ kind: "download-progress", percent: p.percent, bytesPerSecond: p.bytesPerSecond }),
-    ),
-    onIpc<{ version: string }>("update:downloaded", (p) =>
-      cb({ kind: "downloaded", version: p.version }),
-    ),
-  ];
-  return () => {
-    for (const off of unsubs) off();
-  };
 }
 
 function onIpc<T>(channel: string, cb: (payload: T) => void): () => void {
@@ -172,7 +150,10 @@ function onFileDrop(cb: (payload: FileDropPayload) => void): () => void {
 
 contextBridge.exposeInMainWorld("cadencr", {
   isElectron: true,
+  usesCustomWindowControls: process.platform === "linux",
   runtimeConfig: (): Promise<RuntimeConfig> => ipcRenderer.invoke("runtime-config"),
+  setInterfaceLanguage: (language: string): Promise<void> =>
+    ipcRenderer.invoke("app:set-interface-language", language),
   readFileBase64: (handle: string): Promise<string> =>
     ipcRenderer.invoke("fs:read-file-base64", handle),
   suppressNextNativeContextMenu: (): void => {
@@ -200,12 +181,29 @@ contextBridge.exposeInMainWorld("cadencr", {
     onIpc("notification-failed", cb),
   onNotificationFallback: (cb: (payload: NotificationFallbackPayload) => void): (() => void) =>
     onIpc("notification-fallback", cb),
-  onCloseRequested: (cb: () => void): (() => void) => onIpc("app:close-requested", cb),
-  confirmClose: (): Promise<void> => ipcRenderer.invoke("app:confirm-close"),
+  onCloseRequested: (cb: (request: AppCloseRequest) => void): (() => void) =>
+    onIpc("app:close-requested", cb),
+  confirmClose: (id: number): Promise<void> => ipcRenderer.invoke("app:confirm-close", id),
+  acknowledgeCloseRequest: (id: number): Promise<void> =>
+    ipcRenderer.invoke("app:acknowledge-close", id),
+  cancelClose: (id: number): Promise<void> => ipcRenderer.invoke("app:cancel-close", id),
   requestQuit: (): Promise<void> => ipcRenderer.invoke("app:request-quit"),
+  serviceStatus: (): Promise<ServiceStatus> => ipcRenderer.invoke("service:status"),
+  restartService: (): Promise<void> => ipcRenderer.invoke("service:restart"),
+  onServiceStatus: (cb: (status: ServiceStatus) => void): (() => void) =>
+    onIpc("service:status", cb),
+  windowMinimize: (): Promise<void> => ipcRenderer.invoke("app:window-minimize"),
+  windowToggleMaximize: (): Promise<void> => ipcRenderer.invoke("app:window-toggle-maximize"),
+  windowClose: (): Promise<void> => ipcRenderer.invoke("app:window-close"),
+  exportRendererDiagnostics: (context: DiagnosticContext): Promise<{ canceled: boolean }> =>
+    ipcRenderer.invoke("app:export-renderer-diagnostics", context),
+  telemetryRelayStatus: (): Promise<"idle" | "unavailable" | "frames_unavailable"> =>
+    ipcRenderer.invoke("app:telemetry-relay-status"),
   reportRendererError: (payload: RendererErrorReportPayload): Promise<void> =>
     ipcRenderer.invoke("app:renderer-error", payload),
-  setZoom: (factor: number): Promise<void> => ipcRenderer.invoke("webview:set-zoom", factor),
+  setZoom: setAppZoom,
+  setTrafficLightsCenter: (center: number | null): Promise<void> =>
+    ipcRenderer.invoke("window:set-traffic-lights-center", center),
   currentTheme: (): Promise<DesktopTheme> => ipcRenderer.invoke("theme:current"),
   onThemeChange: (cb: (appearance: DesktopTheme) => void): (() => void) =>
     onIpc("theme:updated", cb),
@@ -214,6 +212,9 @@ contextBridge.exposeInMainWorld("cadencr", {
     ipcRenderer.invoke("power:set-remote-host", enabled),
   onPowerSuspend: (cb: () => void): (() => void) => onIpc("power:suspend", cb),
   onPowerResume: (cb: () => void): (() => void) => onIpc("power:resume", cb),
+  isWindowFocused: (): Promise<boolean> => ipcRenderer.invoke("window:is-focused"),
+  onWindowFocusChange: (cb: (focused: boolean) => void): (() => void) =>
+    onIpc("window:focus-changed", cb),
 
   createBrowserTab: (
     url?: string,
@@ -233,6 +234,38 @@ contextBridge.exposeInMainWorld("cadencr", {
     ipcRenderer.invoke("browser:close-tab", tabId),
   closeBrowserTabsForScope: (scopeId: number): Promise<BrowserStateSnapshot> =>
     ipcRenderer.invoke("browser:close-tabs-for-scope", scopeId),
+  duplicateBrowserTab: (tabId: string): Promise<BrowserTabMetadata> =>
+    ipcRenderer.invoke("browser:duplicate-tab", tabId),
+  setBrowserTabPinned: (tabId: string, pinned: boolean): Promise<BrowserStateSnapshot> =>
+    ipcRenderer.invoke("browser:set-tab-pinned", tabId, pinned),
+  reorderBrowserTab: (tabId: string, targetIndex: number): Promise<BrowserStateSnapshot> =>
+    ipcRenderer.invoke("browser:reorder-tab", tabId, targetIndex),
+  closeOtherBrowserTabs: (tabId: string): Promise<BrowserStateSnapshot> =>
+    ipcRenderer.invoke("browser:close-other-tabs", tabId),
+  reopenLastClosedBrowserTab: (scopeId: number): Promise<BrowserTabMetadata | null> =>
+    ipcRenderer.invoke("browser:reopen-last-closed-tab", scopeId),
+  listBrowserDownloads: (scopeId: number): Promise<BrowserDownloadSnapshot> =>
+    ipcRenderer.invoke("browser:list-downloads", scopeId),
+  listBrowserDownloadCountsByScope: (): Promise<Record<number, number>> =>
+    ipcRenderer.invoke("browser:list-download-counts"),
+  pauseBrowserDownload: (scopeId: number, id: string): Promise<BrowserDownloadSnapshot> =>
+    ipcRenderer.invoke("browser:pause-download", scopeId, id),
+  resumeBrowserDownload: (scopeId: number, id: string): Promise<BrowserDownloadSnapshot> =>
+    ipcRenderer.invoke("browser:resume-download", scopeId, id),
+  cancelBrowserDownload: (scopeId: number, id: string): Promise<BrowserDownloadSnapshot> =>
+    ipcRenderer.invoke("browser:cancel-download", scopeId, id),
+  revealBrowserDownload: (scopeId: number, id: string): Promise<void> =>
+    ipcRenderer.invoke("browser:reveal-download", scopeId, id),
+  clearBrowserDownloads: (scopeId: number): Promise<BrowserDownloadSnapshot> =>
+    ipcRenderer.invoke("browser:clear-downloads", scopeId),
+  listBlockedBrowserPopups: (scopeId: number): Promise<BrowserPopupRequest[]> =>
+    ipcRenderer.invoke("browser:list-blocked-popups", scopeId),
+  allowBrowserPopupOnce: (requestId: string): Promise<void> =>
+    ipcRenderer.invoke("browser:allow-popup-once", requestId),
+  openBrowserPopupExternally: (requestId: string): Promise<void> =>
+    ipcRenderer.invoke("browser:open-popup-externally", requestId),
+  dismissBrowserPopup: (requestId: string): Promise<void> =>
+    ipcRenderer.invoke("browser:dismiss-popup", requestId),
   setBrowserBounds: (
     bounds: BrowserBounds,
     scopeId?: number | null,
@@ -244,36 +277,62 @@ contextBridge.exposeInMainWorld("cadencr", {
     ipcRenderer.invoke("browser:set-bounds", bounds, scopeId, webFrame.getZoomFactor()),
   setBrowserSuppressed: (value: boolean): Promise<void> =>
     ipcRenderer.invoke("browser:set-suppressed", value),
-  listBrowserProfiles: (): Promise<BrowserProfileMetadata[]> =>
-    ipcRenderer.invoke("browser:list-profiles"),
-  clearBrowserStorage: (profileId: string): Promise<void> =>
-    ipcRenderer.invoke("browser:clear-storage", profileId),
-  createBrowserProfile: (profileId: string): Promise<BrowserProfileMetadata> =>
-    ipcRenderer.invoke("browser:create-profile", profileId),
-  duplicateBrowserProfile: (sourceId: string, newId: string): Promise<BrowserProfileMetadata> =>
-    ipcRenderer.invoke("browser:duplicate-profile", sourceId, newId),
-  deleteBrowserProfile: (profileId: string): Promise<void> =>
-    ipcRenderer.invoke("browser:delete-profile", profileId),
+  getBrowserSiteInfo: (tabId: string): Promise<BrowserSiteInfo> =>
+    ipcRenderer.invoke("browser:get-site-info", tabId),
+  setBrowserSitePermission: (
+    tabId: string,
+    origin: string,
+    permission: BrowserSitePermission,
+    decision: BrowserSitePermissionDecision,
+  ): Promise<BrowserSiteInfo> =>
+    ipcRenderer.invoke("browser:set-site-permission", tabId, origin, permission, decision),
+  clearBrowserSiteData: (tabId: string, origin: string): Promise<BrowserSiteInfo> =>
+    ipcRenderer.invoke("browser:clear-site-data", tabId, origin),
+  setBrowserAgentSharing: (
+    tabId: string,
+    origin: string,
+    shared: boolean,
+  ): Promise<BrowserSiteInfo> =>
+    ipcRenderer.invoke("browser:set-agent-sharing", tabId, origin, shared),
+  resolveBrowserPermissionRequest: (requestId: string, allowed: boolean): Promise<void> =>
+    ipcRenderer.invoke("browser:resolve-permission-request", requestId, allowed),
+  listBrowserAgentAccessRequests: (scopeId: number): Promise<BrowserAgentAccessRequest[]> =>
+    ipcRenderer.invoke("browser:list-agent-access-requests", scopeId),
+  resolveBrowserAgentAccessRequest: (requestId: string, allowed: boolean): Promise<void> =>
+    ipcRenderer.invoke("browser:resolve-agent-access-request", requestId, allowed),
+  clearBrowserError: (scopeId: number | null, tabId?: string | null): Promise<void> =>
+    ipcRenderer.invoke("browser:clear-error", scopeId, tabId),
   browserBack: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:back", tabId),
   browserForward: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:forward", tabId),
   browserReload: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:reload", tabId),
   browserStop: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:stop", tabId),
   browserZoomIn: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:zoom-in", tabId),
   browserZoomOut: (tabId: string): Promise<void> => ipcRenderer.invoke("browser:zoom-out", tabId),
+  browserZoomReset: (tabId: string): Promise<void> =>
+    ipcRenderer.invoke("browser:zoom-reset", tabId),
+  findInBrowserTab: (tabId: string, request: BrowserFindRequest): Promise<void> =>
+    ipcRenderer.invoke("browser:find", tabId, request),
+  stopFindingInBrowserTab: (tabId: string, focusPage: boolean): Promise<void> =>
+    ipcRenderer.invoke("browser:stop-find", tabId, focusPage),
+  setBrowserGuestShortcuts: (bindings: BrowserGuestShortcutBindings): Promise<void> =>
+    ipcRenderer.invoke("browser:set-guest-shortcuts", bindings),
+  queryBrowserOmnibox: (query: string, limit?: number): Promise<BrowserOmniboxQueryResult> =>
+    ipcRenderer.invoke("browser:query-omnibox", query, limit),
+  getBrowserBookmark: (url: string): Promise<BrowserBookmark | null> =>
+    ipcRenderer.invoke("browser:get-bookmark", url),
+  removeBrowserHistoryEntry: (id: string): Promise<void> =>
+    ipcRenderer.invoke("browser:remove-history", id),
+  clearBrowserHistory: (): Promise<void> => ipcRenderer.invoke("browser:clear-history"),
+  setBrowserBookmark: (tabId: string, bookmarked: boolean): Promise<BrowserBookmark | null> =>
+    ipcRenderer.invoke("browser:set-bookmark", tabId, bookmarked),
   toggleBrowserDevTools: (tabId: string): Promise<BrowserTabMetadata> =>
     ipcRenderer.invoke("browser:toggle-devtools", tabId),
-  getBrowserConsole: (): Promise<unknown[]> => ipcRenderer.invoke("browser:get-console"),
-  getBrowserNetwork: (): Promise<unknown[]> => ipcRenderer.invoke("browser:get-network"),
-  getBrowserSnapshot: (tabId: string): Promise<unknown> =>
-    ipcRenderer.invoke("browser:get-snapshot", tabId),
+  setBrowserResponsive: (
+    tabId: string,
+    request: BrowserResponsiveRequest,
+  ): Promise<BrowserTabMetadata> => ipcRenderer.invoke("browser:set-responsive", tabId, request),
   getBrowserScreenshot: (tabId: string): Promise<string> =>
     ipcRenderer.invoke("browser:screenshot", tabId),
-  browserClick: (tabId: string, x: number, y: number): Promise<void> =>
-    ipcRenderer.invoke("browser:click", tabId, x, y),
-  browserType: (tabId: string, text: string): Promise<void> =>
-    ipcRenderer.invoke("browser:type", tabId, text),
-  browserKeypress: (tabId: string, keyCode: string): Promise<void> =>
-    ipcRenderer.invoke("browser:keypress", tabId, keyCode),
   selectBrowserElementContext: (tabId: string, anchorId: string): Promise<unknown> =>
     ipcRenderer.invoke("browser:select-element-context", tabId, anchorId),
   removeBrowserCommentBadge: (tabId: string, anchorId: string): Promise<void> =>
@@ -284,13 +343,45 @@ contextBridge.exposeInMainWorld("cadencr", {
     onIpc("browser:state", cb),
   onBrowserTabCounts: (cb: (counts: Record<number, number>) => void): (() => void) =>
     onIpc("browser:tab-counts", cb),
+  onBrowserAgentActivity: (cb: (activity: BrowserAgentActivity) => void): (() => void) =>
+    onIpc("browser:agent-activity", cb),
   onBrowserShortcut: (cb: (shortcut: BrowserShortcut) => void): (() => void) =>
     onIpc("browser:shortcut", cb),
+  onBrowserFindResult: (cb: (result: BrowserFindResult) => void): (() => void) =>
+    onIpc("browser:find-result", cb),
+  onBrowserLibraryChanged: (cb: (change: BrowserLibraryChange) => void): (() => void) =>
+    onIpc("browser:library-changed", cb),
   onBrowserCommentBadgeClick: (cb: (event: BrowserCommentBadgeClick) => void): (() => void) =>
     onIpc("browser:comment-badge-click", cb),
-  checkForUpdates: (): Promise<void> => ipcRenderer.invoke("app:check-for-updates"),
+  onBrowserPermissionRequest: (cb: (request: BrowserSitePermissionRequest) => void): (() => void) =>
+    onIpc("browser:permission-request", cb),
+  onBrowserPermissionRequestCancelled: (cb: (event: { requestId: string }) => void): (() => void) =>
+    onIpc("browser:permission-request-cancelled", cb),
+  onBrowserAgentAccessRequest: (cb: (request: BrowserAgentAccessRequest) => void): (() => void) =>
+    onIpc("browser:agent-access-request", cb),
+  onBrowserAgentAccessRequestCancelled: (
+    cb: (event: { requestId: string }) => void,
+  ): (() => void) => onIpc("browser:agent-access-request-cancelled", cb),
+  onBrowserPopupRequestsChanged: (cb: (event: { scopeId: number }) => void): (() => void) =>
+    onIpc("browser:popup-requests-changed", cb),
+  onBrowserDownloadsChanged: (cb: (snapshot: BrowserDownloadSnapshot) => void): (() => void) =>
+    onIpc("browser:downloads-changed", cb),
+  onBrowserDownloadCounts: (cb: (counts: Record<number, number>) => void): (() => void) =>
+    onIpc("browser:download-counts", cb),
+  getUpdateState: (): Promise<UpdateSnapshot> => ipcRenderer.invoke("app:update-state"),
+  onUpdateState: (cb: (snapshot: UpdateSnapshot) => void): (() => void) =>
+    onIpc(UPDATE_STATE_CHANNEL, cb),
+  checkForUpdates: (): Promise<UpdateSnapshot> => ipcRenderer.invoke("app:check-for-updates"),
   installUpdate: (): Promise<void> => ipcRenderer.invoke("app:install-update"),
+  setInstallWhenAgentsFinish: (pending: boolean): Promise<UpdateSnapshot> =>
+    ipcRenderer.invoke("app:set-install-when-agents-finish", pending),
   fetchChangelog: (version: string): Promise<string | null> =>
     ipcRenderer.invoke("app:fetch-changelog", version),
-  onUpdateEvent,
+  fetchChangelogImage: (src: string): Promise<ChangelogImageBytes> =>
+    ipcRenderer.invoke("app:fetch-changelog-image", src),
+  ...notchHostBridge(onIpc),
+  ...cliHostBridge(onIpc),
+  ...pluginTabsHostBridge(onIpc),
 });
+
+installPluginTabPortRelay();

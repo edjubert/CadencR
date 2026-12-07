@@ -1,5 +1,7 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useRef } from "react";
 import { Paperclip } from "lucide-react";
+import { useCatalogProviderMetadata } from "@/hooks/useCatalogProviderMetadata";
 import { attachmentAcceptForProvider } from "@/lib/prompt-attachments";
 
 interface ImageAttachmentButtonProps {
@@ -13,7 +15,9 @@ export function ImageAttachmentButton({
   disabled,
   providerId,
 }: ImageAttachmentButtonProps) {
+  const { t } = useUiTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
+  const promptCapabilities = useCatalogProviderMetadata(providerId)?.promptCapabilities ?? null;
 
   const handleClick = () => {
     inputRef.current?.click();
@@ -32,7 +36,7 @@ export function ImageAttachmentButton({
       <input
         ref={inputRef}
         type="file"
-        accept={attachmentAcceptForProvider(providerId)}
+        accept={attachmentAcceptForProvider(providerId, promptCapabilities)}
         multiple
         className="hidden"
         onChange={handleChange}
@@ -41,10 +45,10 @@ export function ImageAttachmentButton({
         type="button"
         onClick={handleClick}
         disabled={disabled}
-        aria-label="Attach files"
-        className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+        aria-label={t("conversation.composer.imageAttachmentButton.attachFiles", "Attach files")}
+        className="composer-instrument composer-instrument-icon text-muted-foreground hover:text-foreground disabled:opacity-50"
       >
-        <Paperclip className="size-4" />
+        <Paperclip className="size-3.5" />
       </button>
     </>
   );

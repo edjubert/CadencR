@@ -62,14 +62,21 @@ pub struct HistoryLocations {
 
 impl HistoryLocations {
     pub fn from_environment() -> Self {
-        let home = dirs::home_dir();
-        let claude_projects_root = home
-            .as_ref()
-            .map(|path| path.join(".claude").join("projects"));
+        // Claude keeps its transcripts in the active profile's config dir.
+        let claude_projects_root =
+            match crate::domain::agents::claude_code::profiles::resolve_active_profile_env() {
+                Ok((_, env)) => {
+                    crate::domain::agents::claude_code::config_dir::for_env(env.as_ref())
+                        .map(|dir| dir.join("projects"))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "skipping Claude Code usage history import");
+                    None
+                }
+            };
         let codex_sessions_root = crate::domain::imports::codex_sessions_dir();
-        let opencode_databases = home
-            .as_ref()
-            .map(|path| opencode_databases(&path.join(".local").join("share").join("opencode")))
+        let opencode_databases = crate::domain::imports::opencode_data_dir()
+            .map(|dir| opencode_databases(&dir))
             .unwrap_or_default();
         Self {
             claude_projects_root,

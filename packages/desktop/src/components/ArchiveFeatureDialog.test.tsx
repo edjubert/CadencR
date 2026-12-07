@@ -1,44 +1,42 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useState, type ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
-import { render, screen, waitFor } from "@/test-utils";
+import { fireEvent, render, screen, waitFor } from "@/test-utils";
 import { ArchiveFeatureDialog } from "./ArchiveFeatureDialog";
 import type { Feature, GitStatusSnapshot } from "@/api/generated";
+import { useBrowserStore } from "@/stores/browser-store";
 
-const {
-  mockDeleteWorktree,
-  mockDeleteBranch,
-  mockBranchCheck,
-  mockGitStatus,
-  mockKillTerminals,
-  mockListFeatureActivity,
-} = vi.hoisted(() => ({
-  mockDeleteWorktree: vi.fn(),
-  mockDeleteBranch: vi.fn(),
-  mockBranchCheck: vi.fn(),
-  mockGitStatus: vi.fn(),
-  mockKillTerminals: vi.fn(),
-  mockListFeatureActivity: vi.fn(),
-}));
+const { mockBranchCheck, mockGitStatus, mockListFeatureActivity, mockArchivePreview } = vi.hoisted(
+  () => ({
+    mockBranchCheck: vi.fn(),
+    mockGitStatus: vi.fn(),
+    mockListFeatureActivity: vi.fn(),
+    mockArchivePreview: vi.fn(),
+  }),
+);
 
-vi.mock("@/api/generated", () => ({
-  useDeleteWorktree: vi.fn(() => ({ mutateAsync: mockDeleteWorktree })),
-  useDeleteFeatureBranch: vi.fn(() => ({ mutateAsync: mockDeleteBranch })),
+vi.mock("@/api/generated", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/api/generated")>()),
   useCheckBranchDelete: mockBranchCheck,
   useGetGitStatus: mockGitStatus,
-  useKillTerminalSessions: vi.fn(() => ({ mutateAsync: mockKillTerminals })),
   useListFeatureActivity: mockListFeatureActivity,
+  useGetFeatureArchivePreview: mockArchivePreview,
 }));
 
-vi.mock("sonner", () => ({
-  toast: {
-    promise: vi.fn((promise: Promise<unknown>) => {
-      void promise.catch(() => undefined);
-      return promise;
-    }),
-    error: vi.fn(),
-  },
-}));
+/** The single archive request, with everything the dialog left unchecked. */
+function request(overrides: Record<string, boolean> = {}): Record<string, boolean> {
+  return {
+    include_parent: false,
+    include_descendants: false,
+    kill_terminals: false,
+    close_browser_tabs: false,
+    remove_worktree: false,
+    remove_branch: false,
+    force_remove_worktree: false,
+    force_remove_branch: false,
+    ...overrides,
+  };
+}
 
 const feature: Feature = {
   id: 1,
@@ -84,9 +82,9 @@ function renderDialog(
     showBranchRemoval?: boolean;
   } = {},
 ) {
-  const onArchive = vi.fn();
+  const onArchive = vi.fn().mockResolvedValue({ archived_ids: [feature.id] });
   const onOpenChange = vi.fn();
-  render(
+  const view = render(
     <ArchiveFeatureDialog
       open
       feature={feature}
@@ -99,14 +97,13 @@ function renderDialog(
       onArchive={onArchive}
     />,
   );
-  return { onArchive, onOpenChange };
+  return { onArchive, onOpenChange, ...view };
 }
 
 describe("ArchiveFeatureDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockDeleteWorktree.mockResolvedValue({ success: true });
-    mockDeleteBranch.mockResolvedValue({ success: true });
+    useBrowserStore.setState({ countsByScope: {} });
     mockBranchCheck.mockReturnValue({
       data: {
         branch: "feature/one",
@@ -117,8 +114,13 @@ describe("ArchiveFeatureDialog", () => {
       isLoading: false,
     });
     mockGitStatus.mockReturnValue({ data: undefined, isLoading: false });
-    mockKillTerminals.mockResolvedValue({ killed: 0 });
     mockListFeatureActivity.mockReturnValue({ data: [] });
+    mockArchivePreview.mockReturnValue({
+      data: { parent_ids: [], descendant_ids: [] },
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
   });
 
   function withRunningShells(count: number): void {
@@ -137,12 +139,12 @@ describe("ArchiveFeatureDialog", () => {
 
     await user.keyboard("{Meta>}{Enter}{/Meta}");
 
-    expect(onArchive).toHaveBeenCalledWith(1);
+    await waitFor(() => expect(onArchive).toHaveBeenCalledWith(1, request()));
   });
 
   it("ignores repeated confirm keys while the archive dialog is closing", async () => {
     const user = userEvent.setup();
-    const onArchive = vi.fn();
+    const onArchive = vi.fn().mockResolvedValue({ archived_ids: [1] });
 
     function DelayedCloseHarness(): ReactElement {
       const [dialogFeature, setDialogFeature] = useState(feature);
@@ -156,8 +158,8 @@ describe("ArchiveFeatureDialog", () => {
           showWorktreeRemoval
           showBranchRemoval
           onOpenChange={vi.fn()}
-          onArchive={(featureId) => {
-            onArchive(featureId);
+          onArchive={(featureId, options) => {
+            onArchive(featureId, options);
             setDialogFeature(nextFeature);
           }}
         />
@@ -171,7 +173,154 @@ describe("ArchiveFeatureDialog", () => {
     await user.keyboard("{Enter}");
 
     expect(onArchive).toHaveBeenCalledTimes(1);
-    expect(onArchive).toHaveBeenCalledWith(1);
+    expect(onArchive).toHaveBeenCalledWith(1, request());
+  });
+
+  it.each([
+    { parent: false, descendants: false },
+    { parent: true, descendants: false },
+    { parent: false, descendants: true },
+    { parent: true, descendants: true },
+  ])("submits independent linked-session choices: $parent/$descendants", async (choice) => {
+    mockArchivePreview.mockReturnValue({
+      data: { parent_ids: [8], descendant_ids: [9, 10] },
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    const user = userEvent.setup();
+    const { onArchive } = renderDialog();
+
+    if (choice.parent) await user.click(screen.getByText("Archive parent"));
+    if (choice.descendants) await user.click(screen.getByText("Archive 2 descendants"));
+    await user.click(screen.getByRole("button", { name: /archive/i }));
+
+    expect(onArchive).toHaveBeenCalledWith(
+      1,
+      request({ include_parent: choice.parent, include_descendants: choice.descendants }),
+    );
+  });
+
+  it("shows only eligible relative choices", () => {
+    mockArchivePreview.mockReturnValue({
+      data: { parent_ids: [], descendant_ids: [9] },
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderDialog();
+
+    expect(screen.queryByText("Archive parent")).not.toBeInTheDocument();
+    expect(screen.getByText("Archive 1 descendant")).toBeInTheDocument();
+  });
+
+  it("shows preview loading and an actionable error", async () => {
+    const refetch = vi.fn();
+    mockArchivePreview.mockReturnValueOnce({
+      data: undefined,
+      isFetching: true,
+      error: null,
+      refetch,
+    });
+    const { unmount } = renderDialog();
+    expect(screen.getByText("Checking linked sessions…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /archive/i })).toBeDisabled();
+    unmount();
+
+    mockArchivePreview.mockReturnValue({
+      data: undefined,
+      isFetching: false,
+      error: new Error("preview unavailable"),
+      refetch,
+    });
+    const user = userEvent.setup();
+    renderDialog();
+    expect(screen.getByRole("alert")).toHaveTextContent("preview unavailable");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it("uses layout-aware P and C mnemonics without modifiers", () => {
+    mockArchivePreview.mockReturnValue({
+      data: { parent_ids: [8], descendant_ids: [9] },
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderDialog();
+    const dialog = screen.getByRole("dialog");
+
+    fireEvent.keyDown(dialog, { key: "p", code: "KeyQ" });
+    fireEvent.keyDown(dialog, { key: "c", code: "KeyC" });
+    expect(screen.getByRole("checkbox", { name: /archive parent/i })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /archive 1 descendant/i })).toBeChecked();
+
+    fireEvent.keyDown(dialog, { key: "p", code: "KeyP", metaKey: true });
+    expect(screen.getByRole("checkbox", { name: /archive parent/i })).toBeChecked();
+  });
+
+  it("resets relative selections for a different feature", async () => {
+    mockArchivePreview.mockReturnValue({
+      data: { parent_ids: [8], descendant_ids: [] },
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ArchiveFeatureDialog
+        open
+        feature={feature}
+        projectId={1}
+        hasLiveWorktree={false}
+        hasResidualWorktreeDirectory={false}
+        showWorktreeRemoval={false}
+        showBranchRemoval={false}
+        onOpenChange={vi.fn()}
+        onArchive={vi.fn().mockResolvedValue({ archived_ids: [] })}
+      />,
+    );
+    await user.click(screen.getByText("Archive parent"));
+    expect(screen.getByRole("checkbox", { name: /archive parent/i })).toBeChecked();
+    rerender(
+      <ArchiveFeatureDialog
+        open
+        feature={nextFeature}
+        projectId={1}
+        hasLiveWorktree={false}
+        hasResidualWorktreeDirectory={false}
+        showWorktreeRemoval={false}
+        showBranchRemoval={false}
+        onOpenChange={vi.fn()}
+        onArchive={vi.fn().mockResolvedValue({ archived_ids: [] })}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("checkbox", { name: /archive parent/i })).not.toBeChecked(),
+    );
+  });
+
+  it("sends the cleanup with the archive and closes without waiting for the service", async () => {
+    const onArchive = vi.fn();
+    const onOpenChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ArchiveFeatureDialog
+        open
+        feature={feature}
+        projectId={1}
+        hasLiveWorktree={false}
+        hasResidualWorktreeDirectory={false}
+        showWorktreeRemoval
+        showBranchRemoval={false}
+        onOpenChange={onOpenChange}
+        onArchive={onArchive}
+      />,
+    );
+    await user.click(screen.getByText("Remove worktree"));
+    await user.click(screen.getByRole("button", { name: /archive/i }));
+    expect(onArchive).toHaveBeenCalledExactlyOnceWith(1, request({ remove_worktree: true }));
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
   });
 
   it("hides the kill-terminals option when the feature has no live shells", () => {
@@ -182,30 +331,69 @@ describe("ArchiveFeatureDialog", () => {
   it("kills running terminals via the T shortcut when archiving", async () => {
     withRunningShells(2);
     const user = userEvent.setup();
-    renderDialog();
+    const { onArchive } = renderDialog();
 
     expect(screen.getByText(/Stop the 2 running shells/i)).toBeInTheDocument();
 
     await user.keyboard("t");
     await user.click(screen.getByRole("button", { name: /archive/i }));
 
-    expect(mockKillTerminals).toHaveBeenCalledWith({ params: { feature_id: 1 } });
+    expect(onArchive).toHaveBeenCalledWith(1, request({ kill_terminals: true }));
+  });
+
+  it("closes the session's browser tabs with its shells through the same option", async () => {
+    withRunningShells(1);
+    useBrowserStore.setState({ countsByScope: { 1: 2 } });
+    const user = userEvent.setup();
+    const { onArchive } = renderDialog();
+
+    expect(screen.getByText("Close terminals & browsers")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Stop the 1 running shell and close the 2 browser tabs/i),
+    ).toBeInTheDocument();
+    await user.keyboard("t");
+    await user.click(screen.getByRole("button", { name: /archive/i }));
+
+    expect(onArchive).toHaveBeenCalledWith(
+      1,
+      request({ kill_terminals: true, close_browser_tabs: true }),
+    );
   });
 
   it("does not kill terminals when the option is left unchecked", async () => {
     withRunningShells(1);
     const user = userEvent.setup();
-    renderDialog();
+    const { onArchive } = renderDialog();
 
     await user.click(screen.getByRole("button", { name: /archive/i }));
 
-    expect(mockKillTerminals).not.toHaveBeenCalled();
+    expect(onArchive).toHaveBeenCalledWith(1, request());
+  });
+
+  it("does not eagerly fetch git status on modal open until Remove worktree is checked", async () => {
+    mockGitStatus.mockReturnValue({ data: dirtyStatus(), isLoading: false });
+    const user = userEvent.setup();
+    renderDialog({ hasLiveWorktree: true });
+
+    expect(mockGitStatus).toHaveBeenLastCalledWith(
+      { feature_id: 1 },
+      { query: { enabled: false, retry: false } },
+    );
+    expect(screen.queryByText(/permanently lose local changes/i)).not.toBeInTheDocument();
+
+    await user.click(screen.getByText("Remove worktree"));
+
+    expect(mockGitStatus).toHaveBeenLastCalledWith(
+      { feature_id: 1 },
+      { query: { enabled: true, retry: false } },
+    );
+    expect(screen.getByText(/permanently lose local changes/i)).toBeInTheDocument();
   });
 
   it("warns and force-removes dirty worktrees", async () => {
     mockGitStatus.mockReturnValue({ data: dirtyStatus(), isLoading: false });
     const user = userEvent.setup();
-    renderDialog({ hasLiveWorktree: true });
+    const { onArchive } = renderDialog({ hasLiveWorktree: true });
 
     await user.click(screen.getByText("Remove worktree"));
 
@@ -213,45 +401,59 @@ describe("ArchiveFeatureDialog", () => {
 
     await user.click(screen.getByRole("button", { name: /archive/i }));
 
-    expect(mockDeleteWorktree).toHaveBeenCalledWith({
-      params: { project_id: 1, feature_id: 1, force: true },
-    });
+    expect(onArchive).toHaveBeenCalledWith(
+      1,
+      request({ remove_worktree: true, force_remove_worktree: true }),
+    );
   });
 
   it("force-removes residual files from an invalid worktree folder", async () => {
     const user = userEvent.setup();
-    renderDialog({ hasResidualWorktreeDirectory: true });
+    const { onArchive } = renderDialog({ hasResidualWorktreeDirectory: true });
 
     await user.click(screen.getByText("Remove worktree"));
 
     expect(screen.getByText(/Git no longer recognizes this worktree/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /archive/i }));
-    expect(mockDeleteWorktree).toHaveBeenCalledWith({
-      params: { project_id: 1, feature_id: 1, force: true },
-    });
+    expect(onArchive).toHaveBeenCalledWith(
+      1,
+      request({ remove_worktree: true, force_remove_worktree: true }),
+    );
   });
 
-  it("removes stale worktree metadata before deleting its branch", async () => {
+  it("asks for the worktree removal along with the branch", async () => {
     const user = userEvent.setup();
-    renderDialog({ hasLiveWorktree: false });
+    const { onArchive } = renderDialog({ hasLiveWorktree: false });
 
     await user.click(screen.getByText("Remove branch"));
 
     expect(screen.getByRole("checkbox", { name: /remove worktree/i })).toBeChecked();
     await user.click(screen.getByRole("button", { name: /archive/i }));
-    await waitFor(() => expect(mockDeleteWorktree).toHaveBeenCalledTimes(1));
-    expect(mockDeleteBranch).toHaveBeenCalledTimes(1);
+    expect(onArchive).toHaveBeenCalledWith(
+      1,
+      request({ remove_worktree: true, remove_branch: true }),
+    );
   });
 
-  it("still attempts branch deletion when worktree cleanup reports an error", async () => {
-    mockDeleteWorktree.mockResolvedValue({ success: false, error: "directory not empty" });
+  it("forces an unmerged branch only after its warning was shown", async () => {
+    mockBranchCheck.mockReturnValue({
+      data: {
+        branch: "feature/one",
+        current_branch: "feature/one",
+        target_branch: "main",
+        merged: false,
+      },
+      isLoading: false,
+    });
     const user = userEvent.setup();
-    renderDialog({ hasLiveWorktree: true });
+    const { onArchive } = renderDialog({ hasLiveWorktree: false });
 
     await user.click(screen.getByText("Remove branch"));
-    await user.click(screen.getByRole("button", { name: /archive/i }));
-
-    await waitFor(() => expect(mockDeleteBranch).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole("button", { name: /archive & force delete/i }));
+    expect(onArchive).toHaveBeenCalledWith(
+      1,
+      request({ remove_worktree: true, remove_branch: true, force_remove_branch: true }),
+    );
   });
 
   it("does not allow branch removal when a no-worktree session is on the target branch", async () => {

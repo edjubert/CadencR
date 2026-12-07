@@ -1,15 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { format, isToday } from "date-fns";
-import { AgentBlock, type AgentBlockData } from "../AgentBlock";
-import { parseUTCDateTime } from "@/lib/date-utils";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { memo, useMemo } from "react";
+import { AgentBlock } from "../AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
+import { hasSenderTab } from "@/lib/agent-message-origin";
+import { rendersResultAsProse } from "@/lib/agent-block-content";
+import { formatStreamTimestamp } from "@/lib/date-utils";
 import AgentStreamContextMenu from "./AgentStreamContextMenu";
+import { ModelSwitchDivider, TurnSummaryDivider } from "../StreamDividers";
 import { parseGeneratedSessionReply } from "@/lib/session-reply";
-import {
-  AGENT_AUTO_COLLAPSE_DELAY_MS,
-  isToolAutoCollapsible,
-  verbosityControlsCollapse,
-  type AgentVerbosityMode,
-} from "@/lib/agent-verbosity";
+import type { AgentVerbosityMode } from "@/lib/agent-verbosity";
+import { useFoldPolicy } from "./useFoldPolicy";
 
 interface AgentStreamItemProps {
   block: AgentBlockData;
@@ -17,34 +17,36 @@ interface AgentStreamItemProps {
   basePath?: string;
   toolResultMap: Map<string, AgentBlockData>;
   verbosityMode?: AgentVerbosityMode;
-}
-
-function formatTimestamp(iso: string): string {
-  const date = parseUTCDateTime(iso);
-  if (isToday(date)) return format(date, "HH:mm");
-  return format(date, "yyyy/MM/dd HH:mm");
+  /**
+   * Padding under the row, from the transcript's rhythm (`spaceRows`). Rows
+   * nested in a card have none and keep their own spacing.
+   */
+  spaceBelow?: number;
 }
 
 /**
- * A block "finishes" on different signals depending on its type:
- *
- *   - `tool_call`: as soon as the matching `tool_result` arrives (the tool
- *     actually ran). The auto-collapse timer starts on result-arrival, NOT
- *     when the agent moves on to the next block — which matches the spec
- *     "3 seconds after they ran" and feels right for long-running Bash.
- *   - `thinking`:  when the streaming cursor moves off the block.
- *
- * Other block types never participate in auto-collapse.
+ * "User · time" over a prompt. Replies carry no header: the model a turn ran
+ * on and how long it took are said once, on its closing line
+ * (`TurnSummaryDivider`), and a model switch gets its own divider row.
  */
-function isBlockFinished(
-  block: AgentBlockData,
-  isStreaming: boolean,
-  toolResultMap: Map<string, AgentBlockData>,
-): boolean {
-  if (block.type === "thinking") return !isStreaming;
-  if (block.type !== "tool_call") return false;
-  if (!block.toolUseId) return !isStreaming;
-  return toolResultMap.has(block.toolUseId);
+function UserHeader({ createdAt }: { createdAt: string }) {
+  const { t } = useUiTranslation();
+  return (
+    <div className="mb-0.5 text-right text-xs text-muted-foreground/60">
+      <span className="font-medium">{t("conversation.stream.agentStreamItem.user", "User")}</span>
+      {` · ${formatStreamTimestamp(createdAt)}`}
+    </div>
+  );
+}
+
+/**
+ * A row nested in a card (a summary's turn detail) sits outside the
+ * transcript's rhythm: steps stack tight, prose and prompts keep some room.
+ */
+function nestedRowClass(block: AgentBlockData): string {
+  if (block.type === "user_message") return "pt-6 pb-5";
+  if (block.type === "text" || rendersResultAsProse(block)) return "pt-3 pb-3.5";
+  return "py-0.5";
 }
 
 export const AgentStreamItem = memo(function AgentStreamItem({
@@ -53,52 +55,14 @@ export const AgentStreamItem = memo(function AgentStreamItem({
   basePath,
   toolResultMap,
   verbosityMode = "maximal",
+  spaceBelow,
 }: AgentStreamItemProps) {
-  const [collapsedByPolicy, setCollapsedByPolicy] = useState(false);
-
-  const wasStreamingRef = useRef(false);
-  if (isStreaming) wasStreamingRef.current = true;
-
-  const blockId = block.id;
-  const blockType = block.type;
-  const toolName = block.type === "tool_call" ? block.toolName : undefined;
-  const finished = isBlockFinished(block, !!isStreaming, toolResultMap);
-
-  useEffect(() => {
-    if (!verbosityControlsCollapse(verbosityMode)) {
-      setCollapsedByPolicy(false);
-      return;
-    }
-    // `isToolAutoCollapsible` covers Bash + file-change tools; thinking is
-    // gated on block type because it isn't a tool call.
-    const autoCollapsible =
-      blockType === "thinking" || (blockType === "tool_call" && isToolAutoCollapsible(toolName));
-    if (!autoCollapsible) {
-      setCollapsedByPolicy(false);
-      return;
-    }
-    // "Collapsed" mode folds blocks the moment they appear — no "just ran"
-    // window, no streaming carve-out. User clicks still flow through
-    // `onExpandedChange` and override this default.
-    if (verbosityMode === "collapsed") {
-      setCollapsedByPolicy(true);
-      return;
-    }
-    if (!finished) {
-      setCollapsedByPolicy(false);
-      return;
-    }
-    if (!wasStreamingRef.current) {
-      // Historical block (loaded as already-finished). No "just ran" window
-      // to honor — collapse immediately so the cold-open stream is scannable.
-      setCollapsedByPolicy(true);
-      return;
-    }
-    const timer = setTimeout(() => setCollapsedByPolicy(true), AGENT_AUTO_COLLAPSE_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [blockId, blockType, toolName, finished, verbosityMode]);
-
-  const handleExpandedChange = useCallback((next: boolean) => setCollapsedByPolicy(!next), []);
+  const { collapsed: collapsedByPolicy, onExpandedChange: handleExpandedChange } = useFoldPolicy({
+    block,
+    isStreaming: isStreaming === true,
+    toolResultMap,
+    verbosityMode,
+  });
 
   const sessionReply = useMemo(
     () =>
@@ -108,33 +72,31 @@ export const AgentStreamItem = memo(function AgentStreamItem({
     [block.content, block.origin, block.type],
   );
   const isSessionReply = sessionReply !== null;
-  const showHeader =
-    !isSessionReply &&
-    (block.type === "text" || block.type === "user_message") &&
-    !!block.createdAt;
-  const isUserMessage = block.type === "user_message";
+  const showHeader = !isSessionReply && block.type === "user_message" && !hasSenderTab(block);
 
   const item = (
-    <div className="py-0.5" data-block-id={block.id}>
-      {showHeader && block.createdAt && (
-        <div
-          className={`text-xs text-muted-foreground/60 mt-2 mb-0.5 ${isUserMessage ? "text-right" : ""}`}
-        >
-          <span className="font-medium">{isUserMessage ? "User" : (block.model ?? "unknown")}</span>
-          {" · "}
-          {formatTimestamp(block.createdAt)}
-        </div>
+    <div
+      className={spaceBelow === undefined ? nestedRowClass(block) : undefined}
+      style={spaceBelow === undefined ? undefined : { paddingBottom: spaceBelow }}
+      data-block-id={block.id}
+    >
+      {showHeader && block.createdAt && <UserHeader createdAt={block.createdAt} />}
+      {block.type === "turn_summary" ? (
+        <TurnSummaryDivider content={block.content} />
+      ) : block.type === "model_switch" ? (
+        <ModelSwitchDivider content={block.content} />
+      ) : (
+        <AgentBlock
+          block={block}
+          isStreaming={isStreaming}
+          basePath={basePath}
+          toolResultMap={toolResultMap}
+          verbosityMode={verbosityMode}
+          isCollapsedByPolicy={collapsedByPolicy}
+          onExpandedChange={handleExpandedChange}
+          sessionReply={sessionReply}
+        />
       )}
-      <AgentBlock
-        block={block}
-        isStreaming={isStreaming}
-        basePath={basePath}
-        toolResultMap={toolResultMap}
-        verbosityMode={verbosityMode}
-        isCollapsedByPolicy={collapsedByPolicy}
-        onExpandedChange={handleExpandedChange}
-        sessionReply={sessionReply}
-      />
     </div>
   );
   return (

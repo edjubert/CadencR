@@ -9,10 +9,9 @@ use crate::domain::agents::codex::{
 };
 use crate::domain::agents::providers::{
     canonical_provider_or_error, default_provider_id, provider_model_catalog_entry,
-    resolve_effective_provider, resolve_model_or_error_for_profile, runtime_adapter,
+    resolve_model_or_error_for_profile, runtime_adapter,
 };
-use crate::domain::agents::runtime::runtime_setting_key;
-use crate::domain::settings;
+use crate::domain::settings_store::{self, file, Scope};
 use crate::error::AppError;
 
 /// A resolved target project the spawned session will be created in. Also the
@@ -29,6 +28,17 @@ pub(super) struct SpawnBranch {
     mode: Option<String>,
     base: Option<String>,
     reuse_branch: Option<String>,
+}
+
+impl SpawnBranch {
+    /// Work in the existing worktree of `branch`.
+    pub(super) fn reuse_worktree(branch: String) -> Self {
+        Self {
+            mode: Some("reuse_worktree".to_string()),
+            base: None,
+            reuse_branch: Some(branch),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +113,7 @@ pub(super) async fn resolve_target_project(
         (None, None) => fetch_project_by_id(pool, source_project_id)
             .await?
             .ok_or_else(|| {
-                AppError::Internal(format!(
+                AppError::internal(format!(
                     "source session's project {source_project_id} no longer exists"
                 ))
             })?,
@@ -123,7 +133,7 @@ pub(super) async fn resolve_target_project(
     Ok(target)
 }
 
-async fn fetch_project_by_id(
+pub(super) async fn fetch_project_by_id(
     pool: &sqlx::SqlitePool,
     id: i64,
 ) -> Result<Option<TargetProject>, AppError> {
@@ -160,13 +170,37 @@ pub(super) async fn resolve_spawn_runtime(
     let effective_provider = match &provider {
         Some(provider) => provider.clone(),
         None => {
-            let raw_provider = effective_spawn_provider(state, source, target_project, body).await;
+            let raw_provider =
+                effective_spawn_provider(state, source, target_project, body).await?;
             canonical_provider_or_error(&raw_provider)
                 .map_err(|error| AppError::BadRequest(error.to_string()))?
         }
     };
-    let profile = runtime_adapter(&effective_provider)
-        .and_then(|adapter| adapter.profile_name_for_new_session());
+    let inherited_profile = if body.profile.is_none() {
+        let source_runtime: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT runtime_provider, profile FROM agent_sessions WHERE id = ?")
+                .bind(source.session_id)
+                .fetch_optional(&state.read_pool)
+                .await?;
+        source_runtime
+            .filter(|(provider, _)| provider.as_deref() == Some(effective_provider.as_str()))
+            .and_then(|(_, profile)| profile)
+    } else {
+        None
+    };
+    let requested_profile = trimmed_optional(body.profile.as_deref())
+        .or_else(|| trimmed_optional(inherited_profile.as_deref()));
+    let adapter = runtime_adapter(&effective_provider).ok_or_else(|| {
+        AppError::BadRequest(format!("provider '{effective_provider}' is unavailable"))
+    })?;
+    let profile = adapter
+        .resolve_profile(
+            requested_profile.as_deref(),
+            std::path::Path::new(&target_project.path),
+        )
+        .await
+        .map_err(|error| error.into_profile_error())?
+        .map(|resolved| resolved.identity);
     let (model, model_entry) = match trimmed_optional(body.model.as_deref()) {
         Some(model) => {
             let (model, catalog_entry) = resolve_model_or_error_for_profile(
@@ -176,8 +210,7 @@ pub(super) async fn resolve_spawn_runtime(
                 &model,
                 profile.as_deref(),
             )
-            .await
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
+            .await?;
             (Some(model), Some(catalog_entry))
         }
         None => {
@@ -188,7 +221,7 @@ pub(super) async fn resolve_spawn_runtime(
                 None,
                 profile.as_deref(),
             )
-            .await;
+            .await?;
             (None, entry)
         }
     };
@@ -219,8 +252,32 @@ pub(super) async fn codex_permission_mode_for_spawn(
         return canonical_codex_permission_mode(&raw_mode).map(Some);
     }
 
-    let configured = configured_codex_access_mode(&state.read_pool).await;
+    let configured = configured_codex_access_mode(&state.read_pool).await?;
     canonical_codex_permission_mode(&configured).map(Some)
+}
+
+/// Preflight the settings that the initial dispatch can already resolve
+/// without a conversation or worktree. Launch errors after creation still
+/// belong to the new conversation so it can be retried in place.
+pub(super) fn preflight_spawn_worktree(
+    target_project: &TargetProject,
+    worktree_mode: &str,
+) -> Result<(), AppError> {
+    // Reuse may already have a prepared worktree; new always needs provisioning.
+    if worktree_mode != "new" {
+        return Ok(());
+    }
+    let path = settings_store::paths::project_file_for_name(
+        &settings_store::global_dir(),
+        &target_project.name,
+    );
+    settings_store::cache::inspect_document(&path, |doc| {
+        if let Some(doc) = doc {
+            file::read_scalar(doc, Scope::Project, "branch_prefix")?;
+            file::read_scalar(doc, Scope::Project, "setup_worktree")?;
+        }
+        Ok(())
+    })
 }
 
 async fn effective_spawn_provider(
@@ -228,29 +285,36 @@ async fn effective_spawn_provider(
     source: &super::scope::SessionScope,
     target_project: &TargetProject,
     body: &SpawnSessionRequest,
-) -> String {
+) -> Result<String, AppError> {
     if let Some(provider) = trimmed_optional(body.provider.as_deref()) {
-        return provider;
+        return Ok(provider);
     }
-    // Scope the default-provider cascade to the target project. Only inherit the
-    // caller's feature-level override when spawning inside the same project.
+    // Only inherit the caller's feature-level override when spawning inside the
+    // same project; otherwise the workspace's last-used provider applies.
     let feature_scope = (target_project.id == source.project_id).then_some(source.feature_id);
-    let configured = settings::resolve_setting(
-        &state.read_pool,
-        &runtime_setting_key("session"),
-        feature_scope,
-        Some(target_project.id),
-        Some(default_provider_id()),
-    )
-    .await
-    .unwrap_or_else(|| default_provider_id().to_string());
-    resolve_effective_provider(
+    match crate::domain::agents::resolve_selection(
         &state.read_pool,
         Some(std::path::Path::new(&target_project.path)),
-        configured,
-        body.model.as_deref(),
+        "session",
+        feature_scope,
+        None,
     )
     .await
+    {
+        Ok(selection) => Ok(selection.provider_id),
+        Err(error @ crate::domain::agents::SelectionError::NoModelAvailable { .. }) => {
+            // The provider may have resolved fine while its catalog is empty;
+            // keep the user's configured provider only when the whole
+            // resolution failed, and never hide the reason.
+            tracing::warn!(
+                target_project_id = target_project.id,
+                %error,
+                "selection resolution failed for spawn; falling back to the default provider"
+            );
+            Ok(default_provider_id().to_string())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn canonical_codex_permission_mode(raw_mode: &str) -> Result<String, AppError> {

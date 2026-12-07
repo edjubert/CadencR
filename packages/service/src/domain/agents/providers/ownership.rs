@@ -30,8 +30,10 @@ mod tests {
         ProviderCatalogEntry {
             id: id.to_string(),
             label: id.to_string(),
+            icon_data: None,
             status: ProviderStatus::Available,
             status_message: None,
+            refresh_error: None,
             models: models
                 .iter()
                 .map(|model| ModelCatalogEntry::alias(*model, *model))

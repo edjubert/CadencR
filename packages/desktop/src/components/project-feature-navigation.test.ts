@@ -1,8 +1,11 @@
 import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Feature } from "@/api/generated";
 import {
-  archiveFeatureInCachedLists,
+  adjacentFeatureOutsideIds,
+  archiveNavigationTarget,
+  archiveFeaturesInCachedLists,
+  navigateToFeatureIdOrHome,
   removeFeatureFromCachedLists,
 } from "@/components/project-feature-navigation";
 
@@ -30,15 +33,61 @@ describe("project feature navigation cache helpers", () => {
     queryClient.clear();
   });
 
+  it("forgets a deleted conversation everywhere it is cached", () => {
+    const queryClient = new QueryClient();
+    const keys = [["/api/features/pinned"], ["/api/features/active"], ["/api/features/recent"]];
+    for (const key of keys) queryClient.setQueryData<Feature[]>(key, [feature(1), feature(2)]);
+    queryClient.setQueryData<Feature>(["/api/features/1"], feature(1));
+
+    removeFeatureFromCachedLists(queryClient, 1);
+
+    for (const key of keys) {
+      expect(queryClient.getQueryData<Feature[]>(key)?.map(({ id }) => id)).toEqual([2]);
+    }
+    expect(queryClient.getQueryState(["/api/features/1"])).toBeUndefined();
+    queryClient.clear();
+  });
+
   it("marks an archived only conversation so home shows the empty project screen", () => {
     const queryClient = new QueryClient();
     const key = ["/api/features", { project_id: 1, include_archived: true }] as const;
     queryClient.setQueryData<Feature[]>(key, [feature(1)]);
 
-    archiveFeatureInCachedLists(queryClient, 1);
+    archiveFeaturesInCachedLists(queryClient, [1]);
 
     expect(queryClient.getQueryData<Feature[]>(key)).toEqual([feature(1, "archived")]);
     queryClient.clear();
+  });
+
+  it("archives every confirmed related conversation in cached feature lists", () => {
+    const queryClient = new QueryClient();
+    const key = ["/api/features", { project_id: 1, include_archived: true }] as const;
+    queryClient.setQueryData<Feature[]>(key, [feature(1), feature(2), feature(3)]);
+
+    archiveFeaturesInCachedLists(queryClient, [1, 3]);
+
+    expect(queryClient.getQueryData<Feature[]>(key)).toEqual([
+      feature(1, "archived"),
+      feature(2),
+      feature(3, "archived"),
+    ]);
+    queryClient.clear();
+  });
+
+  it("selects an adjacent conversation outside the archived group", () => {
+    const features = [feature(1), feature(2), feature(3), feature(4)];
+    expect(adjacentFeatureOutsideIds(features, 2, new Set([1, 2, 3]))?.id).toBe(4);
+    expect(adjacentFeatureOutsideIds(features, 3, new Set([2, 3, 4]))?.id).toBe(1);
+    expect(adjacentFeatureOutsideIds(features, 2, new Set([1, 2, 3, 4]))).toBeUndefined();
+  });
+
+  it("navigates away when the current conversation is archived as a relative", () => {
+    const features = [feature(1), feature(2), feature(3), feature(4)];
+    expect(archiveNavigationTarget(features, 2, new Set([1, 2, 3]))?.id).toBe(4);
+  });
+
+  it("preserves an unrelated current conversation", () => {
+    expect(archiveNavigationTarget([feature(1), feature(2)], 2, new Set([1]))).toBeUndefined();
   });
 
   it("does not touch non-list feature caches", () => {
@@ -61,11 +110,27 @@ describe("project feature navigation cache helpers", () => {
     const archived = [feature(1, "archived")];
     queryClient.setQueryData<Feature[]>(key, archived);
 
-    archiveFeatureInCachedLists(queryClient, 1);
+    archiveFeaturesInCachedLists(queryClient, [1]);
     expect(queryClient.getQueryData<Feature[]>(key)).toBe(archived);
 
     removeFeatureFromCachedLists(queryClient, 2);
     expect(queryClient.getQueryData<Feature[]>(key)).toBe(archived);
     queryClient.clear();
+  });
+
+  it("keeps the current project on the home route when no active conversation remains", () => {
+    const navigate = vi.fn();
+    navigateToFeatureIdOrHome(navigate as never, 7, null);
+    expect(navigate).toHaveBeenCalledWith({ to: "/", search: { projectId: 7 } });
+
+    navigate.mockClear();
+    navigateToFeatureIdOrHome(navigate as never, 7, undefined);
+    expect(navigate).toHaveBeenCalledWith({ to: "/", search: { projectId: 7 } });
+
+    navigate.mockClear();
+    navigateToFeatureIdOrHome(navigate as never, 0, null);
+    navigateToFeatureIdOrHome(navigate as never, -1, null);
+    expect(navigate).toHaveBeenNthCalledWith(1, { to: "/" });
+    expect(navigate).toHaveBeenNthCalledWith(2, { to: "/" });
   });
 });

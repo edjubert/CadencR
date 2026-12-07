@@ -1,9 +1,12 @@
+import { CLIENT_TRANSCRIPT_ERRORS } from "@/lib/client-transcript-errors";
 import type { SessionEntry } from "./ws-session-types";
 import type { PromptDispatchOptions, WsEnvelope } from "@/lib/ws-envelope";
-import { createModeSet, createPromptSend } from "@/lib/ws-envelope";
+import { createAccessModeSet, createModeSet, createPromptSend } from "@/lib/ws-envelope";
 import type { QueuedPrompt } from "./ws-session-types";
 import { blocksPatchWithDerived } from "./ws-block-mutations";
-import type { AgentBlockData } from "@/components/AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
+import { canReplayPermissionMode } from "@/lib/provider-modes";
+import { providerAccessModeConfig } from "@/lib/provider-access-modes";
 export { buildSlashCommandsKey } from "@/lib/slash-command-key";
 
 /**
@@ -40,6 +43,13 @@ export function appendErrorBlockPatch(
   return blocksPatchWithDerived(session.streamingState, [...session.blocks, errorBlock]);
 }
 
+export function appendClientTranscriptErrorPatch(
+  session: SessionEntry,
+  code: keyof typeof CLIENT_TRANSCRIPT_ERRORS,
+): Pick<SessionEntry, "blocks" | "rootBlocks" | "toolResultMap"> {
+  return appendErrorBlockPatch(session, CLIENT_TRANSCRIPT_ERRORS[code].message, { code });
+}
+
 export function buildQueuedPromptPatch(
   session: SessionEntry,
   text: string,
@@ -62,18 +72,28 @@ export function buildQueuedInitEnvelopes(session: SessionEntry): WsEnvelope[] {
   if (!session.serverSessionId) return [];
 
   const envelopes: WsEnvelope[] = [];
-  // `session.init` already carries the FE-selected mode, so this `mode.set`
-  // is only needed for the narrow window where the user toggled the chip
-  // *after* `session.init` left the wire but *before* `session.initialized`
-  // came back (during which `setPermissionMode` writes locally because
-  // there is no `serverSessionId` yet). Sending the current local mode for
-  // every value — not just `"plan"` — closes that race for `acceptEdits`,
-  // `default`, `bypassPermissions`, and `auto` too. Idempotent on the
-  // backend: `handle_mode_set`'s Pending branch just overwrites
-  // `options.permission_mode` on the still-pending `SdkHandle`, and this
-  // envelope is emitted before any queued `prompt.send` so the spawn picks
-  // up the corrected mode.
-  envelopes.push(createModeSet(session.serverSessionId, session.permissionMode));
+  // Replay an explicit choice the init reply has not acknowledged before any
+  // queued `prompt.send` so the spawn picks it up. The current mode is never
+  // replayed: on a reconnect it is the confirmed value from before the
+  // outage, and a setting changed meanwhile waits in the outbound queue —
+  // replaying the old mode after it would silently undo the user's choice.
+  // A choice the provider can't run was replaced by the backend's report in
+  // `handleInitialized`; it is dropped. Providers without a built-in mode
+  // table get only the modes their catalog declares.
+  const providerId = session.currentSelection?.providerId;
+  const pendingMode = session.pendingInitPermissionMode;
+  if (
+    pendingMode !== null &&
+    pendingMode === session.permissionMode &&
+    (!providerId || canReplayPermissionMode(providerId, pendingMode))
+  ) {
+    envelopes.push(createModeSet(session.serverSessionId, pendingMode));
+  }
+  // Initialization reports the persisted mode, which can predate a chip change.
+  // Replay the explicit pre-init choice before the first prompt starts Codex.
+  if (session.pendingInitAccessMode && (!providerId || providerAccessModeConfig(providerId))) {
+    envelopes.push(createAccessModeSet(session.serverSessionId, session.pendingInitAccessMode));
+  }
   for (const prompt of session.queuedPrompts) {
     envelopes.push(
       createPromptSend(session.serverSessionId, prompt.text, {

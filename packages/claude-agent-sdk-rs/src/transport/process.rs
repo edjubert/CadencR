@@ -1,27 +1,64 @@
+use cli_discovery::{wait_for_child, ChildSession};
 use std::path::Path;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::SdkError;
 use crate::options::Options;
 
+use super::stderr::StderrCapture;
+
+/// How the CLI process ended, once it has.
+pub(crate) struct ProcessEnd {
+    pub code: Option<i32>,
+    /// The signal that ended it, on Unix.
+    pub signal: Option<i32>,
+    pub stderr: String,
+}
+
+impl ProcessEnd {
+    /// Exit code 0 with nothing on stderr: the CLI chose to stop.
+    pub fn is_clean(&self) -> bool {
+        self.code == Some(0) && self.stderr.trim().is_empty()
+    }
+
+    /// The error reporting this end.
+    pub fn into_error(self) -> SdkError {
+        match self.signal {
+            Some(signal) => SdkError::ProcessSignaled {
+                signal,
+                stderr: self.stderr,
+            },
+            None => SdkError::ProcessExit {
+                code: self.code,
+                stderr: self.stderr,
+            },
+        }
+    }
+}
+
 pub(crate) struct CliProcess {
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
+    child_session: Option<ChildSession>,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout_lines: Lines<BufReader<ChildStdout>>,
-    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    stderr: StderrCapture,
+    /// Cancelled once this handle lets go of the process: see [`Self::ended`].
+    ended: CancellationToken,
 }
 
 impl CliProcess {
     /// Spawn the Claude CLI process with the given options.
     pub async fn spawn(cli_path: &Path, options: &Options) -> Result<Self, SdkError> {
-        let mut cmd = cli_discovery::login_shell_exec_command(
+        let mut cmd = cli_discovery::login_shell_session_command(
             cli_path.as_os_str(),
             options
                 .to_cli_args()
                 .into_iter()
                 .map(std::ffi::OsString::from),
+            options.child_session.as_ref(),
         );
         cmd.current_dir(&options.cwd);
         cmd.stdin(std::process::Stdio::piped());
@@ -29,6 +66,10 @@ impl CliProcess {
         cmd.stderr(std::process::Stdio::piped());
         // Prevent nested-session detection errors (matches TS SDK behavior).
         cmd.env_remove("CLAUDECODE");
+        if options.child_session.is_none() && options.own_process_group {
+            #[cfg(unix)]
+            cmd.process_group(0);
+        }
 
         // Layer profile env on top of the inherited parent env. Keys in
         // `options.env` override any inherited values with the same name.
@@ -38,7 +79,11 @@ impl CliProcess {
             }
         }
 
-        let mut child = cmd.spawn().map_err(SdkError::SpawnFailed)?;
+        let mut child = match &options.child_session {
+            Some(session) => session.spawn(cmd).await,
+            None => cmd.spawn(),
+        }
+        .map_err(SdkError::SpawnFailed)?;
 
         let stdin = child.stdin.take().map(BufWriter::new);
 
@@ -46,19 +91,15 @@ impl CliProcess {
 
         let stdout_lines = BufReader::new(stdout).lines();
 
-        let mut stderr_reader = BufReader::new(child.stderr.take().expect("stderr was piped"));
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            use tokio::io::AsyncReadExt;
-            let _ = stderr_reader.read_to_string(&mut buf).await;
-            buf
-        });
+        let stderr = StderrCapture::start(child.stderr.take().expect("stderr was piped"));
 
         Ok(Self {
-            child,
+            child: Some(child),
+            child_session: options.child_session.clone(),
             stdin,
             stdout_lines,
-            stderr_task: Some(stderr_task),
+            stderr,
+            ended: CancellationToken::new(),
         })
     }
 
@@ -78,9 +119,13 @@ impl CliProcess {
                     if line.is_empty() {
                         continue; // skip blank lines
                     }
-                    return serde_json::from_str(&line)
-                        .map(Some)
-                        .map_err(|e| SdkError::ProtocolError { line, source: e });
+                    return serde_json::from_str(&line).map(Some).map_err(|source| {
+                        tracing::debug!(%line, "malformed JSON line from the CLI");
+                        SdkError::ProtocolError {
+                            bytes: line.len(),
+                            source,
+                        }
+                    });
                 }
                 Ok(None) => return Ok(None), // EOF
                 Err(e) => return Err(SdkError::IoError(e)),
@@ -123,47 +168,43 @@ impl CliProcess {
     // Lifecycle
     // -----------------------------------------------------------------------
 
-    /// Send SIGINT to interrupt the process (for pause/resume).
-    pub async fn interrupt(&self) -> Result<(), SdkError> {
-        #[cfg(unix)]
-        {
-            let pid = self.child.id().ok_or(SdkError::InputClosed)?;
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGINT);
-            }
-        }
-        Ok(())
-    }
-
     /// Graceful shutdown: SIGTERM, wait 5 s, then SIGKILL.
     ///
     pub async fn kill(&mut self) -> Result<(), SdkError> {
+        let child = self.child.as_mut().expect("transport owns its child");
+        let grace = std::time::Duration::from_secs(5);
+        if let Some(session) = &self.child_session {
+            return session
+                .terminate(child, grace)
+                .await
+                .map(|_| ())
+                .map_err(SdkError::IoError);
+        }
         #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
+        if let Some(pid) = child.id() {
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
         }
 
-        match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await {
-            Ok(_) => Ok(()),
-            Err(_) => {
-                self.child.kill().await.map_err(SdkError::IoError)?;
-                Ok(())
-            }
+        match tokio::time::timeout(grace, child.wait()).await {
+            Ok(result) => result.map(|_| ()).map_err(SdkError::IoError),
+            Err(_) => child.kill().await.map_err(SdkError::IoError),
         }
     }
 
-    /// Wait for the process to exit and return `(exit_code, captured_stderr)`.
-    pub async fn wait_with_stderr(&mut self) -> (Option<i32>, String) {
-        let status = self.child.wait().await.ok();
-        let stderr = if let Some(task) = self.stderr_task.take() {
-            task.await.unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let code = status.and_then(|s| s.code());
-        (code, stderr)
+    /// Wait for the process to exit; report how, with the captured stderr.
+    pub async fn wait_with_stderr(&mut self) -> ProcessEnd {
+        let child = self.child.as_mut().expect("transport owns its child");
+        let status = wait_for_child(child, self.child_session.as_ref())
+            .await
+            .ok();
+        let stderr = self.stderr.finish().await;
+        ProcessEnd {
+            code: status.and_then(|status| status.code()),
+            signal: status.and_then(exit_signal),
+            stderr,
+        }
     }
 
     /// Return the OS process ID, if the process is still running.
@@ -171,7 +212,13 @@ impl CliProcess {
     /// Currently unused — kept as part of the public transport API for future use.
     #[allow(dead_code)]
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.child.as_ref()?.id()
+    }
+
+    /// Cancelled when this handle is dropped: by then the process has exited
+    /// and been waited on, or has just been sent SIGKILL.
+    pub(crate) fn ended(&self) -> CancellationToken {
+        self.ended.clone()
     }
 
     /// Take ownership of the stdin writer, leaving `None` in its place.
@@ -182,27 +229,84 @@ impl CliProcess {
     }
 }
 
+#[cfg(unix)]
+fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(&status)
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
 impl Drop for CliProcess {
     fn drop(&mut self) {
         // Safety net: if the process is still running when CliProcess is dropped
         // (e.g. tokio task abort, panic, or missed cleanup), send SIGKILL to
         // prevent zombie CLI processes that consume tokens in the background.
-        if let Some(pid) = self.child.id() {
+        if let Some(mut child) = self.child.take().filter(|child| child.id().is_some()) {
             tracing::warn!(
-                pid,
+                pid = ?child.id(),
                 "CliProcess dropped with live process — sending SIGKILL"
             );
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            if let Err(error) = child.start_kill() {
+                tracing::warn!(%error, "could not kill the dropped CLI");
+            }
+            if let (Some(session), Ok(runtime)) = (
+                self.child_session.take(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                let ended = self.ended.clone();
+                runtime.spawn(async move {
+                    if let Err(error) = wait_for_child(&mut child, Some(&session)).await {
+                        tracing::warn!(%error, "could not reap the dropped CLI");
+                    }
+                    ended.cancel();
+                });
+                return;
             }
         }
+        self.ended.cancel();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exited_cli_does_not_wait_for_descendant_stderr() {
+        let mut child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "sleep 2 >/dev/null & echo original-failure >&2; exit 0",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = StderrCapture::start(child.stderr.take().unwrap());
+        let mut process = CliProcess {
+            stdin: child.stdin.take().map(BufWriter::new),
+            child: Some(child),
+            child_session: None,
+            stdout_lines: BufReader::new(stdout).lines(),
+            stderr,
+            ended: CancellationToken::new(),
+        };
+        assert!(process.read_message().await.unwrap().is_none());
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            process.wait_with_stderr(),
+        )
+        .await
+        .expect("MCP descendants must not delay the runtime exit event");
+        assert_eq!(end.code, Some(0));
+        assert!(end.stderr.contains("original-failure"));
+        assert!(end.stderr.contains("remained open after process exit"));
+    }
 
     #[tokio::test]
     async fn write_json_produces_ndjson() {
@@ -271,27 +375,25 @@ mod tests {
         let stdout = child.stdout.take().expect("stdout");
         let stderr = child.stderr.take().expect("stderr");
 
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            use tokio::io::AsyncReadExt;
-            let _ = tokio::io::BufReader::new(stderr)
-                .read_to_string(&mut buf)
-                .await;
-            buf
-        });
+        let stderr = StderrCapture::start(stderr);
 
         let cli_process = CliProcess {
-            child,
+            child: Some(child),
+            child_session: None,
             stdin: None,
             stdout_lines: tokio::io::BufReader::new(stdout).lines(),
-            stderr_task: Some(stderr_task),
+            stderr,
+            ended: CancellationToken::new(),
         };
+        let ended = cli_process.ended();
 
         // Process should be alive
         assert!(is_process_alive(pid), "process should be alive before drop");
+        assert!(!ended.is_cancelled());
 
         // Drop triggers SIGKILL
         drop(cli_process);
+        assert!(ended.is_cancelled(), "dropping the handle reports the end");
 
         // Give the OS a moment to reap the process
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

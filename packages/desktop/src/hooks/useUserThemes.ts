@@ -1,8 +1,9 @@
+import { translateUi, type UiTranslator } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { useListThemes, type UserTheme } from "@/api/generated";
 import { settingsArrayToMap, useGetWorkspaceSettings } from "@/api/settings";
-import { useDebouncedSettingFromMap } from "@/hooks/useDebouncedSetting";
+import { useSettingWriter } from "@/hooks/useSetting";
 import {
   setUserThemes,
   THEME_SETTING_KEY,
@@ -26,13 +27,29 @@ import {
  * whole apply path — resolve a `user:` id at all.
  */
 
+class InvalidDisabledThemeIds extends Error {}
+
+export function userThemeLoadError(error: Error, t: UiTranslator): string {
+  return error instanceof InvalidDisabledThemeIds
+    ? t("appearance.library.expectedThemeIds", "expected a JSON array of theme ids")
+    : error.message;
+}
+
 /** Throws on a malformed list so the caller can surface it rather than
  *  silently showing themes the user hid (or hiding ones they didn't). */
 function parseDisabledIds(raw: string | null): string[] {
   if (!raw) return [];
   const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed)) throw new Error("expected a JSON array of theme ids");
+  if (!Array.isArray(parsed)) throw new InvalidDisabledThemeIds();
   return parsed.filter((id) => typeof id === "string");
+}
+
+function readableDisabledIds(raw: string | null): string[] {
+  try {
+    return parseDisabledIds(raw);
+  } catch {
+    return [];
+  }
 }
 
 interface UseUserThemesResult {
@@ -66,12 +83,8 @@ export function useUserThemes(): UseUserThemesResult {
     () => settingsArrayToMap(workspaceSettings.data),
     [workspaceSettings.data],
   );
-  const disabledSetting = useDebouncedSettingFromMap(
-    settingsMap,
-    THEME_USER_DISABLED_SETTING_KEY,
-    workspaceSettings.isLoading,
-    0,
-  );
+  const disabledValue = settingsMap[THEME_USER_DISABLED_SETTING_KEY] ?? null;
+  const { setValue: setDisabledValue } = useSettingWriter(THEME_USER_DISABLED_SETTING_KEY);
 
   // Tolerate a not-yet-resolved or unexpected query shape rather than throwing
   // during render — the theme list is read from the root layout, so a bad
@@ -79,11 +92,11 @@ export function useUserThemes(): UseUserThemesResult {
   const entries = useMemo(() => (Array.isArray(query.data) ? query.data : []), [query.data]);
   const disabled = useMemo(() => {
     try {
-      return { ids: new Set(parseDisabledIds(disabledSetting.value)), error: null };
+      return { ids: new Set(parseDisabledIds(disabledValue)), error: null };
     } catch (e) {
       return { ids: new Set<string>(), error: e instanceof Error ? e : new Error(String(e)) };
     }
-  }, [disabledSetting.value]);
+  }, [disabledValue]);
   const disabledIds = disabled.ids;
 
   const enabledThemes = useMemo(
@@ -101,12 +114,16 @@ export function useUserThemes(): UseUserThemesResult {
 
   const setEnabled = useCallback(
     (id: string, enabled: boolean): void => {
-      const next = new Set(disabledIds);
-      if (enabled) next.delete(id);
-      else next.add(id);
-      disabledSetting.setValue(JSON.stringify([...next]));
+      // From the confirmed list as the write goes out, so quick toggles compose.
+      void setDisabledValue((confirmed) => {
+        // A list that can't be read was already reported; the toggle replaces it.
+        const next = new Set(readableDisabledIds(confirmed ?? null));
+        if (enabled) next.delete(id);
+        else next.add(id);
+        return JSON.stringify([...next]);
+      });
     },
-    [disabledIds, disabledSetting],
+    [setDisabledValue],
   );
 
   return useMemo(
@@ -161,27 +178,30 @@ export function useUserThemeRegistry(): void {
   // Surface a selected theme that can't be applied.
   useEffect(() => {
     const broken = findUnapplicableSelection(entries, selectedThemeIds);
-    const signature = broken
-      ? `${broken.id}:${broken.issues.map((i) => i.message).join("|")}`
-      : null;
-    if (!signature) {
+    if (!broken) {
       didToastRef.current = null;
       return;
     }
+    const signature = `${broken.id}:${broken.issues.map((i) => i.message).join("|")}`;
     if (didToastRef.current === signature) return;
     didToastRef.current = signature;
-    const detail = broken?.issues[0];
-    const summary = detail
-      ? `${detail.token ? `${detail.token}: ` : ""}${detail.message}`
-      : "unknown error";
-    const name = broken ? userThemeLabel(broken) : "";
     // Deferred by a task, not fired inline: on a cold start this effect can run
     // in the same commit that mounts the toaster, and sonner drops anything
     // emitted before its `<Toaster>` subscribes — the toast would vanish, which
     // is precisely the silent revert it exists to prevent. Every effect in the
     // commit has run by the time a zero-delay timeout fires.
     toastTimerRef.current = setTimeout(() => {
-      toast.error(`Theme "${name}" is not valid, so it was not applied — ${summary}`);
+      const detail = broken.issues[0];
+      const summary = detail
+        ? `${detail.token ? `${detail.token}: ` : ""}${detail.message}`
+        : translateUi("appearance.library.unknownValidationError", "unknown error");
+      toast.error(
+        translateUi(
+          "appearance.library.invalidSelection",
+          'Theme "{{theme}}" is not valid, so it was not applied — {{error}}',
+          { theme: userThemeLabel(broken), error: summary },
+        ),
+      );
     }, 0);
   }, [entries, selectedThemeIds]);
 }

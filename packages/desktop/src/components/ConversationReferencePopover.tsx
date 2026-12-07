@@ -1,94 +1,118 @@
-import { memo, useEffect, useRef } from "react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { memo } from "react";
 import { ArchiveIcon, Loader2Icon, MessageSquareIcon } from "lucide-react";
-import { cn } from "@/lib/utils";
 import { apiErrorMessage } from "@/lib/api-errors";
 import { FeatureStatus } from "@/api/generated";
 import type { ConversationReferenceItem } from "@/hooks/useConversationReference";
+import { ProjectBadge } from "./ProjectBadge";
+import { ComposerPopover, ComposerPopoverOption } from "./composer/ComposerPopover";
 
 interface ConversationReferencePopoverProps {
+  listId: string;
   items: ConversationReferenceItem[];
   selectedIndex: number;
   isLoading: boolean;
   error: unknown;
   disabled: boolean;
   onSelect: (featureId: number) => void;
+  maxHeight?: number;
 }
 
 const ConversationReferenceRow = memo(function ConversationReferenceRow({
+  listId,
+  index,
   item,
   selected,
   onSelect,
 }: {
+  listId: string;
+  index: number;
   item: ConversationReferenceItem;
   selected: boolean;
   onSelect: (featureId: number) => void;
 }) {
+  const { t } = useUiTranslation();
   return (
-    <button
-      type="button"
-      data-selected={selected}
-      className={cn(
-        "flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm",
-        selected ? "bg-accent text-accent-foreground" : "text-popover-foreground hover:bg-muted",
-      )}
-      onMouseDown={(event) => {
-        event.preventDefault();
-        onSelect(item.feature_id);
-      }}
+    <ComposerPopoverOption
+      listId={listId}
+      index={index}
+      selected={selected}
+      onSelect={() => onSelect(item.feature_id)}
     >
       <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate font-medium">{item.feature_title}</span>
-      <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground">
-        {item.project_name}
+      <span className="flex max-w-[40%] shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+        <ProjectBadge projectId={item.project_id} size="xs" />
+        <span className="min-w-0 truncate">{item.project_name}</span>
       </span>
       {item.feature_status === FeatureStatus.archived && (
-        <ArchiveIcon className="size-3 shrink-0 text-muted-foreground" aria-label="Archived" />
+        <ArchiveIcon
+          className="size-3 shrink-0 text-muted-foreground"
+          aria-label={t("conversation.conversationReferencePopover.archived", "Archived")}
+        />
       )}
-    </button>
+    </ComposerPopoverOption>
   );
 });
 
 export function ConversationReferencePopover({
+  listId,
   items,
   selectedIndex,
   isLoading,
   error,
   disabled,
   onSelect,
+  maxHeight,
 }: ConversationReferencePopoverProps) {
-  const listRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const selected = listRef.current?.querySelector("[data-selected='true']");
-    selected?.scrollIntoView({ block: "nearest" });
-  }, [selectedIndex]);
-
-  let status: string | null = null;
-  if (disabled) status = "Enable the workspace MCP in Settings → MCP to reference conversations.";
-  else if (error) status = apiErrorMessage(error, "Could not load conversations");
-  else if (!isLoading && items.length === 0) status = "No matching conversations";
+  const { t } = useUiTranslation();
+  let status: React.ReactNode = null;
+  if (isLoading)
+    status = (
+      <>
+        <Loader2Icon className="size-3 animate-spin" />
+        {t(
+          "conversation.conversationReferencePopover.loadingConversations",
+          "Loading conversations…",
+        )}
+      </>
+    );
+  else if (disabled)
+    status = t(
+      "conversation.conversationReferencePopover.enableTheWorkspaceMcpInSettingsMcpToReferenceConversations",
+      "Enable the workspace MCP in Settings → MCP to reference conversations.",
+    );
+  else if (error)
+    status = apiErrorMessage(
+      error,
+      t(
+        "conversation.conversationReferencePopover.couldNotLoadConversations",
+        "Could not load conversations",
+      ),
+    );
+  else if (items.length === 0)
+    status = t(
+      "conversation.conversationReferencePopover.noMatchingConversations",
+      "No matching conversations",
+    );
 
   return (
-    <div
-      ref={listRef}
-      className="glass-surface max-h-[300px] w-[420px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-md border border-border bg-popover py-1 shadow-lg"
+    <ComposerPopover
+      listId={listId}
+      label={t("conversation.conversationReferencePopover.conversations", "Conversations")}
+      status={status}
+      maxHeight={maxHeight}
     >
-      {isLoading ? (
-        <div className="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
-          <Loader2Icon className="size-3 animate-spin" />
-          Loading conversations…
-        </div>
-      ) : status ? (
-        <div className="px-3 py-2 text-xs text-muted-foreground">{status}</div>
-      ) : (
-        items.map((item, index) => (
-          <ConversationReferenceRow
-            key={item.feature_id}
-            item={item}
-            selected={index === selectedIndex}
-            onSelect={onSelect}
-          />
-        ))
-      )}
-    </div>
+      {items.map((item, index) => (
+        <ConversationReferenceRow
+          key={item.feature_id}
+          listId={listId}
+          index={index}
+          item={item}
+          selected={index === selectedIndex}
+          onSelect={onSelect}
+        />
+      ))}
+    </ComposerPopover>
   );
 }

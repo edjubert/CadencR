@@ -1,8 +1,9 @@
 //! Hydrate the service process env from the user's login shell so GUI launches
 //! get the same `PATH`, signing, and SSH variables the user sees in Terminal.
 //! All later service-spawned Git and agent subprocesses inherit this env.
-//! Scope: macOS-only by default, best-effort, and bounded by a timeout.
+//! Scope: macOS/Linux by default, best-effort, and bounded by a timeout.
 
+use crate::shared::discard::cleanup;
 use std::collections::HashSet;
 use std::process::Stdio;
 use std::time::Duration;
@@ -19,6 +20,7 @@ const LOGIN_ENV_SENTINEL: &str = "__CADENCR_LOGIN_ENV_START__";
 /// hands us `/usr/bin:/bin:/usr/sbin:/sbin`, the login shell hands us the
 /// user's real path including Homebrew, asdf, mise, etc.
 const ALWAYS_OVERRIDE: &[&str] = &[
+    "SHELL",
     "PATH",
     "MANPATH",
     "INFOPATH",
@@ -92,45 +94,52 @@ pub async fn hydrate_from_login_shell() -> usize {
         return 0;
     }
 
-    // Linux/Windows GUI launchers don't reproduce the macOS launchd vs
-    // login-shell split nearly as often. Restrict to macOS for now; if we
-    // ever ship a Linux desktop build with a similar bug we can lift this.
-    if !cfg!(target_os = "macos") {
+    // macOS launchd and Linux desktop launchers often omit the user's
+    // interactive shell PATH, which hides agent CLIs installed in user dirs.
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return 0;
     }
 
-    let shell = match std::env::var("SHELL") {
-        Ok(s) if !s.is_empty() => s,
-        _ => {
-            tracing::warn!("$SHELL not set; falling back to /bin/zsh for env hydration");
-            "/bin/zsh".to_string()
-        }
-    };
+    let shell = crate::shared::login_shell::resolve_login_shell().await;
 
     let raw = match capture_login_shell_env(&shell).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!("login-shell env hydration failed: {e}; continuing with launchd env");
-            return crate::shared::ssh_env::hydrate_macos_ssh_auth_sock().await;
+            tracing::warn!(
+                "login-shell env hydration failed: {e}; continuing with the inherited env"
+            );
+            return crate::shared::ssh_env::hydrate_ssh_auth_sock().await;
         }
     };
 
-    let parsed = parse_env_null_separated(&raw);
+    let mut parsed = parse_env_null_separated(&raw);
+    // `$SHELL` is inherited, never recomputed: `env -0` inside `shell -ilc`
+    // reports back whatever SHELL the process already had (launchd's, often
+    // `/bin/bash`), not the shell we just resolved and launched. Overwrite it
+    // explicitly so PTYs spawned via `CommandBuilder::new_default_prog()`
+    // actually get the user's configured login shell.
+    parsed.retain(|(key, _)| key != "SHELL");
+    parsed.push(("SHELL".to_string(), shell));
+
     let written = apply_env(parsed);
-    written + crate::shared::ssh_env::hydrate_macos_ssh_auth_sock().await
+    written + crate::shared::ssh_env::hydrate_ssh_auth_sock().await
 }
 
 /// Spawn `$SHELL -ilc '<sentinel>; env -0'`: `-0` preserves multiline values,
 /// `-i` sources rc files like `.zshrc`, and `-l` covers login profiles.
+/// Detached from any terminal, an rc-file prompt reads end-of-file instead of
+/// stalling hydration (or reading from the terminal `pnpm dev` runs in).
 async fn capture_login_shell_env(shell: &str) -> Result<String, String> {
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .arg("-ilc")
         .arg(login_env_capture_script())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {shell}: {e}"))?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    crate::shared::terminal_shell::detach_from_terminal(&mut command);
+    let mut child = command.spawn().map_err(|e| format!("spawn {shell}: {e}"))?;
 
     let mut stdout = child
         .stdout
@@ -153,8 +162,8 @@ async fn capture_login_shell_env(shell: &str) -> Result<String, String> {
         Ok(Ok(raw)) => raw,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            cleanup(child.kill().await, "kill the timed-out login shell");
+            cleanup(child.wait().await, "reap the timed-out login shell");
             return Err(format!(
                 "shell hydration timed out after {}s",
                 LOGIN_ENV_TIMEOUT.as_secs()
@@ -166,7 +175,10 @@ async fn capture_login_shell_env(shell: &str) -> Result<String, String> {
     // Reap the child so it doesn't show up as a zombie. Ignore the status:
     // an interactive shell can legitimately exit non-zero from rc-file
     // glitches and still have produced a valid env dump.
-    let _ = timeout(Duration::from_millis(500), child.wait()).await;
+    cleanup(
+        timeout(Duration::from_millis(500), child.wait()).await,
+        "reap the login shell",
+    );
 
     Ok(raw)
 }
@@ -266,6 +278,7 @@ mod tests {
         assert!(is_blocked("_"));
         assert!(is_blocked("CADENCR_DB_PATH"));
         assert!(is_blocked("CADENCR_AUTH_TOKEN"));
+        assert!(!is_blocked("SHELL"));
         assert!(!is_blocked("PATH"));
         assert!(!is_blocked("GPG_TTY"));
         assert!(!is_blocked("HOME"));
@@ -329,10 +342,29 @@ mod tests {
         assert!(script.ends_with("; env -0"));
     }
 
-    /// Single test mutating real env vars — kept serial via the unique key.
-    /// Verifies the override / fill-if-missing / blocked policy on one go.
+    /// Run real environment mutations in a child so parallel Git/process tests
+    /// never observe the fake PATH, even briefly.
     #[test]
     fn apply_env_respects_override_and_blocklist() {
+        const CHILD_MARKER: &str = "CADENCR_LOGIN_ENV_TEST_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shared::login_env::tests::apply_env_respects_override_and_blocklist",
+                    "--nocapture",
+                ])
+                .env(CHILD_MARKER, "1")
+                .output()
+                .expect("spawn isolated environment test");
+            assert!(
+                output.status.success(),
+                "isolated environment test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         let _guard = env_lock().lock().unwrap();
         // Use unique-suffix keys so we can't collide with anything the
         // host environment or other tests might have set.
@@ -341,18 +373,24 @@ mod tests {
         let blocked = "CADENCR_LOGIN_ENV_TEST_BLOCKED_42";
 
         let prev_path = std::env::var(always).ok();
-        std::env::set_var(always, "/launchd/only");
+        let launch_path = prev_path
+            .clone()
+            .unwrap_or_else(|| "/usr/bin:/bin".to_string());
+        let login_path = format!("/bin:{launch_path}");
+        // PATH is process-global, so keep both fixture values executable-safe
+        // for unrelated tests that may spawn a child concurrently.
+        std::env::set_var(always, &launch_path);
         std::env::set_var(fill_only, "preexisting");
         std::env::remove_var(blocked);
 
         let pairs = vec![
-            (always.into(), "/from/login".into()),
+            (always.into(), login_path.clone()),
             (fill_only.into(), "from-login".into()),
             (blocked.into(), "should-not-appear".into()),
         ];
         apply_env(pairs);
 
-        assert_eq!(std::env::var(always).unwrap(), "/from/login");
+        assert_eq!(std::env::var(always).unwrap(), login_path);
         // Pre-existing non-override key keeps its value.
         assert_eq!(std::env::var(fill_only).unwrap(), "preexisting");
         // Blocked key never written.

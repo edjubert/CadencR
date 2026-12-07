@@ -3,8 +3,9 @@ import { forwardRef, useImperativeHandle, useRef, useState, type ForwardedRef } 
 import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen, waitFor } from "@/test-utils";
 import { AgentSession } from "./AgentSession";
-import type { AgentBlockData } from "../AgentBlock";
-import { toast } from "sonner";
+import type { AgentBlockData } from "@/types/agent-block";
+import { useWsSessionStore } from "@/stores/ws-session-store";
+import { createSessionEntry } from "@/stores/ws-session-types";
 
 // PromptEditor renders a contenteditable surface backed by CodeMirror, which
 // jsdom can't drive. Swap in a real <textarea> so the send-flow test can
@@ -68,10 +69,6 @@ vi.mock("../prompt-editor/PromptEditor", () => {
 
 vi.mock("@tanstack/react-hotkeys", () => ({
   useHotkeys: vi.fn(),
-}));
-
-vi.mock("sonner", () => ({
-  toast: { error: vi.fn() },
 }));
 
 vi.mock("@/api/generated", async (importOriginal) => ({
@@ -177,70 +174,24 @@ function fireTotalHeightChange(height: number): void {
   });
 }
 
-/** Simulate a real wheel-up: wheel listener disengages stick synchronously. */
-
-function fireStartReached(): void {
-  act(() => {
-    getScroller().dispatchEvent(new Event("virtuoso-start-reached", { bubbles: true }));
-  });
+/** Give the scroller a viewport box, which picking the gap row to fill measures. */
+function stubViewport(el: HTMLElement, height: number): void {
+  el.getBoundingClientRect = () =>
+    ({ left: 0, right: 100, top: 0, bottom: height, width: 100, height }) as DOMRect;
 }
 
+/** The first prompt, a gap of unloaded history, then the latest page. */
+const GAP_BLOCKS = [makeBlock("msg-10", "First prompt"), makeBlock("msg-500", "Latest")];
+const GAPS = [{ id: "g1", afterId: 10, beforeId: 500 }];
+/** Nothing older than the loaded rows is loaded. */
+const OPEN_TOP = [{ id: "g0", afterId: null, beforeId: 1 }];
+
+/** Simulate a real wheel-up: wheel listener disengages stick synchronously. */
 function userWheelUp(el: HTMLElement, scrollTop: number): void {
   act(() => {
     el.dispatchEvent(new WheelEvent("wheel", { deltaY: -50, bubbles: true }));
   });
   dispatchScroll(el, scrollTop);
-}
-
-const IPHONE_USER_AGENT =
-  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
-
-/**
- * Drive the shared "user scrolls to the top from 80px, a page of older
- * history loads, then Virtuoso reports the taller remeasured height" flow used
- * by both prepend-anchoring tests. Returns the scroller so each test asserts
- * only the behaviour that differs (desktop compensates scrollTop; iOS leaves
- * it alone).
- */
-function loadOlderHistoryPage(): HTMLElement {
-  let resolveLoad: () => void = () => {};
-  const onLoadOlder = vi.fn(
-    () =>
-      new Promise<void>((resolve) => {
-        resolveLoad = resolve;
-      }),
-  );
-  const baseProps = {
-    agentType: "session" as const,
-    status: "agent" as const,
-    onSend: vi.fn(),
-    onStop: vi.fn(),
-    hasMore: true,
-    onLoadOlder,
-  };
-
-  const { rerender } = render(<AgentSession {...baseProps} blocks={[makeBlock("1", "Old")]} />);
-  const scroller = getScroller();
-  // Reading 80px from the top of a 600px-tall list. WheelUp also disengages
-  // stick so the layout effect doesn't pull us back to the bottom.
-  stubGeometry(scroller, 600, 200);
-  userWheelUp(scroller, 80);
-
-  fireStartReached();
-  expect(onLoadOlder).toHaveBeenCalledTimes(1);
-
-  // Older blocks land at the front; once resolved, Virtuoso reports the taller
-  // total height via `totalListHeightChanged`.
-  act(() => resolveLoad());
-  stubGeometry(scroller, 1000, 200);
-  rerender(
-    <AgentSession
-      {...baseProps}
-      blocks={[makeBlock("0a", ""), makeBlock("0b", ""), makeBlock("1", "Old")]}
-    />,
-  );
-  fireTotalHeightChange(1000);
-  return scroller;
 }
 
 describe("AgentSession auto-scroll", () => {
@@ -264,13 +215,16 @@ describe("AgentSession auto-scroll", () => {
     );
 
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
+    // It opens the composer's instrument row, ahead of the mode control.
+    const row = getAutoScrollButton().closest("[data-composer-instruments]");
+    expect(row?.querySelector("button")).toBe(getAutoScrollButton());
 
     const scroller = getScroller();
     stubGeometry(scroller, 1000, 400);
     scroller.scrollTop = 0;
 
     await user.click(getAutoScrollButton());
-    expect(scroller.scrollTop).toBe(1000);
+    expect(scroller.scrollTop).toBe(600);
   });
 
   // Rule 2: a real wheel-up disables auto-scroll synchronously, before the
@@ -389,10 +343,10 @@ describe("AgentSession auto-scroll", () => {
 
     fireAtBottomChange(true);
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
-    // The hook also clamps to the true last item when returning to bottom,
-    // so any phantom tail space (from `defaultItemHeight` overestimation of
-    // unmeasured blocks) is collapsed — the scroller lands at scrollHeight.
-    expect(scroller.scrollTop).toBe(1000);
+    // The hook also pins to the real bottom when returning there, so any
+    // phantom tail space (from `defaultItemHeight` overestimation of
+    // unmeasured blocks) is collapsed: scrollHeight − clientHeight.
+    expect(scroller.scrollTop).toBe(600);
   });
 
   // Regression: while stick is already engaged, transient
@@ -459,13 +413,15 @@ describe("AgentSession auto-scroll", () => {
 
     await user.click(getAutoScrollButton());
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
-    expect(scroller.scrollTop).toBe(1000);
+    expect(scroller.scrollTop).toBe(600);
   });
 
   // Headline bug: the last block grows token-by-token. Virtuoso's
   // `followOutput` returns `'auto'` while stick is engaged and re-pins after
   // each data update + measurement settle.
-  it("re-anchors at the bottom when the last block's content grows in place", () => {
+  // The growth observer pins on the list's mutation record (a microtask), to
+  // the real bottom: scrollHeight − clientHeight.
+  it("re-anchors at the bottom when the last block's content grows in place", async () => {
     const baseProps = {
       agentType: "session" as const,
       status: "agent" as const,
@@ -479,7 +435,7 @@ describe("AgentSession auto-scroll", () => {
     scroller.scrollTop = 0;
 
     rerender(<AgentSession {...baseProps} blocks={[makeBlock("1", "Hello world")]} />);
-    expect(scroller.scrollTop).toBe(1000);
+    await waitFor(() => expect(scroller.scrollTop).toBe(600));
   });
 
   // Sending a message is an explicit user action — even if the user has
@@ -508,7 +464,7 @@ describe("AgentSession auto-scroll", () => {
 
     expect(onSend).toHaveBeenCalled();
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
-    expect(scroller.scrollTop).toBe(1000);
+    expect(scroller.scrollTop).toBe(600);
   });
 
   it("passes the selected Claude profile when sending the next prompt", async () => {
@@ -521,21 +477,54 @@ describe("AgentSession auto-scroll", () => {
         status="idle"
         onSend={onSend}
         onStop={vi.fn()}
-        currentProviderId="claude_code"
-        currentModelId="opus"
+        selection={{ providerId: "claude_code", modelId: "opus" }}
         runtimeProvider="claude_code"
         runtimeSessionId="runtime-1"
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Session info" }));
-    await user.click(screen.getByLabelText("Claude profile"));
+    // Session details live in the composer's "…" menu (no chip above the card).
+    await user.click(screen.getByRole("button", { name: "More composer actions" }));
+    await user.click(await screen.findByLabelText("Profile"));
     await user.click(screen.getByRole("option", { name: /bedrock/i }));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Hi there" } });
     await user.click(screen.getByLabelText("Send message"));
 
     expect(onSend).toHaveBeenCalledWith("Hi there", undefined, "bedrock");
   });
+
+  // Embedded Unified Agents cards disable the catalog, so the provider comes
+  // from the session's hydrated selection rather than the Claude fallback.
+  it.each([
+    { providerId: "qa-fake-agent", modelId: "fake-small", profile: undefined },
+    { providerId: "claude_code", modelId: "opus", profile: "default" },
+  ])(
+    "sends profile $profile from a catalog-less $providerId session",
+    async ({ providerId, modelId, profile }) => {
+      const user = userEvent.setup();
+      const onSend = vi.fn(async () => {});
+      const coldCatalog = { data: undefined, isLoading: false } as unknown as NonNullable<
+        Parameters<typeof AgentSession>[0]["agentCatalog"]
+      >;
+      render(
+        <AgentSession
+          agentType="session"
+          blocks={[makeBlock("1", "Hello")]}
+          status="idle"
+          onSend={onSend}
+          onStop={vi.fn()}
+          agentCatalog={coldCatalog}
+          selection={{ providerId, modelId }}
+          runtimeProvider={providerId}
+        />,
+      );
+
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "Hi there" } });
+      await user.click(screen.getByLabelText("Send message"));
+
+      expect(onSend).toHaveBeenCalledWith("Hi there", undefined, profile);
+    },
+  );
 
   // On cold-open, item heights start at `defaultItemHeight` (96px) and grow
   // as markdown / code highlighting / async sub-components remeasure. After
@@ -560,15 +549,16 @@ describe("AgentSession auto-scroll", () => {
     scroller.scrollTop = 100;
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
 
-    // Markdown / code blocks remeasure and the list grows to 1200.
+    // Markdown / code blocks remeasure and the list grows to 1200: a raw pin
+    // to the real bottom, not an index scroll from Virtuoso's size table.
     stubGeometry(scroller, 1200, 400);
     fireTotalHeightChange(1200);
-    expect(scroller.scrollTop).toBe(1200);
+    expect(scroller.scrollTop).toBe(800);
 
     // A second remeasure pass pushes height further out.
     stubGeometry(scroller, 1800, 400);
     fireTotalHeightChange(1800);
-    expect(scroller.scrollTop).toBe(1800);
+    expect(scroller.scrollTop).toBe(1400);
   });
 
   // If the user has scrolled away (stick disengaged), an async height
@@ -599,7 +589,7 @@ describe("AgentSession auto-scroll", () => {
   // (the common case for opening an existing conversation), Virtuoso's
   // `initialTopMostItemIndex` is already past. The hook fires a one-shot
   // `scrollToIndex({ index: 'LAST' })` on the first non-empty paint.
-  it("scrolls to the bottom when blocks first arrive after mount", () => {
+  it("scrolls to the bottom when blocks first arrive after mount", async () => {
     const baseProps = {
       agentType: "session" as const,
       status: "agent" as const,
@@ -615,12 +605,12 @@ describe("AgentSession auto-scroll", () => {
 
     const scroller = getScroller();
     stubGeometry(scroller, 1200, 400);
-    // Trigger the first-paint scroll path (mock pins to bottom).
+    // The rows grow: the growth observer pins to the real bottom.
     rerender(
       <AgentSession {...baseProps} blocks={[makeBlock("1", "Hello"), makeBlock("2", "World!")]} />,
     );
 
-    expect(scroller.scrollTop).toBe(1200);
+    await waitFor(() => expect(scroller.scrollTop).toBe(800));
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -670,70 +660,153 @@ describe("AgentSession auto-scroll", () => {
     expect(scroller.scrollTop).toBe(50);
   });
 
-  it("does not auto-load older history from an initial top signal", () => {
-    const onLoadOlder = vi.fn(async () => 0);
+  it("fills a gap row once the reader scrolls near it", async () => {
+    const onFillHistoryGap = vi.fn(async () => {});
     render(
       <AgentSession
         agentType="session"
-        blocks={[makeBlock("1", "Hello")]}
+        blocks={GAP_BLOCKS}
         status="agent"
         onSend={vi.fn()}
         onStop={vi.fn()}
-        hasMore
-        onLoadOlder={onLoadOlder}
-      />,
-    );
-
-    stubGeometry(getScroller(), 1000, 400);
-    fireStartReached();
-
-    expect(onLoadOlder).not.toHaveBeenCalled();
-  });
-
-  it("loads older history after the user scrolls upward to the first item", async () => {
-    const onLoadOlder = vi.fn(async () => 0);
-    render(
-      <AgentSession
-        agentType="session"
-        blocks={[makeBlock("1", "Hello")]}
-        status="agent"
-        onSend={vi.fn()}
-        onStop={vi.fn()}
-        hasMore
-        onLoadOlder={onLoadOlder}
+        historyGaps={GAPS}
+        onFillHistoryGap={onFillHistoryGap}
       />,
     );
 
     const scroller = getScroller();
     stubGeometry(scroller, 1000, 400);
+    stubViewport(scroller, 400);
     userWheelUp(scroller, 100);
-    fireStartReached();
 
-    await waitFor(() => expect(onLoadOlder).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(onFillHistoryGap).toHaveBeenCalledWith("g1", "older", {
+        displayMode: { summaryMode: false, compactMode: true },
+        shouldContinue: expect.any(Function),
+      }),
+    );
   });
 
-  it("does not call onLoadOlder when there is no more history", () => {
-    const onLoadOlder = vi.fn(async () => 0);
+  it("loads nothing when no history is missing", async () => {
+    const onFillHistoryGap = vi.fn(async () => {});
     render(
       <AgentSession
         agentType="session"
-        blocks={[makeBlock("1", "Hello")]}
+        blocks={GAP_BLOCKS}
         status="agent"
         onSend={vi.fn()}
         onStop={vi.fn()}
-        hasMore={false}
-        onLoadOlder={onLoadOlder}
+        historyGaps={[]}
+        onFillHistoryGap={onFillHistoryGap}
       />,
     );
 
     const scroller = getScroller();
     stubGeometry(scroller, 1000, 400);
+    stubViewport(scroller, 400);
     userWheelUp(scroller, 100);
-    fireStartReached();
-    expect(onLoadOlder).not.toHaveBeenCalled();
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(onFillHistoryGap).not.toHaveBeenCalled();
+    expect(screen.queryByText("Messages not loaded yet")).not.toBeInTheDocument();
   });
 
-  it("shows the loading-older spinner while a fetch is in flight", async () => {
+  it("shows the gap row loading while its fill is in flight", async () => {
+    let resolveLoad: () => void = () => {};
+    const onFillHistoryGap = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+    const props = {
+      agentType: "session" as const,
+      status: "agent" as const,
+      onSend: vi.fn(),
+      onStop: vi.fn(),
+      onFillHistoryGap,
+    };
+    const { rerender } = render(<AgentSession {...props} blocks={GAP_BLOCKS} historyGaps={GAPS} />);
+
+    const scroller = getScroller();
+    stubGeometry(scroller, 1000, 400);
+    stubViewport(scroller, 400);
+    expect(screen.getByText("Messages not loaded yet")).toBeInTheDocument();
+    userWheelUp(scroller, 100);
+    expect(await screen.findByText("Loading messages…")).toBeInTheDocument();
+
+    // The page closes the gap: its row goes with it.
+    rerender(
+      <AgentSession
+        {...props}
+        blocks={[GAP_BLOCKS[0], makeBlock("msg-200", "Middle"), GAP_BLOCKS[1]]}
+        historyGaps={[]}
+      />,
+    );
+    act(() => resolveLoad());
+    await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    expect(onFillHistoryGap).toHaveBeenCalledTimes(1);
+  });
+
+  // A conversation whose history failed to load reads as empty, but is not a
+  // new one: its composer must not offer (nor send with) first-prompt setup.
+  it("does not treat a conversation whose history failed to load as a new one", () => {
+    const session = createSessionEntry();
+    session.persistedLoaded = true;
+    session.historyLoadFailure = { message: "database is locked", retrying: false };
+    useWsSessionStore.setState({ sessions: { "s-failed": session } });
+
+    render(
+      <AgentSession
+        agentType="session"
+        blocks={[]}
+        status="idle"
+        onSend={vi.fn()}
+        onStop={vi.fn()}
+        wsSessionId="s-failed"
+      />,
+    );
+
+    expect(screen.getByRole("textbox").getAttribute("placeholder")).toMatch(/^Message the agent/);
+    useWsSessionStore.setState({ sessions: {} });
+  });
+
+  it("says in the transcript why a gap failed to load and retries it", async () => {
+    const onFillHistoryGap = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("database is locked"))
+      .mockResolvedValue(undefined);
+    render(
+      <AgentSession
+        agentType="session"
+        blocks={GAP_BLOCKS}
+        status="agent"
+        onSend={vi.fn()}
+        onStop={vi.fn()}
+        historyGaps={GAPS}
+        onFillHistoryGap={onFillHistoryGap}
+      />,
+    );
+
+    const scroller = getScroller();
+    stubGeometry(scroller, 1000, 400);
+    stubViewport(scroller, 400);
+    userWheelUp(scroller, 100);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load these messages");
+    expect(alert).toHaveTextContent("database is locked");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(onFillHistoryGap).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  // Regression ("jumps when scrolling up"): replaying the offset captured when
+  // a history load started snapped a reader who kept scrolling back down once
+  // the page landed. The hook must leave the offset alone.
+  it("does not snap back to where a history load started after the page lands", async () => {
     let resolveLoad: () => void = () => {};
     const onLoadOlder = vi.fn(
       () =>
@@ -741,97 +814,42 @@ describe("AgentSession auto-scroll", () => {
           resolveLoad = resolve;
         }),
     );
-
-    const { container } = render(
-      <AgentSession
-        agentType="session"
-        blocks={[makeBlock("1", "Hello")]}
-        status="agent"
-        onSend={vi.fn()}
-        onStop={vi.fn()}
-        hasMore
-        onLoadOlder={onLoadOlder}
-      />,
+    const baseProps = {
+      agentType: "session" as const,
+      status: "agent" as const,
+      onSend: vi.fn(),
+      onStop: vi.fn(),
+      onFillHistoryGap: onLoadOlder,
+    };
+    const { rerender } = render(
+      <AgentSession {...baseProps} blocks={[makeBlock("msg-1", "Old")]} historyGaps={OPEN_TOP} />,
     );
-
     const scroller = getScroller();
-    stubGeometry(scroller, 1000, 400);
-    userWheelUp(scroller, 100);
-    expect(container.querySelector(".animate-spin")).not.toBeInTheDocument();
-
-    fireStartReached();
-    await waitFor(() => {
-      expect(container.querySelector(".animate-spin")).toBeInTheDocument();
-    });
+    // Reading 80px from the top of a 600px-tall list; the wheel disengages stick.
+    stubGeometry(scroller, 600, 200);
+    stubViewport(scroller, 200);
+    userWheelUp(scroller, 80);
+    await waitFor(() => expect(onLoadOlder).toHaveBeenCalledTimes(1));
+    // The reader keeps scrolling while the page loads.
+    userWheelUp(scroller, 20);
 
     act(() => resolveLoad());
-    await waitFor(() => {
-      expect(container.querySelector(".animate-spin")).not.toBeInTheDocument();
-    });
-  });
-
-  it("shows a toast when loading older history fails", async () => {
-    render(
+    stubGeometry(scroller, 1000, 200);
+    rerender(
       <AgentSession
-        agentType="session"
-        blocks={[makeBlock("1", "Hello")]}
-        status="agent"
-        onSend={vi.fn()}
-        onStop={vi.fn()}
-        hasMore
-        onLoadOlder={vi.fn(async () => {
-          throw new Error("boom");
-        })}
+        {...baseProps}
+        blocks={[makeBlock("0a", ""), makeBlock("0b", ""), makeBlock("msg-1", "Old")]}
+        historyGaps={[]}
       />,
     );
-
-    const scroller = getScroller();
-    stubGeometry(scroller, 1000, 400);
-    userWheelUp(scroller, 100);
-    fireStartReached();
-
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to load older messages"));
-  });
-
-  // Prepend anchoring starts with Virtuoso's `firstItemIndex`, but the first
-  // pass only knows estimated item heights. Once the prepended rows measure,
-  // the hook compensates by the actual scrollHeight delta so the previously
-  // visible content stays anchored instead of jumping upward into the newly
-  // loaded history.
-  it("compensates scrollTop by the measured height delta after older messages are prepended", async () => {
-    // Older blocks land at the front. The hook leaves scrollTop alone until
-    // Virtuoso reports the measured total height, then preserves the previous
-    // visual anchor by adding the measured scrollHeight delta (200 → 1000 over
-    // a viewport of 200, so 80 + 400).
-    const scroller = loadOlderHistoryPage();
-    await waitFor(() => expect(scroller.scrollTop).toBe(480));
-  });
-
-  // iOS regression (remote SPA on Safari): momentum scrolling keeps moving
-  // the viewport after the history request captures its anchor, and Virtuoso
-  // itself defers upward-resize compensation into a CSS deviation until the
-  // scroll settles. Replaying the stale absolute anchor snapped the view back
-  // *down* while the user was scrolling up. On iOS the hook must leave
-  // scrollTop alone and let Virtuoso's `firstItemIndex` anchoring own the
-  // prepend.
-  it("does not rewrite scrollTop after older messages are prepended on iOS", async () => {
-    Object.defineProperty(navigator, "userAgent", {
-      configurable: true,
-      value: IPHONE_USER_AGENT,
+    fireTotalHeightChange(1000);
+    await act(async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
     });
-    try {
-      const scroller = loadOlderHistoryPage();
-      // Flush the scheduled restore frames (the hook schedules 3 rAF passes
-      // plus a settle timeout) — none of them may touch scrollTop on iOS.
-      await act(async () => {
-        for (let i = 0; i < 4; i += 1) {
-          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        }
-      });
-      expect(scroller.scrollTop).toBe(80);
-    } finally {
-      Reflect.deleteProperty(navigator, "userAgent");
-    }
+
+    expect(scroller.scrollTop).toBe(20);
   });
 
   // Conversation switch: the same `AgentSession` instance is reused when the
@@ -861,7 +879,7 @@ describe("AgentSession auto-scroll", () => {
     rerender(<AgentSession {...baseProps} wsSessionId="B" blocks={[makeBlock("b1", "Second")]} />);
 
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
-    expect(scroller.scrollTop).toBe(800);
+    expect(scroller.scrollTop).toBe(400);
   });
 
   // Regression: switching to a shorter conversation triggered raw `scroll`
@@ -892,9 +910,9 @@ describe("AgentSession auto-scroll", () => {
     expect(getAutoScrollButton()).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("collapses concurrent intersection fires while a load is in flight", async () => {
+  it("runs one gap fill at a time however often the reader scrolls", async () => {
     let resolveLoad: () => void = () => {};
-    const onLoadOlder = vi.fn(
+    const onFillHistoryGap = vi.fn(
       () =>
         new Promise<void>((resolve) => {
           resolveLoad = resolve;
@@ -904,23 +922,27 @@ describe("AgentSession auto-scroll", () => {
     render(
       <AgentSession
         agentType="session"
-        blocks={[makeBlock("1", "Hello")]}
+        blocks={GAP_BLOCKS}
         status="agent"
         onSend={vi.fn()}
         onStop={vi.fn()}
-        hasMore
-        onLoadOlder={onLoadOlder}
+        historyGaps={GAPS}
+        onFillHistoryGap={onFillHistoryGap}
       />,
     );
 
     const scroller = getScroller();
     stubGeometry(scroller, 1000, 400);
+    stubViewport(scroller, 400);
     userWheelUp(scroller, 100);
-    fireStartReached();
-    fireStartReached();
-    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onFillHistoryGap).toHaveBeenCalledTimes(1));
+    userWheelUp(scroller, 80);
+    userWheelUp(scroller, 60);
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(onFillHistoryGap).toHaveBeenCalledTimes(1);
 
     act(() => resolveLoad());
-    await waitFor(() => expect(onLoadOlder).toHaveBeenCalledTimes(1));
   });
 });

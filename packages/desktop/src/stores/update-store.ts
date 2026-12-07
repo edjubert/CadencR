@@ -1,89 +1,105 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { create } from "zustand";
-import { desktopBridge, type UpdateEvent } from "@/lib/desktop-bridge";
-import { apiErrorMessage } from "@/lib/api-errors";
+import { desktopBridge } from "@/lib/desktop-bridge";
+import { toastError } from "@/lib/api-errors";
+import { INITIAL_UPDATE_SNAPSHOT, type UpdateSnapshot } from "@/shared/update-state";
+import { useSessionStatusStore } from "@/stores/session-status-store";
+import { countWorkingSessions, isLiveStatusKnown } from "@/stores/session-status-selectors";
 
-export type UpdateStatus =
-  | "idle"
-  | "checking"
-  | "available"
-  | "downloading"
-  | "downloaded"
-  | "up-to-date"
-  | "error";
-
-interface UpdateState {
-  status: UpdateStatus;
-  version: string | null;
-  /** Markdown body fetched from the GitHub release, or `null` if not yet/never available. */
-  changelogMarkdown: string | null;
-  /** True while the main process is fetching the changelog for `version` from GitHub. */
-  changelogLoading: boolean;
-  /** Download percent, 0–100. */
-  progress: number;
-  error: string | null;
+/**
+ * The renderer's mirror of the main process's update state. Its updater
+ * fields — the wish to install once agents finish included — change only
+ * through `receive`, with a snapshot the main process published
+ * (`useAutoUpdateBridge`) or returned from a request.
+ */
+interface UpdateState extends UpdateSnapshot {
+  /** A request to set or clear the install-when-agents-finish wish is in flight. */
+  installWishPending: boolean;
+  /** Starts a check. Rejects when the main process could not be asked. */
   checkForUpdates: () => Promise<void>;
   installUpdate: () => Promise<void>;
-  applyEvent: (event: UpdateEvent) => void;
+  /** Ask the main process to install once no agent is working (at once if none is). */
+  scheduleInstallWhenAgentsFinish: () => Promise<void>;
+  cancelInstallWhenAgentsFinish: () => Promise<void>;
+  /** Adopt a main-process snapshot unless a newer one is already held. */
+  receive: (snapshot: UpdateSnapshot) => void;
 }
 
-export const useUpdateStore = create<UpdateState>((set) => ({
-  status: "idle",
-  version: null,
-  changelogMarkdown: null,
-  changelogLoading: false,
-  progress: 0,
-  error: null,
-  checkForUpdates: async () => {
-    set({ status: "checking", error: null });
+export const useUpdateStore = create<UpdateState>((set, get) => {
+  const requestInstallWish = async (pending: boolean): Promise<void> => {
+    set({ installWishPending: true });
     try {
-      await desktopBridge.checkForUpdates();
+      get().receive(await desktopBridge.setInstallWhenAgentsFinish(pending));
     } catch (err) {
-      set({ status: "error", error: apiErrorMessage(err, String(err)) });
+      toastError(
+        err,
+        pending
+          ? translateUi("updates.scheduleError", "Could not schedule the update.")
+          : translateUi("updates.cancelError", "Could not cancel the update."),
+      );
+    } finally {
+      set({ installWishPending: false });
     }
-  },
-  installUpdate: async () => {
-    try {
-      await desktopBridge.installUpdate();
-    } catch (err) {
-      set({ status: "error", error: apiErrorMessage(err, String(err)) });
-    }
-  },
-  applyEvent: (event) => {
-    switch (event.kind) {
-      case "checking":
-        set({ status: "checking", error: null });
-        return;
-      case "available":
-        set({
-          status: "downloading",
-          version: event.version,
-          changelogMarkdown: null,
-          changelogLoading: true,
-          progress: 0,
-          error: null,
-        });
-        return;
-      case "changelog":
-        // Ignore stale changelogs that arrive after the user moved on to a
-        // different update cycle.
-        set((prev) =>
-          prev.version === event.version
-            ? { changelogMarkdown: event.markdown, changelogLoading: false }
-            : prev,
-        );
-        return;
-      case "not-available":
-        set({ status: "up-to-date", version: event.version, error: null });
-        return;
-      case "download-progress":
-        set({ status: "downloading", progress: event.percent, error: null });
-        return;
-      case "downloaded":
-        set({ status: "downloaded", version: event.version, progress: 100, error: null });
-        return;
-      case "error":
-        set({ status: "error", error: event.message });
-        return;
-    }
-  },
-}));
+  };
+  return {
+    ...INITIAL_UPDATE_SNAPSHOT,
+    installWishPending: false,
+    checkForUpdates: async () => {
+      get().receive(await desktopBridge.checkForUpdates());
+    },
+    installUpdate: async () => {
+      try {
+        // The main process settles a pending install wish as the install starts.
+        await desktopBridge.installUpdate();
+      } catch (err) {
+        // The main process also records an install failure in the update state.
+        toastError(err, translateUi("updates.installError", "Could not install the update."));
+      }
+    },
+    scheduleInstallWhenAgentsFinish: () => requestInstallWish(true),
+    cancelInstallWhenAgentsFinish: () => requestInstallWish(false),
+    receive: (snapshot) => {
+      // Pushes and the mount-time read can cross: never step back to an older state.
+      if (snapshot.revision <= get().revision) return;
+      set(snapshot);
+    },
+  };
+});
+
+let installing = false;
+
+/** The wish holds, the update is ready, and the live status shows no agent working. */
+function agentsFinished(): boolean {
+  const update = useUpdateStore.getState();
+  if (!update.installWhenAgentsFinish || update.status !== "downloaded") return false;
+  const status = useSessionStatusStore.getState();
+  // After a reload, or while the status socket is down, "no agent working" is unknown.
+  return isLiveStatusKnown(status) && countWorkingSessions(status.bySession) === 0;
+}
+
+function installIfAgentsFinished(): void {
+  if (installing || !agentsFinished()) return;
+  installing = true;
+  void useUpdateStore
+    .getState()
+    .installUpdate()
+    .finally(() => {
+      installing = false;
+    });
+}
+
+/**
+ * Starts the install the main process is waiting for once the last agent
+ * finishes, including after a renderer reload. Plain store subscriptions, not
+ * a React hook: a root-level component subscribed to every status change
+ * would re-render the whole app shell. Returns the unsubscribe.
+ */
+export function followInstallWhenAgentsFinish(): () => void {
+  const stopUpdates = useUpdateStore.subscribe(installIfAgentsFinished);
+  const stopStatus = useSessionStatusStore.subscribe(installIfAgentsFinished);
+  installIfAgentsFinished();
+  return () => {
+    stopUpdates();
+    stopStatus();
+  };
+}

@@ -1,4 +1,6 @@
-import { ChevronDownIcon, Loader2Icon, ZapIcon } from "lucide-react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import { FastModeSegment } from "./ModelFastMode";
+import { ChevronDownIcon, Loader2Icon } from "lucide-react";
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { ProviderIcon } from "@/lib/provider-icons";
 import { resolveProviderModelAlias } from "@/lib/provider-model-aliases";
@@ -9,32 +11,41 @@ import {
   type RuntimeModelPickerProvider,
 } from "@/components/RuntimeModelPicker";
 import { SlidingText } from "@/components/SlidingText";
-import { ThinkingEffortBars } from "@/components/ThinkingEffortBars";
-import {
-  nextThinkingEffort,
-  thinkingEffortLabel,
-  type ThinkingEffortLevel,
-} from "@/shared/thinking-effort";
+import { useShortcutKeys } from "@/hooks/useShortcutLabel";
+import { nextThinkingEffort, type ThinkingEffortLevel } from "@/shared/thinking-effort";
+import type { RuntimeSelection } from "@/shared/models";
 import { ShortcutTooltip } from "../ShortcutTooltip";
-import type { ModelSelectionStatus } from "./useAgentSessionModelState";
+import { MODEL_SEGMENT, ThinkingEffortSegment } from "./ThinkingEffortSegment";
 
 export type Model = RuntimeModelPickerModel;
 export type Provider = RuntimeModelPickerProvider;
 
 const MODEL_GROUP =
   "inline-flex h-8 items-stretch rounded-md border border-[var(--chip-violet-fg)]/15 bg-[var(--chip-violet-bg)]/12 text-[11px] font-medium text-[var(--chip-violet-soft)] shadow-sm";
-const MODEL_SEGMENT = "inline-flex h-full items-center gap-1.5 px-2.5 transition-colors";
+// Inside the composer card the model control is a run of plain instruments:
+// neutral ink, no border, wash or tint — the provider's icon is the only
+// color, so the row reads as one calm strip (DESIGN.md › Composer).
+const MODEL_INSTRUMENT_GROUP = "inline-flex min-w-0 items-center gap-0.5";
 
-// Rem CQ so the label tracks text scale (same idea as GitTabToggle).
-const COMPACT_LABELS = "@max-[40rem]:hidden";
+function modelLabelFor(
+  selection: RuntimeSelection,
+  pickerProviders: RuntimeModelPickerProvider[],
+): string {
+  const models =
+    pickerProviders.find((provider) => provider.id === selection.providerId)?.models ?? [];
+  const resolvedId = resolveProviderModelAlias(selection.providerId, selection.modelId, models);
+  return models.find((model) => model.id === resolvedId)?.label ?? selection.modelId;
+}
 
 interface ModelMetaChipProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  currentProviderId?: string;
-  currentModelId?: string;
-  currentModelLabel: string;
-  modelSelectionStatus?: ModelSelectionStatus;
+  /**
+   * The confirmed runtime pair, or `null` while it is unknown. A single object
+   * so the icon and the label cannot disagree — they now derive from the same
+   * source rather than from two independently-updated props.
+   */
+  selection: RuntimeSelection | null;
   pickerProviders: RuntimeModelPickerProvider[];
   canChangeProvider: boolean;
   onProviderChange?: (providerId: string) => void;
@@ -47,15 +58,14 @@ interface ModelMetaChipProps {
   isFastModePending?: boolean;
   onFastModeChange?: (enabled: boolean) => void;
   onModelSelected?: () => void;
+  /** `instrument`: borderless, for the composer card's instrument row. */
+  variant?: "chip" | "instrument";
 }
 
 export function ModelMetaChip({
   open,
   onOpenChange,
-  currentProviderId,
-  currentModelId,
-  currentModelLabel,
-  modelSelectionStatus = "ready",
+  selection,
   pickerProviders,
   canChangeProvider,
   onProviderChange,
@@ -68,14 +78,17 @@ export function ModelMetaChip({
   isFastModePending = false,
   onFastModeChange,
   onModelSelected,
+  variant = "chip",
 }: ModelMetaChipProps): ReactNode {
-  const isModelLoading = modelSelectionStatus !== "ready";
-  const isPickerDisabled = modelSelectionStatus === "catalog-loading";
+  const { t } = useUiTranslation();
   const selectedThinkingEffort =
     currentThinkingEffort && supportedThinkingEfforts.includes(currentThinkingEffort)
       ? currentThinkingEffort
       : undefined;
   const displayedThinkingEffort = selectedThinkingEffort ?? supportedThinkingEfforts[0];
+  const modelPickerKeys = useShortcutKeys("agent-model-picker");
+  const isLoading = selection === null;
+  const modelLabel = selection ? modelLabelFor(selection, pickerProviders) : "";
 
   const handleThinkingEffortCycle = (): void => {
     if (!supportedThinkingEfforts.length || !onThinkingEffortChange) return;
@@ -83,44 +96,43 @@ export function ModelMetaChip({
   };
 
   return (
-    <div className={MODEL_GROUP}>
+    <div className={variant === "instrument" ? MODEL_INSTRUMENT_GROUP : MODEL_GROUP}>
       {onModelChange ? (
-        <ShortcutTooltip label="Open model picker" keys={["cmd", "P"]} disabled={open}>
+        <ShortcutTooltip
+          label={t("conversation.stream.modelMetaChip.openModelPicker", "Open model picker")}
+          keys={modelPickerKeys}
+          disabled={open}
+        >
           <RuntimeModelPicker
             open={open}
             onOpenChange={onOpenChange}
             providers={pickerProviders}
-            selectedProviderId={currentProviderId}
-            selectedModelId={currentModelId}
+            selectedProviderId={selection?.providerId}
+            selectedModelId={selection?.modelId}
             resolveSelectedModelId={resolveProviderModelAlias}
             onAfterSelectClose={onModelSelected}
             onSelect={(providerId, modelId) => {
-              if (canChangeProvider && onProviderChange && providerId !== currentProviderId) {
+              if (canChangeProvider && onProviderChange && providerId !== selection?.providerId) {
                 onProviderChange(providerId);
               }
               onModelChange(providerId, modelId);
             }}
             trigger={
               <ModelButton
-                currentProviderId={currentProviderId}
-                currentModelLabel={currentModelLabel}
-                isModelLoading={isModelLoading}
-                disabled={isPickerDisabled}
+                providerId={selection?.providerId}
+                modelLabel={modelLabel}
+                isLoading={isLoading}
+                instrument={variant === "instrument"}
               />
             }
           />
         </ShortcutTooltip>
       ) : (
-        <ShortcutTooltip label={`Model: ${currentModelLabel}`}>
-          <div className={cn(MODEL_SEGMENT, "min-w-0 rounded-md")} aria-busy={isModelLoading}>
-            <ModelIcon
-              providerId={currentProviderId}
-              label={currentModelLabel}
-              loading={isModelLoading}
-            />
-            <SlidingText text={currentModelLabel} className="max-w-[160px]" />
-          </div>
-        </ShortcutTooltip>
+        <ReadOnlyModelChip
+          providerId={selection?.providerId}
+          label={modelLabel}
+          isLoading={isLoading}
+        />
       )}
 
       {supportedThinkingEfforts.length > 0 && onThinkingEffortChange && displayedThinkingEffort && (
@@ -129,7 +141,9 @@ export function ModelMetaChip({
           selectedThinkingEffort={selectedThinkingEffort}
           supportedThinkingEfforts={supportedThinkingEfforts}
           onCycle={handleThinkingEffortCycle}
+          onChange={onThinkingEffortChange}
           trailingSegment={supportsFastMode && !!onFastModeChange}
+          instrument={variant === "instrument"}
         />
       )}
       {supportsFastMode && onFastModeChange && (
@@ -137,42 +151,81 @@ export function ModelMetaChip({
           enabled={fastMode}
           pending={isFastModePending}
           onToggle={() => onFastModeChange(!fastMode)}
+          instrument={variant === "instrument"}
         />
       )}
     </div>
   );
 }
 
+function ReadOnlyModelChip({
+  providerId,
+  label: modelLabel,
+  isLoading,
+}: {
+  providerId?: string;
+  label: string;
+  isLoading: boolean;
+}) {
+  const { t } = useUiTranslation();
+  return (
+    <ShortcutTooltip
+      label={t("conversation.stream.modelMetaChip.selectedModel", "Model: {{modelLabel}}", {
+        modelLabel,
+      })}
+    >
+      <div
+        className={cn(MODEL_SEGMENT, "min-w-0 rounded-md")}
+        aria-busy={isLoading}
+        aria-label={
+          isLoading
+            ? t("conversation.stream.modelMetaChip.loadingCatalog", "Loading model catalog")
+            : undefined
+        }
+      >
+        <ModelIcon providerId={providerId} label={modelLabel} loading={isLoading} />
+        <SlidingText text={modelLabel} className="max-w-[160px]" />
+      </div>
+    </ShortcutTooltip>
+  );
+}
+
 interface ModelButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  currentProviderId?: string;
-  currentModelLabel: string;
-  isModelLoading?: boolean;
+  providerId?: string;
+  modelLabel: string;
+  isLoading?: boolean;
+  instrument?: boolean;
 }
 
 const ModelButton = forwardRef<HTMLButtonElement, ModelButtonProps>(function ModelButton(
-  { currentProviderId, currentModelLabel, isModelLoading, className, ...buttonProps },
+  { providerId, modelLabel, isLoading, instrument = false, className, ...buttonProps },
   ref,
 ): ReactNode {
+  const { t } = useUiTranslation();
   return (
     <button
       {...buttonProps}
       ref={ref}
       type="button"
-      aria-label={isModelLoading ? "Loading model" : undefined}
-      aria-busy={isModelLoading}
+      aria-label={
+        isLoading
+          ? t("conversation.stream.modelMetaChip.loadingCatalog", "Loading model catalog")
+          : undefined
+      }
+      disabled={isLoading}
       className={cn(
-        MODEL_SEGMENT,
-        "min-w-0 rounded-l-md hover:bg-[var(--chip-violet-bg)]/16 disabled:cursor-wait disabled:opacity-80",
+        instrument
+          ? "composer-instrument min-w-0 gap-1.5 text-foreground disabled:cursor-wait"
+          : cn(MODEL_SEGMENT, "min-w-0 rounded-l-md hover:bg-[var(--chip-violet-bg)]/16"),
+        "disabled:cursor-wait disabled:opacity-80",
         className,
       )}
     >
-      <ModelIcon
-        providerId={currentProviderId}
-        label={currentModelLabel}
-        loading={isModelLoading}
-      />
-      <SlidingText text={currentModelLabel} className="max-w-[160px]" />
-      {!isModelLoading && <ChevronDownIcon className="size-3 shrink-0" />}
+      <ModelIcon providerId={providerId} label={modelLabel} loading={isLoading} />
+      <SlidingText text={modelLabel} className="max-w-[160px]" />
+      {!isLoading && (
+        <ChevronDownIcon className={cn("size-3 shrink-0", instrument && "opacity-50")} />
+      )}
     </button>
   );
 });
@@ -190,103 +243,5 @@ function ModelIcon({
     <Loader2Icon className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
   ) : (
     <ProviderIcon providerId={providerId} alt={label} className="size-3.5 rounded-sm shrink-0" />
-  );
-}
-
-interface ThinkingEffortSegmentProps {
-  displayedThinkingEffort: ThinkingEffortLevel;
-  selectedThinkingEffort?: ThinkingEffortLevel;
-  supportedThinkingEfforts: ThinkingEffortLevel[];
-  onCycle: () => void;
-  trailingSegment: boolean;
-}
-
-function ThinkingEffortSegment({
-  displayedThinkingEffort,
-  selectedThinkingEffort,
-  supportedThinkingEfforts,
-  onCycle,
-  trailingSegment,
-}: ThinkingEffortSegmentProps): ReactNode {
-  return (
-    <>
-      <div className="w-px bg-[var(--chip-violet-soft)]/15" aria-hidden="true" />
-      <ShortcutTooltip
-        label={`Thinking effort: ${thinkingEffortLabel(displayedThinkingEffort)}`}
-        keys={["cmd", "T"]}
-      >
-        <button
-          type="button"
-          onClick={onCycle}
-          className={cn(
-            MODEL_SEGMENT,
-            "px-2 text-[var(--chip-violet-soft)] hover:bg-[var(--chip-violet-bg)]/10",
-            !trailingSegment && "rounded-r-md",
-          )}
-          aria-label="Cycle thinking effort"
-        >
-          <ThinkingEffortBars
-            levels={supportedThinkingEfforts}
-            value={selectedThinkingEffort}
-            compact
-          />
-        </button>
-      </ShortcutTooltip>
-    </>
-  );
-}
-
-function FastModeSegment({
-  enabled,
-  pending,
-  onToggle,
-}: {
-  enabled: boolean;
-  pending: boolean;
-  onToggle: () => void;
-}): ReactNode {
-  const stateLabel = enabled ? "On" : "Off";
-  return (
-    <>
-      <div className="w-px bg-[var(--chip-violet-soft)]/15" aria-hidden="true" />
-      <ShortcutTooltip label={`Fast mode: ${stateLabel}`}>
-        <button
-          type="button"
-          onClick={onToggle}
-          disabled={pending}
-          aria-label={`Turn fast mode ${enabled ? "off" : "on"}`}
-          aria-pressed={enabled}
-          aria-busy={pending}
-          data-state={enabled ? "on" : "off"}
-          className={cn(
-            MODEL_SEGMENT,
-            // Model chip stays on --chip-violet-* (DESIGN.md). Never theme
-            // --primary here — on Frost that paints cyan/blue into a violet
-            // control. ON is a charged violet cell: dense fill, bright soft
-            // ink, inset hairline + outer glow so it reads as lit, not tinted.
-            "rounded-r-md px-2 disabled:cursor-wait",
-            enabled
-              ? "bg-[var(--chip-violet-bg)]/70 font-semibold text-[var(--chip-violet-soft)] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--chip-violet-soft)_65%,transparent),0_0_22px_-1px_color-mix(in_oklch,var(--chip-violet-bg)_75%,transparent)] hover:bg-[var(--chip-violet-bg)]/80"
-              : "text-[var(--chip-violet-soft)]/35 hover:bg-[var(--chip-violet-bg)]/10 hover:text-[var(--chip-violet-soft)]/70",
-          )}
-        >
-          {pending ? (
-            <Loader2Icon className="size-3 animate-spin" aria-hidden="true" />
-          ) : (
-            <ZapIcon
-              className={cn(
-                "size-3 shrink-0 transition-[filter,color] duration-150",
-                enabled &&
-                  "fill-current text-[var(--chip-violet-soft)] drop-shadow-[0_0_6px_color-mix(in_oklch,var(--chip-violet-soft)_85%,transparent)]",
-              )}
-              aria-hidden="true"
-            />
-          )}
-          <span aria-hidden="true" className={cn(COMPACT_LABELS, enabled && "tracking-wide")}>
-            Fast
-          </span>
-        </button>
-      </ShortcutTooltip>
-    </>
   );
 }

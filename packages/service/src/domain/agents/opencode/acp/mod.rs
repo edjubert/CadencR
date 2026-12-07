@@ -7,6 +7,7 @@
 
 mod adapter;
 mod adapter_normalize;
+mod browser_trust;
 mod events_subagent_synthesis;
 mod events_tool_call_question;
 mod instructions;
@@ -15,6 +16,9 @@ mod permission_reply;
 pub(in crate::domain::agents) mod port;
 mod prompt_usage;
 mod question_sidecar;
+mod resolved_mcp;
+mod session_location;
+mod task_completion;
 mod tool_result_flatten;
 // Workarounds for ACP-wire limitations in upstream OpenCode. Anything
 // that talks to the embedded HTTP backend on `--port` to make up for an
@@ -22,15 +26,20 @@ mod tool_result_flatten;
 // removal criteria. Distinct from the removed legacy OpenCode long-lived transport;
 // do not remove this workaround directory just because the old transport is gone.
 mod upstream_workaround;
+/// OpenCode 2.x: stdio-only ACP and its translated extensions.
+mod v2;
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
 
+use opencode_sdk_rs::OpenCodeGeneration;
 use serde_json::Value;
 
 use crate::domain::agents::acp::runtime::{spawn_acp_runtime_session, AcpRuntimeSpawnArgs};
-use crate::domain::agents::acp::{AcpClient, AcpClientInfo, AcpSpawnOptions};
+use crate::domain::agents::acp::{
+    AcpClient, AcpClientInfo, AcpProcessTreePolicy, AcpSpawnOptions, AcpStderrPolicy,
+};
 use crate::domain::agents::adapter::{AgentRuntimeSession, RuntimeError, RuntimeSpawnConfig};
 
 use self::adapter::OpenCodeAcpAdapter;
@@ -57,8 +66,9 @@ pub(in crate::domain::agents::opencode) fn acp_command(
     binary: &Path,
     cwd: &OsStr,
     port: u16,
+    session: Option<&cli_discovery::ChildSession>,
 ) -> tokio::process::Command {
-    cli_discovery::login_shell_exec_command(
+    cli_discovery::login_shell_session_command(
         binary.as_os_str(),
         [
             OsString::from("acp"),
@@ -69,16 +79,38 @@ pub(in crate::domain::agents::opencode) fn acp_command(
             OsString::from("--port"),
             OsString::from(port.to_string()),
         ],
+        session,
     )
 }
 
+/// A short-lived `opencode acp` for a probe that only needs ACP (no HTTP side
+/// channel), for either CLI line.
+pub(in crate::domain::agents::opencode) async fn spawn_acp_probe(
+    cwd: &OsStr,
+) -> Result<AcpClient, RuntimeError> {
+    let installation = opencode_sdk_rs::resolve_installation().await?;
+    if installation.generation == OpenCodeGeneration::V1 {
+        return spawn_headless_acp(cwd).await.map(|(client, _)| client);
+    }
+    AcpClient::spawn(
+        AcpSpawnOptions::builder()
+            .command(v2::acp_command(&installation.path, Path::new(cwd), None))
+            .client_info(AcpClientInfo::default())
+            .build(),
+    )
+    .await
+    .map_err(|error| RuntimeError::new(error.to_string()))
+}
+
+/// A short-lived 1.x `opencode acp` whose HTTP backend listens on the
+/// returned port.
 pub(in crate::domain::agents::opencode) async fn spawn_headless_acp(
     cwd: &OsStr,
 ) -> Result<(AcpClient, u16), RuntimeError> {
     let port_reservation = reserve_local_port()?;
     let port = port_reservation.port();
     let binary = opencode_sdk_rs::process::resolve_binary().await?;
-    let mut command = acp_command(&binary, cwd, port);
+    let mut command = acp_command(&binary, cwd, port, None);
     command.env("OPENCODE_ENABLE_QUESTION_TOOL", "0");
 
     let client = AcpClient::spawn(
@@ -97,13 +129,30 @@ pub(in crate::domain::agents::opencode) async fn spawn_headless_acp(
 /// supported OpenCode transport.
 pub(super) async fn spawn_acp_session(
     content: Value,
+    config: RuntimeSpawnConfig,
+) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
+    let installation = opencode_sdk_rs::resolve_installation().await?;
+    match installation.generation {
+        OpenCodeGeneration::V1 => spawn_v1_session(installation.path, content, config).await,
+        OpenCodeGeneration::V2 => v2::spawn_session(installation.path, content, config).await,
+    }
+}
+
+async fn spawn_v1_session(
+    binary: std::path::PathBuf,
+    content: Value,
     mut config: RuntimeSpawnConfig,
 ) -> Result<Box<dyn AgentRuntimeSession>, RuntimeError> {
-    let binary = opencode_sdk_rs::process::resolve_binary().await?;
     let reserved_question_port = reserve_local_port()?;
     let question_port = reserved_question_port.port();
-    let instructions_dir = apply_instruction_config(&mut config)?;
-    let mut command = acp_command(&binary, config.cwd.as_os_str(), question_port);
+    let instructions_dir = apply_instruction_config(&mut config, false)?;
+    let child_session = crate::domain::agents::process_sessions::for_runtime(&config);
+    let mut command = acp_command(
+        &binary,
+        config.cwd.as_os_str(),
+        question_port,
+        child_session.as_ref(),
+    );
     // Opt into OpenCode's interactive `question` tool. Disabled by default
     // in ACP mode (PR opencode#11379) because some clients can't render
     // multi-option prompts. Cadencr DOES — we route the tool_call through
@@ -141,12 +190,16 @@ pub(super) async fn spawn_acp_session(
     ));
     spawn_acp_runtime_session(AcpRuntimeSpawnArgs {
         command,
+        child_session,
         spawn_guard: Some(Box::new(reserved_question_port)),
         client_info: AcpClientInfo::default(),
+        stderr_policy: AcpStderrPolicy::Log,
+        process_tree_policy: AcpProcessTreePolicy::Inherit,
         config,
         initial_content: content,
         context_window,
         hooks,
+        wire_transform: None,
     })
     .await
 }

@@ -12,7 +12,14 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from "electron";
-import { getRuntimeConfig } from "./runtime-config";
+import { supportedLocale } from "../../src/lib/i18n/languages";
+import { changeUiLanguage, translateUi } from "../../src/shared/ui-i18n";
+import { APP_ZOOM_CHANNELS, ZOOM_FACTOR_MAX, ZOOM_FACTOR_MIN } from "../../src/shared/zoom-level";
+import { appZoom } from "./app-zoom";
+import { requiredNumber } from "./browser-arg-validation";
+import { getRendererRuntimeConfig } from "./runtime-config";
+import { isMainRendererFrame, type RendererTarget } from "./renderer-trust";
+import { rendererLoadTarget } from "./renderer-window-security";
 import {
   notificationPermission,
   sendNotification,
@@ -20,26 +27,34 @@ import {
   type NotifyOptions,
 } from "./notifications";
 import { sendToWindow } from "./safe-send";
-import { appendRendererErrorLog } from "./renderer-error-log";
+import { registerRendererDiagnosticsIpc } from "./renderer-diagnostics-ipc";
 import { setLinkHoverContext, suppressNextNativeContextMenu } from "./context-menu";
 import { assertOpenableLocalFile } from "./openable-local-file";
+import {
+  applyTrafficLights,
+  parseTrafficLightsCenter,
+  setTrafficLightsCenter,
+} from "./traffic-lights";
 
 const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_FILE_HANDLES = 128;
-const MAX_RENDERER_ERROR_LOGS_PER_RUN = 100;
 const fileHandles = new Map<string, string>();
-let rendererErrorLogCount = 0;
 
 export interface IpcOptions {
   getMainWindow: () => BrowserWindow | null;
-  confirmClose: () => void;
-  requestQuit: () => void;
 }
 
-export function registerIpc({ getMainWindow, confirmClose, requestQuit }: IpcOptions): void {
+export function registerIpc({ getMainWindow }: IpcOptions): void {
+  ipcMain.handle("app:set-interface-language", async (event, language: unknown) => {
+    assertTrustedSender(event, getMainWindow);
+    const locale = supportedLocale(language);
+    if (!locale) throw new Error("Unsupported interface language");
+    await changeUiLanguage(locale);
+  });
   ipcMain.handle("runtime-config", (event) => {
     assertTrustedSender(event, getMainWindow);
-    return getRuntimeConfig();
+    const config = getRendererRuntimeConfig();
+    return { ...config, preferredLanguages: app.getPreferredSystemLanguages() };
   });
   ipcMain.handle("fs:register-file-paths", (event, rawPaths: unknown) => {
     assertTrustedSender(event, getMainWindow);
@@ -94,32 +109,51 @@ export function registerIpc({ getMainWindow, confirmClose, requestQuit }: IpcOpt
     assertTrustedSender(event, getMainWindow);
     sendTestNotification(requireMainWindow(getMainWindow));
   });
-  ipcMain.handle("app:confirm-close", (event) => {
-    assertTrustedSender(event, getMainWindow);
-    confirmClose();
+  registerWindowControlIpc(getMainWindow);
+  registerRendererDiagnosticsIpc(getMainWindow, (event) =>
+    assertTrustedSender(event, getMainWindow),
+  );
+  // The preload applies the app zoom; main keeps the factor for the next
+  // document (electron/main/app-zoom.ts).
+  ipcMain.on(APP_ZOOM_CHANNELS.current, (event) => {
+    // Synchronous: every sender must get an answer, or its renderer blocks.
+    const trusted = senderRejection(event, getMainWindow) === null;
+    event.returnValue = trusted ? appZoom.current() : null;
   });
-  ipcMain.handle("app:request-quit", (event) => {
+  ipcMain.handle(APP_ZOOM_CHANNELS.set, (event, factor: unknown) => {
     assertTrustedSender(event, getMainWindow);
-    requestQuit();
+    appZoom.remember(parseZoomFactor(factor));
+    applyTrafficLights(requireMainWindow(getMainWindow));
   });
-  ipcMain.handle("app:renderer-error", (event, payload: unknown) => {
+  ipcMain.handle("window:set-traffic-lights-center", (event, center: unknown) => {
     assertTrustedSender(event, getMainWindow);
-    if (rendererErrorLogCount >= MAX_RENDERER_ERROR_LOGS_PER_RUN) return;
-    appendRendererErrorLog(payload, {
-      appVersion: app.getVersion(),
-      logPath: path.join(app.getPath("logs"), "renderer-errors.log"),
-      now: () => new Date(),
-      platform: process.platform,
-    });
-    rendererErrorLogCount += 1;
+    setTrafficLightsCenter(requireMainWindow(getMainWindow), parseTrafficLightsCenter(center));
   });
-  ipcMain.handle("webview:set-zoom", (event, factor: unknown) => {
+  ipcMain.handle("window:is-focused", (event) => {
     assertTrustedSender(event, getMainWindow);
-    requireMainWindow(getMainWindow).webContents.setZoomFactor(parseZoomFactor(factor));
+    return requireMainWindow(getMainWindow).isFocused();
   });
   ipcMain.handle("theme:current", (event) => {
     assertTrustedSender(event, getMainWindow);
     return nativeTheme.shouldUseDarkColors ? "dark" : "light";
+  });
+}
+
+/** App-owned window controls (the Linux frameless window has no native frame). */
+function registerWindowControlIpc(getMainWindow: () => BrowserWindow | null): void {
+  ipcMain.handle("app:window-minimize", (event) => {
+    assertTrustedSender(event, getMainWindow);
+    requireMainWindow(getMainWindow).minimize();
+  });
+  ipcMain.handle("app:window-toggle-maximize", (event) => {
+    assertTrustedSender(event, getMainWindow);
+    const window = requireMainWindow(getMainWindow);
+    if (window.isMaximized()) window.unmaximize();
+    else window.maximize();
+  });
+  ipcMain.handle("app:window-close", (event) => {
+    assertTrustedSender(event, getMainWindow);
+    requireMainWindow(getMainWindow).close();
   });
 }
 
@@ -143,31 +177,30 @@ export function clearRegisteredFilePaths(): void {
   fileHandles.clear();
 }
 
+/** Why the sender is not the main renderer, or null when it is. */
+function senderRejection(
+  event: IpcMainEvent | IpcMainInvokeEvent,
+  getMainWindow: () => BrowserWindow | null,
+  target: RendererTarget = rendererLoadTarget(),
+): string | null {
+  const mainWindow = getMainWindow();
+  if (!mainWindow) return "Main window is not available.";
+  if (event.sender.id !== mainWindow.webContents.id) {
+    return "Rejected IPC call from an untrusted window.";
+  }
+  if (!isMainRendererFrame(event.senderFrame, mainWindow.webContents.mainFrame, target)) {
+    return "Rejected IPC call from an untrusted renderer origin or frame.";
+  }
+  return null;
+}
+
 export function assertTrustedSender(
   event: IpcMainEvent | IpcMainInvokeEvent,
   getMainWindow: () => BrowserWindow | null,
+  target: RendererTarget = rendererLoadTarget(),
 ): void {
-  const mainWindow = requireMainWindow(getMainWindow);
-  if (event.sender.id !== mainWindow.webContents.id) {
-    throw new Error("Rejected IPC call from an untrusted window.");
-  }
-  const senderFrame = event.senderFrame;
-  if (senderFrame === null) return;
-  const senderUrl = senderFrame?.url;
-  if (!senderUrl || !isTrustedRendererUrl(senderUrl)) {
-    throw new Error("Rejected IPC call from an untrusted renderer origin.");
-  }
-}
-
-export function isTrustedRendererUrl(rawUrl: string): boolean {
-  if (app.isPackaged) return rawUrl.startsWith("file://");
-  try {
-    const parsed = new URL(rawUrl);
-    const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-    return parsed.protocol === "http:" && isLoopback;
-  } catch {
-    return false;
-  }
+  const rejection = senderRejection(event, getMainWindow, target);
+  if (rejection !== null) throw new Error(rejection);
 }
 
 export async function registerFilePaths(
@@ -246,12 +279,14 @@ export async function openExternal(rawUrl: unknown): Promise<void> {
  * `openExternal` (which also backs auto navigation-interception): permits
  * `http:` and loopback so a dev-server URL can be opened in the system
  * browser on demand, and `file:` so agent-emitted links to local documents
- * open in their default app. Still rejects credentials and any other scheme
- * (`javascript:`, `data:`, ...).
+ * open in their default app. Agents often emit a bare absolute path instead
+ * of a `file:` URL; it is resolved against `file:///` because Markdown hrefs
+ * arrive percent-encoded (`crm%20prototype.html`). Still rejects credentials
+ * and any other scheme (`javascript:`, `data:`, ...).
  */
 export async function openExternalLink(rawUrl: unknown): Promise<void> {
   if (typeof rawUrl !== "string") throw new Error("Expected a URL.");
-  const parsed = new URL(rawUrl);
+  const parsed = rawUrl.startsWith("/") ? new URL(rawUrl, "file:///") : new URL(rawUrl);
   if (parsed.protocol === "file:") {
     // A file URL host becomes a UNC host on Windows (`\\server\share`), and
     // merely stat-ing that path dials out over SMB — local files only.
@@ -287,9 +322,11 @@ const ICON_FILE_EXTENSIONS = ["svg", "png", "jpg", "jpeg", "gif", "webp", "avif"
 
 async function pickImageFile(): Promise<string | null> {
   const result = await dialog.showOpenDialog({
-    title: "Choose a project icon",
+    title: translateUi("project.iconField.chooseProjectIcon", "Choose a project icon"),
     properties: ["openFile"],
-    filters: [{ name: "Images", extensions: ICON_FILE_EXTENSIONS }],
+    filters: [
+      { name: translateUi("project.iconField.images", "Images"), extensions: ICON_FILE_EXTENSIONS },
+    ],
   });
   return result.canceled ? null : (result.filePaths[0] ?? null);
 }
@@ -328,11 +365,11 @@ async function saveFileDialog(
 }
 
 export function parseZoomFactor(rawFactor: unknown): number {
-  if (typeof rawFactor !== "number" || !Number.isFinite(rawFactor)) {
-    throw new Error("Expected a numeric zoom factor.");
+  const factor = requiredNumber(rawFactor, "a numeric zoom factor");
+  if (factor < ZOOM_FACTOR_MIN || factor > ZOOM_FACTOR_MAX) {
+    throw new Error(`Zoom factor must be between ${ZOOM_FACTOR_MIN} and ${ZOOM_FACTOR_MAX}.`);
   }
-  if (rawFactor < 0.5 || rawFactor > 2) throw new Error("Zoom factor must be between 0.5 and 2.");
-  return rawFactor;
+  return factor;
 }
 
 export function parseNotifyOptions(rawOpts: unknown): NotifyOptions {

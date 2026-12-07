@@ -2,6 +2,7 @@
 //! and streams the merged stdout/stderr chunks. Used by both
 //! `commit_streaming` and `push_streaming`.
 
+use crate::shared::discard::cleanup;
 use std::path::Path;
 
 use crate::error::AppError;
@@ -42,7 +43,7 @@ pub(super) async fn spawn_pty_git(
             pixel_width: 0,
             pixel_height: 0,
         })
-        .map_err(|e| AppError::GitCommandError(format!("openpty failed: {e}")))?;
+        .map_err(|e| AppError::git_command(format!("openpty failed: {e}")))?;
 
     let mut cmd = CommandBuilder::new("git");
     for a in args {
@@ -67,7 +68,15 @@ pub(super) async fn spawn_pty_git(
     // process::Command` does by default and matches what the user gets
     // running `git` from a normal shell.
     crate::shared::security::inherit_sanitized_pty_env(&mut cmd);
+    if let Some(checkout) = crate::shared::git_cli::linked_checkout_env(cwd)? {
+        for (key, value) in checkout {
+            cmd.env(key, value);
+        }
+    }
     cmd.env("TERM", "xterm-256color");
+    // The renderer is truecolor-capable. Without this, TUIs that probe
+    // COLORTERM quantize their palettes to the 256-color cube.
+    cmd.env("COLORTERM", "truecolor");
     cmd.env("FORCE_COLOR", "1");
     cmd.env("PYTHONUNBUFFERED", "1");
     // `/dev/tty` resolves inside the child to its controlling terminal —
@@ -82,7 +91,7 @@ pub(super) async fn spawn_pty_git(
     let mut child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|e| AppError::GitCommandError(format!("spawn git failed: {e}")))?;
+        .map_err(|e| AppError::git_command(format!("spawn git failed: {e}")))?;
     // Drop the slave in the parent so the master pipe gets EOF the moment
     // the child closes its end (otherwise the read loop would hang on
     // exit).
@@ -91,7 +100,7 @@ pub(super) async fn spawn_pty_git(
     let mut reader = pair
         .master
         .try_clone_reader()
-        .map_err(|e| AppError::GitCommandError(format!("pty reader clone failed: {e}")))?;
+        .map_err(|e| AppError::git_command(format!("pty reader clone failed: {e}")))?;
 
     // Spawn the stdin pump *before* the reader so it's ready by the time
     // the child prints a prompt. `take_writer()` consumes the master's
@@ -102,7 +111,7 @@ pub(super) async fn spawn_pty_git(
         let mut writer = pair
             .master
             .take_writer()
-            .map_err(|e| AppError::GitCommandError(format!("pty writer take failed: {e}")))?;
+            .map_err(|e| AppError::git_command(format!("pty writer take failed: {e}")))?;
         Some(tokio::task::spawn_blocking(move || {
             // Each `recv` returns one user-input chunk (e.g. a passphrase
             // line). We pass it through verbatim — the caller is
@@ -164,18 +173,14 @@ pub(super) async fn spawn_pty_git(
     let wait_result = tokio::task::spawn_blocking(move || child.wait()).await;
     let exit = match wait_result {
         Ok(Ok(status)) => status,
-        Ok(Err(e)) => {
-            return Err(AppError::GitCommandError(format!(
-                "git child wait failed: {e}"
-            )))
-        }
+        Ok(Err(e)) => return Err(AppError::git_command(format!("git child wait failed: {e}"))),
         Err(e) => {
-            return Err(AppError::GitCommandError(format!(
+            return Err(AppError::git_command(format!(
                 "git wait task panicked: {e}"
             )))
         }
     };
-    let _ = read_handle.await;
+    cleanup(read_handle.await, "wait for the PTY reader task");
     // The writer task is on `spawn_blocking` and may be parked in
     // `blocking_recv()` waiting for input the caller will never send (the
     // happy path: child finished without prompting, but the dialog still
@@ -196,7 +201,7 @@ pub(super) async fn spawn_pty_git(
     } else {
         let bytes = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let s = String::from_utf8_lossy(&bytes).into_owned();
-        Err(AppError::GitCommandError(s.trim().to_string()))
+        Err(AppError::git_command(s.trim().to_string()))
     }
 }
 

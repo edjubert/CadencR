@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 import { render, screen } from "@/test-utils";
 import { act, waitFor } from "@testing-library/react";
 import React from "react";
@@ -12,11 +12,15 @@ const mocks = vi.hoisted(() => {
   const mockFocusActiveInput = vi.fn();
   const mockSetFeatureSettingMutateAsync = vi.fn().mockResolvedValue(undefined);
   const mockSetWorkspaceSettingMutateAsync = vi.fn().mockResolvedValue(undefined);
-  const mockSendPrompt = vi.fn();
+  const mockDeliverPrompt = vi.fn();
   const mockToastError = vi.fn();
   const mockListBranches = vi.fn().mockResolvedValue([]);
   const mockCheckoutBranchMutateAsync = vi.fn().mockResolvedValue({ success: true });
+  // What the session store holds: read through selectors, `getState` and
+  // `subscribe` alike (the workspace reads its session entry off the store).
+  const wsStore: { state: Record<string, unknown> } = { state: {} };
   return {
+    wsStore,
     mockUseParams,
     mockUseSearch,
     mockAgentVisible,
@@ -25,12 +29,17 @@ const mocks = vi.hoisted(() => {
     mockFocusActiveInput,
     mockSetFeatureSettingMutateAsync,
     mockSetWorkspaceSettingMutateAsync,
-    mockSendPrompt,
+    mockDeliverPrompt,
     mockToastError,
     mockListBranches,
     mockCheckoutBranchMutateAsync,
   };
 });
+
+vi.mock("@/hooks/useEditorBackend", () => ({
+  useEditorBackend: () => ({ kind: "codemirror", id: "codemirror" }),
+}));
+vi.mock("@/hooks/useOpenEditorFile", () => ({ useOpenEditorFile: () => vi.fn() }));
 
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: (_path: string) => (opts: { component: unknown; validateSearch: unknown }) => ({
@@ -40,7 +49,14 @@ vi.mock("@tanstack/react-router", () => ({
   }),
   useNavigate: () => vi.fn(),
   Navigate: () => null,
-  useRouterState: () => ({ location: { pathname: "/" } }),
+  useRouterState: (options?: {
+    select?: (state: {
+      location: { pathname: string; search?: Record<string, unknown> };
+    }) => unknown;
+  }) => {
+    const state = { location: { pathname: "/" } };
+    return options?.select ? options.select(state) : state;
+  },
   Link: ({ children, to }: { children: unknown; to: string }) => {
     const React = require("react");
     return React.createElement("a", { href: to }, children);
@@ -66,6 +82,15 @@ vi.mock("@/components/feature-layout/FeatureLayoutShell", () => ({
   ),
 }));
 
+// Custom tabs read the plugin-tab list and session status, which this
+// test's `@/api/generated` mock doesn't provide; none is placed here anyway.
+vi.mock("@/components/plugin-tabs/usePluginTabContext", () => ({
+  usePluginTabContext: () => null,
+}));
+vi.mock("@/components/plugin-tabs/usePluginTabDefs", () => ({
+  usePluginTabDefs: () => ({ plugin: {}, replacements: {} }),
+}));
+
 vi.mock("@/components/FeatureTerminalTab", () => ({
   FeatureTerminalTab: () => <div data-testid="terminal-tab" />,
 }));
@@ -74,7 +99,8 @@ vi.mock("@/components/FeatureGitTab", () => ({
   FeatureGitTab: () => <div data-testid="git-tab" />,
 }));
 
-vi.mock("@/components/agent-session", () => ({
+// The conversation view is a lazy chunk (`agent-session-chunk`); mock the module it loads.
+vi.mock("@/components/agent-session/AgentSession", () => ({
   AgentSession: vi.fn((props: { ref?: unknown }) => {
     const React = require("react") as typeof import("react");
     React.useImperativeHandle(
@@ -106,7 +132,8 @@ vi.mock("@/hooks/useWebSocketSession", () => ({
     status: "idle",
     isConnected: false,
     initSession: vi.fn(),
-    sendPrompt: mocks.mockSendPrompt,
+    sendPrompt: vi.fn(),
+    deliverPrompt: mocks.mockDeliverPrompt,
     interrupt: vi.fn(),
     clearSession: vi.fn(),
     pendingPermission: null,
@@ -129,11 +156,12 @@ vi.mock("@/hooks/useWebSocketSession", () => ({
 }));
 
 vi.mock("@/stores/ws-session-store", () => ({
-  useWsSessionStore: vi.fn((selector) =>
-    selector({
-      sessions: {},
-      requestSlashCommands: vi.fn(),
-    }),
+  useWsSessionStore: Object.assign(
+    vi.fn((selector: (state: unknown) => unknown) => selector(mocks.wsStore.state)),
+    {
+      getState: () => mocks.wsStore.state,
+      subscribe: () => () => {},
+    },
   ),
 }));
 
@@ -215,10 +243,6 @@ vi.mock("@/hooks/useResolvedModel", () => ({
   useResolvedModel: vi.fn(() => ({
     resolveProvider: vi.fn(() => "claude_code"),
     resolveModel: vi.fn(() => "claude-opus-4-5"),
-    resolveModelThinkingEffort: vi.fn(() => undefined),
-    setModelThinkingEffort: vi.fn(),
-    handleProviderChange: vi.fn(),
-    handleModelChange: vi.fn(),
   })),
 }));
 
@@ -227,10 +251,6 @@ vi.mock("@/contexts/ResolvedModelContext", () => ({
   useResolvedModelContext: vi.fn(() => ({
     resolveProvider: vi.fn(() => "claude_code"),
     resolveModel: vi.fn(() => "claude-opus-4-5"),
-    resolveModelThinkingEffort: vi.fn(() => undefined),
-    setModelThinkingEffort: vi.fn(),
-    handleProviderChange: vi.fn(),
-    handleModelChange: vi.fn(),
   })),
 }));
 
@@ -256,12 +276,22 @@ vi.mock("@/api/agentRuntime", () => ({
     isLoading: false,
     isError: false,
   })),
+  useAgentProfiles: vi.fn(() => ({
+    data: {
+      active_profile: "default",
+      default_profile: "default",
+      profiles: [{ id: "bedrock", label: "Bedrock", is_default: false }],
+    },
+    isLoading: false,
+    isError: false,
+  })),
 }));
 
 vi.mock("@/api/generated", () => ({
   useGetBranch: vi.fn(() => ({ data: undefined })),
   useGetFeatureSettings: vi.fn(() => ({ data: [] })),
   useGetProjectSettings: vi.fn(() => ({ data: [] })),
+  getGetProjectSettingsQueryKey: (id: number) => [`/api/projects/${id}/settings`],
   useGetGitStatus: vi.fn(() => ({ data: undefined })),
   useListProjects: vi.fn(() => ({ data: [{ id: 1, name: "Test Project", path: "/test/path" }] })),
   useListFeatureWorktrees: vi.fn(() => ({ data: [], isLoading: false, error: null })),
@@ -270,13 +300,19 @@ vi.mock("@/api/generated", () => ({
     mutateAsync: mocks.mockSetWorkspaceSettingMutateAsync,
     isPending: false,
   })),
-  useSetProjectSetting: vi.fn(() => ({ mutate: vi.fn() })),
+  // The backend confirms the project default, so the picked mode applies.
+  useSetProjectSetting: vi.fn(() => ({
+    mutate: vi.fn((_vars: unknown, options?: { onSuccess?: () => void }) => options?.onSuccess?.()),
+    isPending: false,
+  })),
   useSetFeatureSetting: vi.fn(() => ({ mutateAsync: mocks.mockSetFeatureSettingMutateAsync })),
   useCheckoutBranch: vi.fn(() => ({ mutateAsync: mocks.mockCheckoutBranchMutateAsync })),
   useValidateCheckout: vi.fn(() => ({
     mutateAsync: vi.fn().mockResolvedValue({ success: true }),
     isPending: false,
   })),
+  useStartRoute: vi.fn(() => ({ mutateAsync: vi.fn().mockResolvedValue(undefined as never) })),
+  useOpenFileRoute: vi.fn(() => ({ mutateAsync: vi.fn().mockResolvedValue(undefined as never) })),
   getListBranchesQueryKey: vi.fn((params: { project_id: number }) => [
     "listBranches",
     params.project_id,
@@ -295,15 +331,18 @@ vi.mock("@/hooks/useGitStatusSubscription", () => ({
   useGitStatusSubscription: vi.fn(),
 }));
 
-import { Route } from "./ws-session.$sessionId";
-import { AgentSession } from "@/components/agent-session";
-import { useWsSessionStore } from "@/stores/ws-session-store";
-
+import { WorkspacePool } from "@/components/workspace-pool/WorkspacePool";
+import { AgentSession } from "@/components/agent-session/AgentSession";
+import { preloadAgentSession } from "@/components/lazy/agent-session-chunk";
+/**
+ * The conversation as the root's conversation layer shows it: the route's
+ * params and search, through the pool (the route component itself renders
+ * nothing; see `ConversationLayer`).
+ */
 function WsSessionPage() {
-  const Component = (Route as unknown as { options: { component: React.ComponentType } }).options
-    ?.component;
-  if (!Component) return null;
-  return <Component />;
+  const { sessionId } = mocks.mockUseParams();
+  const search = mocks.mockUseSearch() as { cwd: string; featureId: number; projectId: number };
+  return <WorkspacePool target={{ sessionId, ...search, focusTab: undefined }} />;
 }
 
 function lastAgentSessionProps(): Record<string, unknown> {
@@ -330,6 +369,12 @@ async function setModeBranchAndSend(args: { mode: string; branch?: string | null
 }
 
 describe("WsSessionPage route", () => {
+  // As at boot outside the phone layout: the conversation's chunk is loaded
+  // before the first conversation renders, so it renders in one pass.
+  beforeAll(async () => {
+    await preloadAgentSession();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -338,7 +383,7 @@ describe("WsSessionPage route", () => {
     vi.mocked(AgentSession).mockClear();
     mocks.mockFocusPromptBar.mockClear();
     mocks.mockFocusActiveInput.mockClear();
-    mocks.mockSendPrompt.mockClear();
+    mocks.mockDeliverPrompt.mockClear();
     mocks.mockToastError.mockClear();
     mocks.mockListBranches.mockReset();
     mocks.mockListBranches.mockResolvedValue([]);
@@ -351,9 +396,10 @@ describe("WsSessionPage route", () => {
     mocks.mockUseSearch.mockReturnValue({ cwd: "/test/path", featureId: 35, projectId: 1 });
     mocks.mockAgentVisible.mockReturnValue(true);
     mocks.mockSplitEditorFocused.mockReturnValue(false);
+    mocks.wsStore.state = { sessions: {}, requestSlashCommands: vi.fn() };
   });
 
-  it("defers non-agent tab bodies until after the agent-first delay", async () => {
+  it("mounts non-agent tab bodies only after the conversation has painted", async () => {
     vi.useFakeTimers();
     try {
       render(<WsSessionPage />);
@@ -361,21 +407,21 @@ describe("WsSessionPage route", () => {
       expect(screen.queryByTestId("terminal-tab")).not.toBeInTheDocument();
       expect(screen.queryByTestId("git-tab")).not.toBeInTheDocument();
       expect(screen.queryByTestId("editor-tab")).not.toBeInTheDocument();
-      expect(screen.getByText(/Loading Terminal after the conversation/)).toBeInTheDocument();
+      expect(document.querySelector('[data-deferred-tab="Terminal"]')).not.toBeNull();
 
-      // Gate opens at the agent-first delay, then tabs reveal one at a time in
-      // priority order (editor → git → terminal → browser); advance past the
-      // stagger so all visible bodies have hydrated.
-      act(() => {
-        vi.advanceTimersByTime(1200);
-      });
-      act(() => {
-        vi.advanceTimersByTime(600);
-      });
+      // The gate opens one painted frame after mount, then tabs reveal one
+      // painted frame apart in priority order (editor → git → terminal →
+      // browser): a frame callback and a task per step.
+      for (let step = 0; step < 16; step += 1) {
+        act(() => {
+          vi.runOnlyPendingTimers();
+        });
+      }
       vi.useRealTimers();
 
-      expect(screen.getByTestId("terminal-tab")).toBeInTheDocument();
-      expect(screen.getByTestId("git-tab")).toBeInTheDocument();
+      // Each tab body is its own chunk: it shows once that chunk resolves.
+      expect(await screen.findByTestId("terminal-tab")).toBeInTheDocument();
+      expect(await screen.findByTestId("git-tab")).toBeInTheDocument();
       expect(await screen.findByTestId("editor-tab")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
@@ -384,13 +430,11 @@ describe("WsSessionPage route", () => {
 
   it("forwards session todos to AgentSession when the agent tab is visible", () => {
     const todos = [{ content: "do x", status: "pending" as const, activeForm: "doing x" }];
-    vi.mocked(useWsSessionStore).mockImplementation((selector) =>
-      (selector as (s: unknown) => unknown)({
-        sessions: { "ws-feature-35": { todos } },
-        requestSlashCommands: vi.fn(),
-        retryWorktreeSetup: vi.fn(),
-      }),
-    );
+    mocks.wsStore.state = {
+      sessions: { "ws-feature-35": { todos, queuedPrompts: [], initRequestId: null } },
+      requestSlashCommands: vi.fn(),
+      retryWorktreeSetup: vi.fn(),
+    };
     mocks.mockAgentVisible.mockReturnValue(true);
     mocks.mockSplitEditorFocused.mockReturnValue(false);
     render(<WsSessionPage />);
@@ -399,13 +443,11 @@ describe("WsSessionPage route", () => {
 
   it("passes null todos to AgentSession when the agent tab is hidden", () => {
     const todos = [{ content: "do x", status: "pending" as const, activeForm: "doing x" }];
-    vi.mocked(useWsSessionStore).mockImplementation((selector) =>
-      (selector as (s: unknown) => unknown)({
-        sessions: { "ws-feature-35": { todos } },
-        requestSlashCommands: vi.fn(),
-        retryWorktreeSetup: vi.fn(),
-      }),
-    );
+    mocks.wsStore.state = {
+      sessions: { "ws-feature-35": { todos, queuedPrompts: [], initRequestId: null } },
+      requestSlashCommands: vi.fn(),
+      retryWorktreeSetup: vi.fn(),
+    };
     mocks.mockAgentVisible.mockReturnValue(false);
     render(<WsSessionPage />);
     expect(lastAgentSessionProps().todos).toBeNull();
@@ -423,7 +465,7 @@ describe("WsSessionPage route", () => {
     expect(mocks.mockFocusPromptBar).not.toHaveBeenCalled();
   });
 
-  it("toasts and aborts the send when saving worktree settings fails (does not call sendPrompt)", async () => {
+  it("toasts and aborts the send when saving worktree settings fails (does not call deliverPrompt)", async () => {
     mocks.mockSetFeatureSettingMutateAsync.mockRejectedValueOnce(new Error("disk full"));
 
     render(<WsSessionPage />);
@@ -437,7 +479,22 @@ describe("WsSessionPage route", () => {
     expect(
       mocks.mockToastError.mock.calls.some((call) => /worktree settings/i.test(String(call[0]))),
     ).toBe(true);
-    expect(mocks.mockSendPrompt).not.toHaveBeenCalled();
+    expect(mocks.mockDeliverPrompt).not.toHaveBeenCalled();
+  });
+
+  it("toasts and rethrows when a queued prompt is never delivered", async () => {
+    mocks.mockDeliverPrompt.mockRejectedValueOnce(
+      new Error("The session could not start: Failed to create/find session in database"),
+    );
+
+    render(<WsSessionPage />);
+    const onSend = lastAgentSessionProps().onSend as (text: string) => Promise<void>;
+    await act(async () => {
+      await expect(onSend("hello")).rejects.toThrow("could not start");
+    });
+    expect(mocks.mockToastError).toHaveBeenCalledWith(
+      "The session could not start: Failed to create/find session in database",
+    );
   });
 
   it("persists reuse settings and starts a worktree for the branch_worktree mode", async () => {
@@ -451,7 +508,7 @@ describe("WsSessionPage route", () => {
       id: 35,
       data: { key: "worktree_mode", value: "reuse" },
     });
-    expect(mocks.mockSendPrompt).toHaveBeenCalledWith("hello", {
+    expect(mocks.mockDeliverPrompt).toHaveBeenCalledWith("hello", {
       attachments: undefined,
       branchSetup: { kind: "worktree" },
       claudeProfile: "default",
@@ -463,7 +520,7 @@ describe("WsSessionPage route", () => {
     // No worktree feature settings: the backend forks the branch after
     // auto-naming, signalled via the prompt's `branchSetup` (not a pre-send op).
     expect(mocks.mockSetFeatureSettingMutateAsync).not.toHaveBeenCalled();
-    expect(mocks.mockSendPrompt).toHaveBeenCalledWith("hello", {
+    expect(mocks.mockDeliverPrompt).toHaveBeenCalledWith("hello", {
       attachments: undefined,
       branchSetup: { kind: "project_branch", base: "develop" },
       claudeProfile: "default",
@@ -473,10 +530,10 @@ describe("WsSessionPage route", () => {
   it("checks out the picked branch (no worktree) for the on_branch mode", async () => {
     await setModeBranchAndSend({ mode: "on_branch", branch: "feat/unattached" });
     expect(mocks.mockCheckoutBranchMutateAsync).toHaveBeenCalledWith({
-      data: { project_id: 1, branch: "feat/unattached" },
+      data: { project_id: 1, feature_id: 35, branch: "feat/unattached" },
     });
     expect(mocks.mockSetFeatureSettingMutateAsync).not.toHaveBeenCalled();
-    expect(mocks.mockSendPrompt).toHaveBeenCalledWith("hello", {
+    expect(mocks.mockDeliverPrompt).toHaveBeenCalledWith("hello", {
       attachments: undefined,
       branchSetup: undefined,
       claudeProfile: "default",
@@ -487,7 +544,7 @@ describe("WsSessionPage route", () => {
     await setModeBranchAndSend({ mode: "on_branch" });
     expect(mocks.mockCheckoutBranchMutateAsync).not.toHaveBeenCalled();
     expect(mocks.mockSetFeatureSettingMutateAsync).not.toHaveBeenCalled();
-    expect(mocks.mockSendPrompt).toHaveBeenCalledWith("hello", {
+    expect(mocks.mockDeliverPrompt).toHaveBeenCalledWith("hello", {
       attachments: undefined,
       branchSetup: undefined,
       claudeProfile: "default",
@@ -506,9 +563,10 @@ describe("WsSessionPage route", () => {
       await onSend("hello", undefined, "bedrock");
     });
 
-    expect(mocks.mockSendPrompt).toHaveBeenCalledWith("hello", {
+    // No saved project preference: a first prompt isolates in its own worktree.
+    expect(mocks.mockDeliverPrompt).toHaveBeenCalledWith("hello", {
       attachments: undefined,
-      branchSetup: undefined,
+      branchSetup: { kind: "worktree" },
       claudeProfile: "bedrock",
     });
   });

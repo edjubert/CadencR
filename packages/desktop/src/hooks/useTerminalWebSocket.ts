@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { toast } from "sonner";
 import { createWsConnection, type WsConnection } from "@/lib/ws-connection";
@@ -25,6 +26,10 @@ import {
 // drops via sonner — sonner dedupes by `id` so a stream of keystrokes
 // against a frozen WS produces one toast, not a flood.
 const TERMINAL_DROPPED_TOAST_ID = "terminal-write-dropped";
+// Input the backend accepted over the socket but could not hand to the PTY
+// (process exited, write failed, too much pending). Sonner dedupes by id, so
+// repeated failures show one toast instead of one per keystroke.
+const TERMINAL_INPUT_ERROR_TOAST_ID = "terminal-input-error";
 
 // Debounce window for the "drop → force reconnect" recovery loop. A single
 // stuck WS will drop every keystroke until it self-closes — without a
@@ -86,12 +91,19 @@ interface TerminalMessageError {
   message: string;
 }
 
+/** Input the PTY could not take; the terminal itself stays usable. */
+interface TerminalMessageInputError {
+  type: "input_error";
+  message: string;
+}
+
 type TerminalMessage =
   | TerminalMessageData
   | TerminalMessageReady
   | TerminalMessageExit
   | TerminalMessageReconnected
-  | TerminalMessageError;
+  | TerminalMessageError
+  | TerminalMessageInputError;
 
 export interface UseTerminalWebSocketOptions {
   featureId?: number;
@@ -105,17 +117,31 @@ export interface UseTerminalWebSocketOptions {
    * a second snapshot read.
    */
   requestedCwd?: string;
+  shouldKillOnUnmount?: () => boolean;
   onData: (data: string) => void;
   onExit: (code: number) => void;
   onReady: (ptyId: string, cwd: string) => void;
   onReconnected: (scrollback: string, alive: boolean, cwd: string | null) => void;
-  onError: (message: string) => void;
+  /**
+   * `kind` separates a refusal from the backend (`"protocol"` — e.g. it can't
+   * attach to the PTY we asked for) from losing the socket (`"transport"`),
+   * which already has a reconnect scheduled and needs no other recovery.
+   */
+  onError: (message: string, kind: "protocol" | "transport") => void;
 }
 
 interface UseTerminalWebSocketReturn {
   /** Initiate the WebSocket connection. Call after terminal is fitted to pass accurate dimensions. */
   connect: (cols: number, rows: number) => void;
-  write: (data: string) => void;
+  /** Close the WebSocket without sending a kill signal to the backend — the PTY is left alive for a future reconnect. */
+  disconnect: () => void;
+  /**
+   * Drop the remembered PTY id so the next `connect` spawns a fresh shell
+   * instead of trying to reattach. Used when the backend tells us the PTY we
+   * were holding on to is gone.
+   */
+  forgetPty: () => void;
+  write: (data: string) => boolean;
   resize: (cols: number, rows: number) => void;
   kill: () => void;
   isConnected: boolean;
@@ -146,13 +172,20 @@ function buildWsUrl(options: BuildOptions, cols?: number, rows?: number): string
 
 interface TerminalConnectionRefs {
   connRef: { current: WsConnection | null };
+  generationRef: { current: number };
   dimsRef: { current: { cols: number; rows: number } | null };
   lastForcedAtRef: { current: number };
   latestPtyIdRef: { current: string | undefined };
   optionsRef: { current: UseTerminalWebSocketOptions };
+  /** Shell exited (Ctrl+D): the backend's close that follows is not a lost connection. */
+  ptyExitedRef: { current: boolean };
 }
 
-function handleTerminalMessage(data: string, refs: TerminalConnectionRefs): void {
+function handleTerminalMessage(
+  data: string,
+  refs: TerminalConnectionRefs,
+  standDown: () => void,
+): void {
   try {
     const message = JSON.parse(data) as TerminalMessage;
     const callbacks = refs.optionsRef.current;
@@ -162,21 +195,48 @@ function handleTerminalMessage(data: string, refs: TerminalConnectionRefs): void
         break;
       case "ready":
         refs.latestPtyIdRef.current = message.pty_id;
+        if (refs.dimsRef.current) {
+          refs.connRef.current?.sendJson({ type: "resize", ...refs.dimsRef.current });
+        }
         callbacks.onReady(message.pty_id, message.cwd);
         break;
       case "exit":
+        // Nothing left to reattach to: a forced reconnect now would respawn a shell.
+        refs.ptyExitedRef.current = true;
+        standDown();
         callbacks.onExit(message.code);
         break;
       case "reconnected":
+        if (message.alive && refs.dimsRef.current) {
+          refs.connRef.current?.sendJson({ type: "resize", ...refs.dimsRef.current });
+        }
         callbacks.onReconnected(message.scrollback, message.alive, message.cwd);
         if (!message.alive) refs.latestPtyIdRef.current = undefined;
         break;
       case "error":
-        callbacks.onError(message.message);
+        callbacks.onError(message.message, "protocol");
+        break;
+      case "input_error":
+        toast.error(
+          translateUi(
+            "workspace.tools.useTerminalWebSocket.inputNotDelivered",
+            "Terminal input was not delivered: {{message}}",
+            { message: message.message },
+          ),
+          {
+            id: TERMINAL_INPUT_ERROR_TOAST_ID,
+          },
+        );
         break;
     }
   } catch {
-    refs.optionsRef.current.onError("Failed to parse terminal message");
+    refs.optionsRef.current.onError(
+      translateUi(
+        "workspace.tools.useTerminalWebSocket.invalidMessage",
+        "Failed to parse terminal message",
+      ),
+      "protocol",
+    );
   }
 }
 
@@ -186,16 +246,24 @@ function useTerminalConnector(
 ) {
   const refs: TerminalConnectionRefs = {
     connRef: useRef<WsConnection | null>(null),
+    generationRef: useRef(0),
     dimsRef: useRef<{ cols: number; rows: number } | null>(null),
     lastForcedAtRef: useRef(0),
     latestPtyIdRef: useRef<string | undefined>(options.ptyId),
     optionsRef: useRef(options),
+    ptyExitedRef: useRef(false),
   };
   refs.optionsRef.current = options;
   const reconnectKey = useRef(`terminal:${crypto.randomUUID()}`).current;
+  const standDown = useCallback(() => {
+    unregisterReconnector(reconnectKey);
+    useConnectionStatusStore.getState().clearSource(reconnectKey);
+  }, [reconnectKey]);
   const doConnect = useCallback(
     (cols: number, rows: number) => {
+      const generation = ++refs.generationRef.current;
       refs.dimsRef.current = { cols, rows };
+      refs.ptyExitedRef.current = false;
       refs.connRef.current?.close(1000, "reconnect");
       const buildOptions: BuildOptions = {
         featureId: refs.optionsRef.current.featureId,
@@ -211,26 +279,38 @@ function useTerminalConnector(
         url: buildWsUrl(buildOptions, cols, rows),
         protocols: getWsProtocols(),
         onOpen: () => {
+          if (generation !== refs.generationRef.current) return;
           setIsConnected(true);
           resetReconnectState(reconnectKey);
           refs.lastForcedAtRef.current = 0;
           toast.dismiss(TERMINAL_DROPPED_TOAST_ID);
           useConnectionStatusStore.getState().reportSource(reconnectKey, "connected");
         },
-        onMessage: (data) => handleTerminalMessage(data, refs),
+        onMessage: (data) => {
+          if (generation !== refs.generationRef.current) return;
+          handleTerminalMessage(data, refs, standDown);
+        },
         onError: (intentional) => {
-          if (intentional) return;
+          if (intentional || generation !== refs.generationRef.current) return;
+          if (refs.ptyExitedRef.current) return;
           useConnectionStatusStore
             .getState()
-            .reportSource(reconnectKey, "reconnecting", "Terminal WebSocket error");
+            .reportSource(reconnectKey, "reconnecting", { kind: "terminalSocketError" });
         },
         onClose: (intentional, event) => {
+          if (generation !== refs.generationRef.current) return;
           setIsConnected(false);
-          if (intentional) return;
-          refs.optionsRef.current.onError("Connection lost. Reconnecting…");
+          if (intentional || refs.ptyExitedRef.current) return;
+          refs.optionsRef.current.onError(
+            translateUi(
+              "workspace.tools.useTerminalWebSocket.reconnecting",
+              "Connection lost. Reconnecting…",
+            ),
+            "transport",
+          );
           useConnectionStatusStore
             .getState()
-            .reportSource(reconnectKey, "reconnecting", "Terminal WebSocket dropped");
+            .reportSource(reconnectKey, "reconnecting", { kind: "terminalSocketDropped" });
           scheduleReconnect(reconnectKey, reconnect, {
             minimumDelayMs:
               event.code === 1006 || event.code === 1013 ? WS_RATE_LIMIT_RETRY_MS : undefined,
@@ -238,9 +318,12 @@ function useTerminalConnector(
         },
       });
     },
-    [reconnectKey, setIsConnected],
+    [reconnectKey, setIsConnected, standDown],
   );
-  return useMemo(() => ({ doConnect, reconnectKey, refs }), [doConnect, reconnectKey]);
+  return useMemo(
+    () => ({ doConnect, reconnectKey, refs, setIsConnected, standDown }),
+    [doConnect, reconnectKey, setIsConnected, standDown],
+  );
 }
 
 type TerminalConnector = ReturnType<typeof useTerminalConnector>;
@@ -254,20 +337,26 @@ function reportDroppedWrite(data: string, connector: TerminalConnector): void {
     isConnecting: connection?.isConnecting() ?? false,
     devFrozen: devFrozen.current,
   });
-  toast.error("Terminal disconnected — your input was dropped. Reconnecting…", {
-    id: TERMINAL_DROPPED_TOAST_ID,
-  });
+  toast.error(
+    translateUi(
+      "workspace.tools.useTerminalWebSocket.terminalDisconnectedYourInputWasDropped",
+      "Terminal disconnected — your input was dropped. Reconnecting…",
+    ),
+    {
+      id: TERMINAL_DROPPED_TOAST_ID,
+    },
+  );
   const now = Date.now();
   if (now - lastForcedAtRef.current < FORCE_RECONNECT_COOLDOWN_MS) return;
   lastForcedAtRef.current = now;
   useConnectionStatusStore
     .getState()
-    .reportSource(connector.reconnectKey, "reconnecting", "Terminal write stalled");
+    .reportSource(connector.reconnectKey, "reconnecting", { kind: "terminalWriteStalled" });
   forceReconnect(connector.reconnectKey);
 }
 
 function useTerminalSocketActions(connector: TerminalConnector) {
-  const { doConnect, reconnectKey, refs } = connector;
+  const { doConnect, reconnectKey, refs, standDown } = connector;
   const connect = useCallback(
     (cols: number, rows: number) => {
       doConnect(cols, rows);
@@ -284,20 +373,27 @@ function useTerminalSocketActions(connector: TerminalConnector) {
   );
   useEffect(
     () => () => {
+      refs.generationRef.current += 1;
+      if (refs.optionsRef.current.shouldKillOnUnmount?.()) {
+        refs.connRef.current?.sendJson({ type: "kill" });
+      }
       refs.connRef.current?.close(1000, "unmount");
-      unregisterReconnector(reconnectKey);
-      useConnectionStatusStore.getState().clearSource(reconnectKey);
+      standDown();
     },
-    [reconnectKey, refs.connRef],
+    [refs.connRef, standDown],
   );
   const write = useCallback(
     (data: string) => {
+      // A shell that exited has nowhere to send keys; that is not a stalled socket.
+      if (refs.ptyExitedRef.current) return false;
       const connection = refs.connRef.current;
       if (devFrozen.current || !connection || !connection.sendJson({ type: "write", data })) {
         reportDroppedWrite(data, connector);
+        return false;
       }
+      return true;
     },
-    [connector, refs.connRef],
+    [connector, refs.connRef, refs.ptyExitedRef],
   );
   const resize = useCallback(
     (cols: number, rows: number) => {
@@ -319,7 +415,21 @@ function useTerminalSocketActions(connector: TerminalConnector) {
       console.warn("[terminal] dropped kill");
     }
   }, [refs.connRef]);
-  return useMemo(() => ({ connect, kill, resize, write }), [connect, kill, resize, write]);
+  const disconnect = useCallback(() => {
+    refs.generationRef.current += 1;
+    const connection = refs.connRef.current;
+    refs.connRef.current = null;
+    connector.setIsConnected(false);
+    standDown();
+    connection?.close(1000, "disconnect");
+  }, [connector, refs, standDown]);
+  const forgetPty = useCallback(() => {
+    refs.latestPtyIdRef.current = undefined;
+  }, [refs]);
+  return useMemo(
+    () => ({ connect, disconnect, forgetPty, kill, resize, write }),
+    [connect, disconnect, forgetPty, kill, resize, write],
+  );
 }
 
 export function useTerminalWebSocket(

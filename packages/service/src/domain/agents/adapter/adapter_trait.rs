@@ -6,27 +6,89 @@ use serde_json::Value;
 
 use super::branching::SessionBranching;
 use super::config::{
-    access_mode_wire, parse_access_mode_wire, RuntimeAccessMode, RuntimePermissionMode,
-    RuntimeSpawnConfig,
+    ResolvedRuntimeProfile, RuntimeAccessMode, RuntimeAccessModeChange, RuntimeConfigOverrides,
+    RuntimeEffectiveConfig, RuntimePermissionMode, RuntimeSpawnConfig,
 };
 use super::error::RuntimeError;
 use super::event_types::RuntimeEvent;
 use super::permission::{
-    RuntimeCompactionStrategy, RuntimePermissionRequest, RuntimePromptCommandPolicy,
-    RuntimeSlashCommand,
+    RuntimeCompactionStrategy, RuntimePermissionRequest, RuntimePermissionResponseRoute,
+    RuntimePromptCommandPolicy, RuntimeSlashCommand,
 };
 use super::session::AgentRuntimeSession;
 use super::user_shell::RuntimeUserShellStrategy;
 
 #[async_trait]
 pub trait AgentRuntimeAdapter: Send + Sync {
+    /// Resolve local profile settings for selection, even before the CLI is
+    /// installed. The revision may cover only stored settings; runtime launch
+    /// refreshes it through `resolve_profile` before using native configuration.
+    async fn resolve_profile_for_selection(
+        &self,
+        selection: Option<&str>,
+        cwd: &Path,
+    ) -> Result<Option<ResolvedRuntimeProfile>, RuntimeError> {
+        self.resolve_profile(selection, cwd).await
+    }
+    fn supports_profile_config_inheritance(&self) -> bool {
+        false
+    }
+    async fn resolve_profile_effective_config(
+        &self,
+        _selection: Option<&str>,
+        _cwd: &Path,
+        overrides: &RuntimeConfigOverrides,
+    ) -> Result<RuntimeEffectiveConfig, RuntimeError> {
+        Ok(super::adapter_defaults::effective_config(overrides))
+    }
+    /// Public, secret-free profile metadata for generic selection surfaces.
+    async fn profile_catalog(
+        &self,
+        _cwd: Option<&Path>,
+    ) -> Result<Option<super::super::runtime::ProviderProfilesResponse>, RuntimeError> {
+        Ok(None)
+    }
+    /// The built-in profile identity, independent of the workspace's selection.
+    fn default_profile_id(&self) -> Option<&'static str> {
+        None
+    }
+    /// The user-selected profile ID, when one has been set.
+    fn active_profile_id(&self) -> Result<Option<String>, RuntimeError> {
+        Ok(None)
+    }
+    /// Resolve a persisted profile selection in provider-owned configuration.
+    /// `None` requests the provider's current default. Providers without a
+    /// profile concept return `Ok(None)`.
+    async fn resolve_profile(
+        &self,
+        _selection: Option<&str>,
+        _cwd: &Path,
+    ) -> Result<Option<ResolvedRuntimeProfile>, RuntimeError> {
+        Ok(None)
+    }
+    /// Encode an attachment at the provider transport boundary.
+    fn prompt_attachment_block(&self, attachment: &super::RuntimePromptAttachment<'_>) -> Value {
+        super::prompt_attachments::default_prompt_attachment_block(attachment)
+    }
+    /// Optional scoped opt-in for permission bypass; None leaves provider policy unchanged.
+    async fn bypass_permission_opt_in(
+        &self,
+        _pool: &sqlx::SqlitePool,
+        _feature_id: Option<i64>,
+        _project_id: Option<i64>,
+    ) -> Result<Option<bool>, crate::error::AppError> {
+        Ok(None)
+    }
+    /// Compatibility mirror for the original access-mode field.
+    fn legacy_access_mode_wire(&self, _access_mode: Option<&str>) -> Option<String> {
+        None
+    }
+
     fn is_valid_resume_session_id(&self, _session_id: &str) -> bool {
         true
     }
 
-    /// Point-in-time context branching (rewind / fork). `None` (the default)
-    /// means the provider can't branch; the orchestrator reports the action
-    /// unsupported. Providers that can (today: Claude Code) return their impl.
+    /// Point-in-time rewind/fork support; None reports unsupported.
     fn session_branching(&self) -> Option<&dyn SessionBranching> {
         None
     }
@@ -35,9 +97,23 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         None
     }
 
-    /// Whether a rejected runtime permission response should use the legacy channel.
-    fn uses_legacy_permission_channel_on_response_error(&self) -> bool {
-        false
+    /// Where user permission answers for this runtime are delivered.
+    fn permission_response_route(&self) -> RuntimePermissionResponseRoute {
+        RuntimePermissionResponseRoute::Session
+    }
+
+    /// The next prompt answering a question a runtime since gone asked
+    /// (`Ok(None)`: nothing to tell); `None` when only that runtime can take it.
+    fn unheld_question_prompt(
+        &self,
+        _response: &super::permission::RuntimePermissionResponse,
+    ) -> Option<Result<Option<String>, RuntimeError>> {
+        None
+    }
+
+    /// A saved conversation cannot be handed silently to another provider owner.
+    fn resume_session_rejection(&self, _session_id: &str) -> Option<String> {
+        None
     }
 
     /// Resolve a resume session ID from the DB-stored runtime_session_id.
@@ -46,18 +122,18 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         runtime_session_id.map(ToOwned::to_owned)
     }
 
-    /// Static catalog entry (available immediately at startup).
-    ///
-    /// Model entries are owned by this adapter. Shared legacy resolution uses
-    /// exact catalog membership rather than inferring ownership from model-id
-    /// spelling.
+    /// Resolve a newly observed runtime ID that is safe to persist for a later
+    /// process. Providers whose resume support is negotiated at runtime can
+    /// reject persistence without discarding an already-stored ID that must
+    /// fail visibly during the next handshake.
+    fn persistable_resume_session_id(&self, runtime_session_id: Option<&str>) -> Option<String> {
+        self.resolve_resume_session_id(runtime_session_id)
+    }
+
+    /// Startup catalog; shared resolution uses exact model membership.
     fn catalog_entry(&self) -> super::super::runtime::ProviderCatalogEntry;
 
-    /// Canonicalize a requested model id against this provider's catalog.
-    ///
-    /// The default is provider-neutral and preserves the caller's value.
-    /// Providers that support stable aliases can override this without leaking
-    /// provider-specific model semantics into shared orchestration code.
+    /// Canonicalize model aliases against this provider's catalog; default preserves input.
     fn canonicalize_model_id(
         &self,
         model_id: &str,
@@ -87,8 +163,8 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         _read_pool: &sqlx::SqlitePool,
         cwd: Option<&Path>,
         _profile: Option<&str>,
-    ) -> super::super::runtime::ProviderCatalogEntry {
-        self.catalog_entry_live_for_cwd(cwd).await
+    ) -> Result<super::super::runtime::ProviderCatalogEntry, RuntimeError> {
+        Ok(self.catalog_entry_live_for_cwd(cwd).await)
     }
 
     /// Extra models contributed by user configuration (e.g. custom Claude Code
@@ -111,17 +187,15 @@ pub trait AgentRuntimeAdapter: Send + Sync {
     }
 
     /// Preferred default model id with access to persisted settings.
-    async fn default_model_id_for_settings(&self, _read_pool: &sqlx::SqlitePool) -> Option<String> {
-        self.default_model_id().await
+    async fn default_model_id_for_settings(
+        &self,
+        _read_pool: &sqlx::SqlitePool,
+    ) -> Result<Option<String>, crate::error::AppError> {
+        Ok(self.default_model_id().await)
     }
 
-    /// Configured profile to pin on a newly-created session for this provider.
-    ///
-    /// The profile name is persisted before the runtime is dispatched so a
-    /// headless spawn and a concurrently connecting UI reconstruct the same
-    /// provider configuration. `None` means the provider has no profile
-    /// concept; profile-aware providers may return their reserved built-in
-    /// profile name (for example `"default"`).
+    /// Profile persisted before dispatch so headless launch and UI use the same configuration.
+    /// None means this provider has no profile concept.
     fn profile_name_for_new_session(&self) -> Option<String> {
         None
     }
@@ -151,6 +225,12 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         false
     }
 
+    /// Keep a pending prompt at its submission position in the transcript.
+    /// Its receipt still depends on the provider accepting the prompt.
+    fn prompt_receipts_at_submission(&self) -> bool {
+        false
+    }
+
     /// Extract an authoritative context window for the current event.
     ///
     /// The default implementation stays provider-neutral by relying only on
@@ -161,9 +241,7 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         runtime_event: &RuntimeEvent,
         _active_model: Option<&str>,
     ) -> Option<u64> {
-        runtime_event
-            .context_window()
-            .or_else(|| runtime_event.init().and_then(|init| init.context_window))
+        super::adapter_defaults::context_window_for_event(runtime_event)
     }
 
     /// Called once at startup for background warmup (e.g. starting sidecar processes).
@@ -179,27 +257,31 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         source_project_path: &Path,
         worktree_path: &Path,
     ) -> Result<(), RuntimeError> {
-        let paths = self.worktree_config_paths();
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let label = self.catalog_entry().label;
-        crate::domain::agents::config_migration::copy_provider_config_paths(
-            &label,
+        super::adapter_defaults::copy_worktree_config(
+            &self.catalog_entry().label,
             source_project_path,
             worktree_path,
-            &paths,
+            &self.worktree_config_paths(),
         )
         .await
     }
 
+    /// The provider's own `/` catalog for `cwd`. The default has none, which
+    /// is not an error: the menu still lists host and Cadencr commands. An
+    /// `Err` is a failed discovery and is shown to the user.
     async fn runtime_slash_commands(
         &self,
         _cwd: &str,
     ) -> Result<Vec<RuntimeSlashCommand>, RuntimeError> {
-        Err(RuntimeError::new(
-            "runtime slash command discovery is not supported by this provider",
-        ))
+        Ok(Vec::new())
+    }
+
+    async fn runtime_slash_commands_for_profile(
+        &self,
+        cwd: &str,
+        _profile: Option<&str>,
+    ) -> Result<Vec<RuntimeSlashCommand>, RuntimeError> {
+        self.runtime_slash_commands(cwd).await
     }
 
     /// Provider-owned syntax for invoking the normalized command catalog.
@@ -216,33 +298,17 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         RuntimeUserShellStrategy::Unsupported
     }
 
-    /// Whether `refresh_runtime_slash_commands` performs a real
-    /// re-resolve (vs. a no-op default). The WS `commands.get` handler
-    /// reads this to decide whether to advertise `refreshing: true`
-    /// and spawn a background refresh task. Default `false` — providers
-    /// that can re-resolve (today: OpenCode via an ephemeral ACP probe)
-    /// override.
+    /// Whether slash-command refresh performs a real re-resolve.
     fn supports_runtime_slash_command_refresh(&self) -> bool {
         false
     }
 
-    /// Force a fresh re-resolve of the slash-command catalog (typically
-    /// by spawning a short-lived discovery probe). Used by the WS
-    /// `commands.get` handler to background-refresh the cached snapshot
-    /// every time the FE opens the `/` menu, so the picker stays in
-    /// sync with on-disk command changes without the user having to
-    /// reload the session.
-    ///
-    /// Default implementation is a no-op error so providers that don't
-    /// opt in don't pay the cost of `runtime_slash_commands` (which
-    /// for some adapters spawns a subprocess).
+    /// Force a fresh re-resolve of the slash-command catalog.
     async fn refresh_runtime_slash_commands(
         &self,
         _cwd: &str,
     ) -> Result<Vec<RuntimeSlashCommand>, RuntimeError> {
-        Err(RuntimeError::new(
-            "runtime slash command refresh is not supported by this provider",
-        ))
+        Err(super::adapter_defaults::slash_command_refresh_unsupported())
     }
 
     fn compaction_strategy(&self) -> Option<RuntimeCompactionStrategy> {
@@ -253,15 +319,30 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         self.compaction_strategy().is_some()
     }
 
-    /// Whether this provider's CLI can run a given permission mode. Used by
-    /// the WS handler to reject `mode.set` requests the active provider
-    /// doesn't support. Mirrored on the frontend by `lib/provider-modes.ts`.
-    ///
-    /// Default conservatively rejects every mode — adapters must opt in
-    /// explicitly so a new provider doesn't silently accept Claude-flavored
-    /// modes its CLI can't actually execute.
+    /// Terminal command resuming a session outside Cadencr (`{session_id}` placeholder).
+    fn resume_command(&self) -> Option<super::super::runtime::ProviderResumeCommand> {
+        None
+    }
+
+    /// Last-negotiated prompt content capabilities; `None` until observed.
+    fn prompt_capabilities(&self) -> Option<super::super::runtime::ProviderPromptCapabilities> {
+        None
+    }
+
+    /// Whether this provider's CLI can run a permission mode; `mode.set` rejects
+    /// the rest (frontend mirror: `lib/provider-modes.ts`). Defaults to none, so
+    /// a new provider never silently accepts modes its CLI can't execute.
     fn supports_permission_mode(&self, _mode: &RuntimePermissionMode) -> bool {
         false
+    }
+    /// Resolve the initial mode before starting the runtime. Connectors with
+    /// workspace-specific modes resolve against that workspace's catalog.
+    async fn resolve_initial_permission_mode(
+        &self,
+        _cwd: &Path,
+        requested: Option<&str>,
+    ) -> Result<Option<RuntimePermissionMode>, RuntimeError> {
+        Ok(super::super::permission_modes::supported_or_default_permission_mode(self, requested))
     }
 
     /// Whether this provider supports the provider-neutral access/autonomy
@@ -278,54 +359,24 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         None
     }
 
-    /// Whether a live runtime can apply an access-mode change without a
-    /// respawn. Providers with a live policy hook (Codex's app server, Cursor's
-    /// host-side Auto Review preflight) return true; providers whose whole
-    /// access mode lives in process launch flags return false.
-    fn applies_access_mode_in_place(&self) -> bool {
-        false
-    }
-
-    /// Whether switching the access mode from `from` to `to` still needs a
-    /// runtime respawn to fully take effect — e.g. because it flips a process
-    /// launch flag (Cursor's sandbox / `--force`) that a live hook can't
-    /// change. Returning `false` lets the orchestrator skip the respawn when
-    /// [`applies_access_mode_in_place`] already covers the whole change.
-    ///
-    /// The default returns `true` so respawn-based providers keep their
-    /// current behavior; `from` is the mode the runtime was last spawned with.
-    fn access_mode_change_needs_respawn(
-        &self,
-        _from: Option<&RuntimeAccessMode>,
-        _to: &RuntimeAccessMode,
-    ) -> bool {
-        true
+    /// How a live runtime takes an access-mode change.
+    fn access_mode_change(&self) -> RuntimeAccessModeChange {
+        RuntimeAccessModeChange::Respawn
     }
 
     async fn configured_access_mode(
         &self,
         read_pool: &sqlx::SqlitePool,
-    ) -> Option<RuntimeAccessMode> {
-        let setting_key = self.access_mode_setting_key()?;
-        let configured = crate::domain::settings::resolve_setting(
-            read_pool,
-            setting_key.as_ref(),
-            None,
-            None,
-            Some(access_mode_wire(&RuntimeAccessMode::Default)),
-        )
-        .await;
-        Some(
-            configured
-                .as_deref()
-                .and_then(parse_access_mode_wire)
-                .unwrap_or(RuntimeAccessMode::Default),
-        )
+    ) -> Result<Option<RuntimeAccessMode>, crate::error::AppError> {
+        let Some(setting_key) = self.access_mode_setting_key() else {
+            return Ok(None);
+        };
+        super::adapter_defaults::configured_access_mode(read_pool, setting_key.as_ref())
+            .await
+            .map(Some)
     }
 
-    /// Wire string the chip lands on for this provider after a session
-    /// switches to it (post-`provider.set`). Mirrors `defaultEditModeFor` in
-    /// `lib/provider-modes.ts`. Default matches the FE catalog's fallback.
+    /// Initial mode after `provider.set`; matches the frontend catalog fallback.
     fn default_permission_mode_wire(&self) -> Cow<'static, str> {
         Cow::Borrowed("acceptEdits")
     }
@@ -335,16 +386,9 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         self.default_permission_mode_wire()
     }
 
-    /// If the post-plan target mode (chosen by
-    /// `post_plan_approval_mode_wire`) is rejected by the live CLI,
-    /// return a fallback wire string the orchestrator should retry with.
-    /// Returning `None` means propagate the error.
-    ///
-    /// The motivating case is Claude Code's `auto` mode: the catalog
-    /// advertises auto-capable aliases optimistically (we can't always
-    /// tell from the CLI metadata alone whether a given resolved model
-    /// actually supports it), so we observe the rejection at runtime and
-    /// fall back to `acceptEdits`. Other providers default to `None`.
+    /// Fallback after the CLI rejects the post-plan mode. `None` propagates
+    /// the error. Claude uses this when an advertised auto-capable alias
+    /// proves unsupported at runtime.
     fn post_plan_approval_fallback_mode_wire(
         &self,
         _failed_mode_wire: &str,
@@ -352,25 +396,23 @@ pub trait AgentRuntimeAdapter: Send + Sync {
         None
     }
 
+    /// Mode to spawn with instead of the spawn config's when the runtime would
+    /// silently ignore it for that model. `None` keeps the requested mode.
+    async fn spawn_mode_fallback(&self, _: &RuntimeSpawnConfig) -> Option<RuntimePermissionMode> {
+        None
+    }
+
     async fn session_finished(&self, _runtime_session_id: &str) -> bool {
         false
     }
 
-    /// If the runtime session has reached a terminal state, return the text
-    /// of the latest assistant message. May be empty when the provider can't
-    /// expose final text or the message contains only non-text parts. Return
-    /// `None` if the session is still running.
-    ///
-    /// Default delegates to `session_finished` and returns no text — adapters
-    /// whose drain loop can race ahead of streamed text (e.g. short turns)
-    /// should override to return the actual text so callers can recover from
-    /// a probe-wins-the-race exit.
+    /// The latest assistant text (possibly empty) once the runtime session
+    /// ended, `None` while it runs. Adapters whose drain loop can outrun
+    /// streamed text override it so callers recover from that race.
     async fn session_finished_text(&self, runtime_session_id: &str) -> Option<String> {
-        if self.session_finished(runtime_session_id).await {
-            Some(String::new())
-        } else {
-            None
-        }
+        self.session_finished(runtime_session_id)
+            .await
+            .then(String::new)
     }
 
     async fn spawn(
@@ -386,8 +428,9 @@ mod tests {
     use serde_json::json;
     use tokio::sync::RwLock;
 
-    use super::super::config::RuntimeSpawnConfig;
+    use super::super::config::{RuntimeConfigOverrides, RuntimeSpawnConfig};
     use super::super::error::RuntimeError;
+    use super::super::permission::RuntimePermissionResponseRoute;
     use super::super::session::test_support::DummySession;
     use super::super::session::AgentRuntimeSession;
     use super::super::user_shell::RuntimeUserShellStrategy;
@@ -401,8 +444,10 @@ mod tests {
             crate::domain::agents::runtime::ProviderCatalogEntry {
                 id: "dummy".to_string(),
                 label: "Dummy".to_string(),
+                icon_data: None,
                 status: crate::domain::agents::runtime::ProviderStatus::Available,
                 status_message: None,
+                refresh_error: None,
                 models: vec![],
                 modes: vec![],
                 access_modes: vec![],
@@ -423,17 +468,48 @@ mod tests {
     async fn adapter_defaults_are_provider_neutral() {
         let adapter = DummyAdapter;
         assert!(adapter.is_valid_resume_session_id("anything"));
+        assert_eq!(
+            adapter.persistable_resume_session_id(Some("anything")),
+            Some("anything".to_string())
+        );
         assert!(adapter
             .parse_permission_request(&json!({"type": "none"}))
             .is_none());
         assert!(!adapter.supports_prompt_receipts());
-        assert!(!adapter.uses_legacy_permission_channel_on_response_error());
+        assert!(!adapter.prompt_receipts_at_submission());
+        assert_eq!(
+            adapter.permission_response_route(),
+            RuntimePermissionResponseRoute::Session
+        );
+        assert_eq!(adapter.legacy_access_mode_wire(Some("fullAccess")), None);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        assert_eq!(
+            adapter
+                .bypass_permission_opt_in(&pool, Some(1), None)
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(adapter.profile_name_for_new_session(), None);
         assert_eq!(adapter.environment_for_new_session(), None);
         assert_eq!(
             adapter.user_shell_strategy(),
             RuntimeUserShellStrategy::Unsupported
         );
+        let overrides = RuntimeConfigOverrides {
+            model: Some("m".into()),
+            thinking_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let effective = adapter
+            .resolve_profile_effective_config(None, std::path::Path::new("/"), &overrides)
+            .await
+            .unwrap();
+        assert_eq!(effective.model.as_deref(), Some("m"));
+        assert_eq!(effective.thinking_effort.as_deref(), Some("high"));
+        assert!(!effective.fast_mode, "fast mode is off unless overridden");
+        let refresh = adapter.refresh_runtime_slash_commands("/").await;
+        assert!(refresh.unwrap_err().to_string().contains("not supported"));
 
         let spawned = adapter
             .spawn(serde_json::Value::Null, RuntimeSpawnConfig::default())

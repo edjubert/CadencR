@@ -21,6 +21,7 @@ use crate::domain::agents::providers::provider_registry;
 use crate::error::AppError;
 
 use super::descriptor::ProviderDescriptor;
+use super::host_integration::host_integration_diagnostic;
 use super::installation::HostInstallation;
 use super::lifecycle::{install_descriptor, remove_descriptor, set_descriptor_enabled};
 use super::rejection::{DescriptorRejection, RejectionCode};
@@ -42,6 +43,9 @@ pub struct InstalledProviderEntry {
     pub name: String,
     pub version: String,
     pub description: String,
+    /// A non-fatal packaging problem that prevented the declared icon from
+    /// loading. Runtime availability is independent from visual metadata.
+    pub icon_issue: Option<String>,
     pub source_path: String,
     pub enabled: bool,
     /// Whether the provider actually joined the runtime registry this boot.
@@ -52,6 +56,11 @@ pub struct InstalledProviderEntry {
     pub quarantine_code: Option<String>,
     /// Why the install cannot launch, when it cannot.
     pub quarantine_message: Option<String>,
+    /// Why this process applies no host integration (compaction, worktree
+    /// config copying, resume-in-terminal) for the provider: its package has
+    /// no `host-integration` command, or its declaration was rejected. Absent
+    /// when the declaration was accepted or has not been read yet.
+    pub host_integration_issue: Option<String>,
     /// The resolved program. The argument vector is deliberately absent: an
     /// argument can carry a credential (`--token …`) and, unlike a fixed set of
     /// env names, there is no generic way to redact one safely.
@@ -97,7 +106,7 @@ pub async fn installed_providers_handler() -> Result<Json<InstalledProvidersResp
     let directory = descriptors_dir();
     let outcome = tokio::task::spawn_blocking(move || load_descriptors(&directory))
         .await
-        .map_err(|error| AppError::Internal(format!("provider descriptor scan failed: {error}")))?;
+        .map_err(|error| AppError::internal(format!("provider descriptor scan failed: {error}")))?;
     let registry = provider_registry();
     Ok(Json(InstalledProvidersResponse {
         directory: outcome.directory.display().to_string(),
@@ -214,11 +223,13 @@ fn entry(installation: &HostInstallation, registered: bool) -> InstalledProvider
         name: agent.name.clone(),
         version: agent.version.clone(),
         description: agent.description.clone(),
+        icon_issue: installation.icon_issue().map(str::to_string),
         source_path: installation.source_path().display().to_string(),
         enabled: installation.enabled(),
         registered,
         quarantine_code: quarantine.map(|quarantine| quarantine.code.as_str().to_string()),
         quarantine_message: quarantine.map(|quarantine| quarantine.message.clone()),
+        host_integration_issue: host_integration_diagnostic(&agent.id),
         executable: installation.executable().command.display().to_string(),
     }
 }

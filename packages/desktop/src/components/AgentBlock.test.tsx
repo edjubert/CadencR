@@ -1,8 +1,14 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@/test-utils";
 import userEvent from "@testing-library/user-event";
-import { AgentBlock, buildToolResultMap } from "./AgentBlock";
-import type { AgentBlockData } from "./AgentBlock";
+import { AgentBlock } from "./AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
+import { serverBlocksToAgentBlocks } from "@/hooks/useFeatureAgentState-merge";
+import {
+  applyBlockContentBudget,
+  TRUNCATION_NOTICE,
+  WIRE_TRUNCATION_NOTICE,
+} from "@/lib/block-content-budget";
 
 // Mock InlineDiffBlock to avoid complex diff rendering
 vi.mock("./InlineDiffBlock", () => ({
@@ -42,6 +48,208 @@ describe("AgentBlock", () => {
     it("renders text content via Markdown", () => {
       render(<AgentBlock block={makeBlock({ type: "text", content: "Hello world" })} />);
       expect(screen.getByText("Hello world")).toBeInTheDocument();
+    });
+  });
+
+  describe("truncated persisted content", () => {
+    it("uses a neutral budget marker and keeps literal prompt text", () => {
+      const oldMarker = "… content truncated …";
+      const literal = `${oldMarker} (literal)`;
+      const block = applyBlockContentBudget(
+        makeBlock({ type: "user_message", content: `${literal}\n\n${"x".repeat(800)}` }),
+        150,
+      );
+      const { container, rerender } = render(<AgentBlock block={block} />);
+
+      expect(screen.getByText(literal)).toBeInTheDocument();
+      expect(container.textContent).toContain(TRUNCATION_NOTICE);
+      expect(block.content.split(oldMarker)).toHaveLength(2);
+      expect(JSON.parse(JSON.stringify(block))).toEqual({
+        id: "block-1",
+        type: "user_message",
+        content: block.content,
+        truncatedContent: true,
+      });
+
+      const updated = `A new prompt saying ${oldMarker}`;
+      rerender(<AgentBlock block={{ ...block, content: updated }} />);
+      expect(screen.getByText(updated)).toBeInTheDocument();
+    });
+
+    it("omits only the root wire suffix and keeps a matching literal earlier in the preview", () => {
+      const literal = `Literal example ${WIRE_TRUNCATION_NOTICE}`;
+      const content = `${literal}\n\n${"x".repeat(64_000)}${WIRE_TRUNCATION_NOTICE}`;
+      const [block] = serverBlocksToAgentBlocks([
+        { id: "msg-42", type: "code", content, truncatedContent: true, fullContentBytes: 70_000 },
+      ]);
+      const { container } = render(<AgentBlock block={block} />);
+
+      expect(container.textContent).toContain(literal);
+      expect(container.textContent?.split(WIRE_TRUNCATION_NOTICE)).toHaveLength(2);
+      expect(screen.getByRole("button", { name: "Show all" })).toBeInTheDocument();
+      expect(block.content).toBe(content);
+      expect(JSON.stringify(block).split(WIRE_TRUNCATION_NOTICE)).toHaveLength(3);
+    });
+
+    it("keeps matching wire suffixes inside a structured prompt preview", () => {
+      const literal = `What does ${WIRE_TRUNCATION_NOTICE}`;
+      const content = JSON.stringify([{ type: "text", text: literal }]);
+      const [block] = serverBlocksToAgentBlocks([
+        {
+          id: "msg-42",
+          type: "user_message",
+          content,
+          truncatedContent: true,
+          fullContentBytes: 70_000,
+        },
+      ]);
+      render(<AgentBlock block={block} />);
+
+      expect(screen.getByText(literal)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Show all" })).toBeInTheDocument();
+    });
+
+    it("renders a text preview through its renderer without fetching automatically", () => {
+      render(
+        <AgentBlock
+          block={makeBlock({
+            id: "msg-42",
+            type: "text",
+            content: "# Preview only",
+            truncatedContent: true,
+          })}
+        />,
+      );
+
+      expect(screen.getByRole("heading", { name: "Preview only" })).toBeInTheDocument();
+      expect(screen.getByText("Truncated")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Show all" })).toBeInTheDocument();
+    });
+
+    it("never surfaces a truncated tool call the stream hides", () => {
+      for (const toolName of ["TodoWrite", "update_plan"]) {
+        const { unmount } = render(
+          <AgentBlock
+            block={makeBlock({
+              id: `msg-${toolName}`,
+              type: "tool_call",
+              toolName,
+              content: "{}",
+              toolArgs: "{}",
+              truncatedContent: true,
+            })}
+          />,
+        );
+        expect(screen.queryByText(/Truncated/)).not.toBeInTheDocument();
+        unmount();
+      }
+    });
+
+    it("draws a truncated prompt without the actions that would resend it cut", () => {
+      const control = render(
+        <AgentBlock
+          block={makeBlock({
+            id: "msg-49",
+            type: "user_message",
+            content: JSON.stringify([{ type: "text", text: "whole prompt" }]),
+          })}
+        />,
+      );
+      expect(screen.getByTitle("Copy as Markdown")).toBeInTheDocument();
+      control.unmount();
+
+      render(
+        <AgentBlock
+          block={makeBlock({
+            id: "msg-47",
+            type: "user_message",
+            content: JSON.stringify([{ type: "text", text: "see screenshot" }]),
+            truncatedContent: true,
+          })}
+        />,
+      );
+
+      expect(screen.getByText("see screenshot")).toBeInTheDocument();
+      expect(screen.queryByTitle("Copy as Markdown")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Show all" })).toBeInTheDocument();
+    });
+
+    it("hides the truncation line under a card the policy folded", () => {
+      render(
+        <AgentBlock
+          block={makeBlock({
+            id: "msg-48",
+            type: "thinking",
+            content: "long thought",
+            truncatedContent: true,
+          })}
+          verbosityMode="collapsed"
+          isCollapsedByPolicy
+        />,
+      );
+
+      expect(screen.queryByText(/Truncated/)).not.toBeInTheDocument();
+    });
+
+    it("states the full size the server reported", () => {
+      render(
+        <AgentBlock
+          block={makeBlock({
+            id: "msg-46",
+            type: "text",
+            content: "preview",
+            truncatedContent: true,
+            fullContentBytes: 1_468_006,
+          })}
+        />,
+      );
+
+      expect(screen.getByText("Truncated · 1.4 MB")).toBeInTheDocument();
+    });
+
+    it("gates a truncated file-change tool before its normal renderer", () => {
+      render(
+        <AgentBlock
+          block={makeBlock({
+            id: "msg-43",
+            type: "tool_call",
+            toolName: "Write",
+            content: JSON.stringify({ file_path: "src/foo.ts", content: "partial" }),
+            toolArgs: JSON.stringify({ file_path: "src/foo.ts", content: "partial" }),
+            truncatedContent: true,
+          })}
+        />,
+      );
+
+      expect(screen.queryByTestId("inline-diff")).not.toBeInTheDocument();
+      expect(screen.getByText("Write")).toBeInTheDocument();
+      expect(screen.queryByText("partial")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Show all" })).toBeInTheDocument();
+    });
+
+    it("gates truncated Bash arguments but leaves truncated output on the existing path", () => {
+      const call = makeBlock({
+        id: "msg-44",
+        type: "tool_call",
+        toolName: "Bash",
+        toolUseId: "bash-1",
+        content: JSON.stringify({ command: "pwd" }),
+        toolArgs: JSON.stringify({ command: "pwd" }),
+      });
+      const result = makeBlock({
+        id: "msg-45",
+        type: "tool_result",
+        sourceToolName: "Bash",
+        toolUseId: "bash-1",
+        content: JSON.stringify({ output: "preview" }),
+        truncatedContent: true,
+      });
+      const { rerender } = render(<AgentBlock block={{ ...call, truncatedContent: true }} />);
+      expect(screen.getByRole("button", { name: "Show all" })).toBeInTheDocument();
+
+      rerender(<AgentBlock block={call} toolResultMap={new Map([["bash-1", result]])} />);
+      expect(screen.getByText("pwd")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Show all" })).not.toBeInTheDocument();
     });
   });
 
@@ -544,30 +752,6 @@ describe("AgentBlock", () => {
 
       expect(screen.getByText("Read")).toBeInTheDocument();
       expect(screen.getByText("packages/service/src/main.rs")).toBeInTheDocument();
-    });
-  });
-
-  describe("buildToolResultMap", () => {
-    it("builds a map of toolUseId to tool_result blocks", () => {
-      const blocks = [
-        makeBlock({ type: "tool_call", toolName: "Bash", toolUseId: "tu-1" }),
-        makeBlock({
-          id: "r1",
-          type: "tool_result",
-          content: "out",
-          toolUseId: "tu-1",
-          sourceToolName: "Bash",
-        }),
-        makeBlock({ type: "text", content: "hello" }),
-      ];
-      const map = buildToolResultMap(blocks);
-      expect(map.size).toBe(1);
-      expect(map.get("tu-1")?.content).toBe("out");
-    });
-
-    it("returns empty map when no tool_results exist", () => {
-      const map = buildToolResultMap([makeBlock({ type: "text", content: "hi" })]);
-      expect(map.size).toBe(0);
     });
   });
 });

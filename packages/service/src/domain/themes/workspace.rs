@@ -17,35 +17,29 @@
 //!    default). A worktree would hand the agent a *copy* of the theme somewhere
 //!    else, and the live app would go on painting from a file nobody edits.
 //!
-//! `projects.kind = 'theme'` hides none of this — it is how the theme finds its
-//! project again, to open it, rename it and delete it.
+//! New authoring projects remain ordinary `kind = 'user'` projects and carry a
+//! typed theme identity. Legacy `kind = 'theme'` rows remain readable without
+//! being reclassified or backfilled.
 
+use crate::shared::discard::IgnoreClosed;
 use std::path::Path;
 
 use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
-use crate::domain::projects::models::THEME_PROJECT_KIND;
+use crate::domain::projects::authoring_workspace::{self, AuthoredFolder};
+use crate::domain::projects::models::{ProjectAuthoringTarget, THEME_PROJECT_KIND};
 use crate::error::AppError;
-use crate::shared::git_cli::{run_git, run_git_with_env};
+use crate::shared::git_cli::ensure_repository_with_initial_commit;
 
 use super::{paths, scaffold};
 
-/// Cadencr authors the first commit itself: a fresh theme repository inherits no
-/// identity of its own, and `git commit` refuses without one.
-const COMMIT_IDENTITY: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "Cadencr"),
-    ("GIT_AUTHOR_EMAIL", "themes@cadencr.local"),
-    ("GIT_COMMITTER_NAME", "Cadencr"),
-    ("GIT_COMMITTER_EMAIL", "themes@cadencr.local"),
-];
+/// Cadencr authors the first commit itself.
+const COMMIT_EMAIL: &str = "themes@cadencr.local";
 
 /// Atomic saves stage through `.theme.json.tmp`; it exists for microseconds and
 /// is nobody's change.
 const GITIGNORE: &str = ".*.tmp\n";
-
-const DEFAULT_WORKTREE_MODE: &str = "default_worktree_mode";
-const WORKTREE_SKIP: &str = "skip";
 
 /// Where a theme is edited. The renderer needs all three to route to the
 /// conversation; the ws session id is derived from `feature_id`.
@@ -72,23 +66,26 @@ pub async fn ensure(pool: &SqlitePool, theme_id: &str) -> Result<ThemeWorkspace,
     let cwd = dir.to_string_lossy().to_string();
     let label = theme_label(&theme).unwrap_or_else(|| theme_id.to_string());
 
+    let folder = authored_folder(theme_id, &cwd);
+    let existing_project = folder.find_project(pool).await?;
     ensure_repository(&dir).await?;
     // After the repository, so the first commit is the theme alone. The agent
     // that is about to work here has only this folder to go on, and `theme.json`
     // does not explain itself — see `scaffold`.
     scaffold::refresh(&dir).await?;
     let name = project_name(Some(&label), theme_id);
-    let project_id = ensure_project(pool, &name, &cwd).await?;
+    let project_id = folder.ensure_project(pool, existing_project, &name).await?;
     // Not only at creation: the theme may have been renamed while nothing was
     // watching — by the user's own editor, or before this ran at all.
     rename_project(pool, project_id, &name).await?;
-    let (feature_id, created) = ensure_feature(pool, project_id, &label).await?;
+    let (feature_id, created) =
+        authoring_workspace::ensure_conversation(pool, project_id, &label).await?;
     // Asserted on every open, not only at creation. These two settings are what
     // keep the agent editing the live theme, and a failure between creating the
     // project and writing them would otherwise leave them missing for good —
     // the next conversation started here would get a worktree and repaint
     // nothing.
-    apply_worktree_settings(pool, project_id, feature_id).await?;
+    authoring_workspace::apply_worktree_skip(pool, project_id, feature_id).await?;
     Ok(ThemeWorkspace {
         project_id,
         feature_id,
@@ -117,7 +114,7 @@ pub async fn watch_renames(
         match events.recv().await {
             Ok(event) => match sync_project_name(&pool, &event.id).await {
                 Ok(true) => {
-                    let _ = renamed.send(event);
+                    renamed.send(event).ignore_closed();
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -142,7 +139,7 @@ pub async fn sync_project_name(pool: &SqlitePool, theme_id: &str) -> Result<bool
         return Ok(false);
     };
     let cwd = dir.to_string_lossy().to_string();
-    let Some(project_id) = find_project(pool, &cwd).await? else {
+    let Some(project_id) = authored_folder(theme_id, &cwd).find_project(pool).await? else {
         return Ok(false);
     };
     let theme = super::store::get(theme_id).await?;
@@ -158,19 +155,10 @@ async fn rename_project(pool: &SqlitePool, project_id: i64, name: &str) -> Resul
     if current.as_deref() == Some(name) {
         return Ok(false);
     }
-    // A project's settings live in a file named after the project, so the
-    // document has to travel with the name — otherwise every setting on this
-    // project (its provider, its model, …) is left behind in a file the app
-    // will never read again. Before the rename, so a failure changes nothing.
-    crate::domain::settings_store::project_rename(pool, project_id, name).await?;
-    sqlx::query("UPDATE projects SET name = ? WHERE id = ?")
-        .bind(name)
-        .bind(project_id)
-        .execute(pool)
-        .await?;
+    crate::domain::projects::relocation::rename(pool, project_id, name).await?;
     // The document may have stayed put — it can already belong to a project of
     // the new name. Re-assert what a theme project cannot work without.
-    apply_project_defaults(pool, project_id).await?;
+    authoring_workspace::apply_project_worktree_skip(pool, project_id).await?;
     Ok(true)
 }
 
@@ -183,10 +171,14 @@ async fn rename_project(pool: &SqlitePool, project_id: i64, name: &str) -> Resul
 pub async fn remove(pool: &SqlitePool, theme_id: &str) -> Result<(), AppError> {
     let dir = paths::theme_dir(theme_id)?;
     let cwd = dir.to_string_lossy().to_string();
-    let Some(project_id) = find_project(pool, &cwd).await? else {
+    let Some(project_id) = authored_folder(theme_id, &cwd).find_project(pool).await? else {
         return Ok(());
     };
-    crate::domain::projects::repository::delete_project(pool, project_id).await
+    // Leases its custom tabs may hold go at their next renewal, refused once
+    // the conversation is gone.
+    crate::domain::projects::repository::delete_project(pool, project_id)
+        .await
+        .map(drop)
 }
 
 fn theme_label(theme: &super::models::UserTheme) -> Option<String> {
@@ -197,22 +189,11 @@ fn theme_label(theme: &super::models::UserTheme) -> Option<String> {
         .or_else(|| theme.label.clone())
 }
 
-/// The sidebar name for a theme's project.
-///
-/// Prefixed rather than bare, for one reason that matters: project settings are
-/// stored in a file named after the project, so a theme sharing a name with one
-/// of the user's own projects would share its settings — including the worktree
-/// default below. The prefix also answers, in the one line the sidebar shows,
-/// why this project exists.
-///
-/// A label that a project name is not allowed to contain — the same shapes
-/// `projects::service` rejects — falls back to the slug the theme is stored
-/// under, which is a valid name by construction.
+/// The sidebar name for a theme's project: `Theme: <label>` (see
+/// [`authoring_workspace::prefixed_name`] for why it is prefixed). The prefix
+/// also answers, in the one line the sidebar shows, why this project exists.
 fn project_name(label: Option<&str>, theme_id: &str) -> String {
-    let trimmed = label.unwrap_or_default().trim();
-    let usable =
-        !trimmed.is_empty() && !trimmed.contains("..") && !trimmed.contains(['/', '\\', '\0']);
-    format!("Theme: {}", if usable { trimmed } else { theme_id })
+    authoring_workspace::prefixed_name("Theme", label, theme_id)
 }
 
 /// Make the theme directory a repository, once. A theme project without git
@@ -223,111 +204,35 @@ async fn ensure_repository(dir: &Path) -> Result<(), AppError> {
         return Ok(());
     }
     std::fs::write(dir.join(".gitignore"), GITIGNORE)
-        .map_err(|e| AppError::Internal(format!("failed to write the theme's .gitignore: {e}")))?;
-    run_git(&["init", "-q", "-b", "main"], dir).await?;
-    run_git(&["add", "-A"], dir).await?;
-    // `-c commit.gpgsign=false`: this commit is Cadencr's, not the user's, and a
-    // global signing config would otherwise stop it on a key prompt.
-    run_git_with_env(
-        &["-c", "commit.gpgsign=false", "commit", "-qm", "New theme"],
-        dir,
-        &COMMIT_IDENTITY,
-    )
-    .await?;
-    Ok(())
+        .map_err(|e| AppError::internal(format!("failed to write the theme's .gitignore: {e}")))?;
+    ensure_repository_with_initial_commit(dir, COMMIT_EMAIL, "New theme").await
 }
 
-async fn find_project(pool: &SqlitePool, cwd: &str) -> Result<Option<i64>, AppError> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM projects WHERE path = ? AND kind = ?")
-            .bind(cwd)
-            .bind(THEME_PROJECT_KIND)
-            .fetch_optional(pool)
-            .await?,
-    )
-}
-
-async fn ensure_project(pool: &SqlitePool, name: &str, cwd: &str) -> Result<i64, AppError> {
-    if let Some(id) = find_project(pool, cwd).await? {
-        return Ok(id);
+/// The theme folder as an authored project. Legacy `kind = 'theme'` rows at
+/// the folder still count as its project.
+fn authored_folder<'a>(theme_id: &'a str, cwd: &'a str) -> AuthoredFolder<'a> {
+    AuthoredFolder {
+        target: ProjectAuthoringTarget::Theme,
+        plugin_id: theme_id,
+        cwd,
+        legacy_kind: Some(THEME_PROJECT_KIND),
+        conflict: project_conflict,
     }
-    Ok(
-        sqlx::query_scalar("INSERT INTO projects (name, path, kind) VALUES (?, ?, ?) RETURNING id")
-            .bind(name)
-            .bind(cwd)
-            .bind(THEME_PROJECT_KIND)
-            .fetch_one(pool)
-            .await?,
-    )
 }
 
-/// Both halves of "edit the theme where it lives": the project default, so every
-/// conversation started here inherits it, and the conversation's own setting.
-async fn apply_worktree_settings(
-    pool: &SqlitePool,
-    project_id: i64,
-    feature_id: i64,
-) -> Result<(), AppError> {
-    apply_project_defaults(pool, project_id).await?;
-    crate::domain::features::repository::upsert_feature_setting(
-        pool,
-        feature_id,
-        "worktree_mode",
-        WORKTREE_SKIP,
+fn project_conflict(theme_id: &str, reason: &str) -> AppError {
+    AppError::coded(
+        axum::http::StatusCode::CONFLICT,
+        "THEME_PROJECT_OWNERSHIP_CONFLICT",
+        format!("cannot open theme `{theme_id}` because {reason}"),
     )
-    .await
-}
-
-/// Every conversation started here, not just the first, has to edit the theme in
-/// place — see the module header.
-///
-/// Read before write, unlike most setters: the settings dir is watched, and a
-/// write that changes nothing still fans a settings refetch across every open
-/// conversation. This runs on every open, so the common case has to be silent.
-async fn apply_project_defaults(pool: &SqlitePool, project_id: i64) -> Result<(), AppError> {
-    let current =
-        crate::domain::settings_store::project_get(pool, project_id, DEFAULT_WORKTREE_MODE).await?;
-    if current.as_deref() == Some(WORKTREE_SKIP) {
-        return Ok(());
-    }
-    crate::domain::projects::repository::set_project_setting(
-        pool,
-        project_id,
-        DEFAULT_WORKTREE_MODE,
-        WORKTREE_SKIP,
-    )
-    .await
-}
-
-/// The theme's conversation, and whether this call is what created it.
-async fn ensure_feature(
-    pool: &SqlitePool,
-    project_id: i64,
-    title: &str,
-) -> Result<(i64, bool), AppError> {
-    let existing: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM features WHERE project_id = ? ORDER BY id LIMIT 1")
-            .bind(project_id)
-            .fetch_optional(pool)
-            .await?;
-    if let Some(id) = existing {
-        return Ok((id, false));
-    }
-    let feature_id: i64 = sqlx::query_scalar(
-        "INSERT INTO features (project_id, title, status, type) \
-         VALUES (?, ?, 'active', 'ws-session') RETURNING id",
-    )
-    .bind(project_id)
-    .bind(title)
-    .fetch_one(pool)
-    .await?;
-    Ok((feature_id, true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::themes::test_support::{dracula_css_vars, dracula_xterm};
+    use crate::shared::git_cli::run_git;
 
     async fn pool() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -371,6 +276,17 @@ mod tests {
             .expect("name")
     }
 
+    async fn project_identity_of(
+        pool: &SqlitePool,
+        project_id: i64,
+    ) -> (String, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT kind, authoring_target, plugin_id FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_one(pool)
+            .await
+            .expect("identity")
+    }
+
     #[tokio::test]
     async fn creates_a_project_rooted_in_the_theme_folder() {
         let pool = pool().await;
@@ -384,6 +300,14 @@ mod tests {
         assert_eq!(
             project_name_of(&pool, workspace.project_id).await,
             "Theme: My Theme"
+        );
+        assert_eq!(
+            project_identity_of(&pool, workspace.project_id).await,
+            (
+                "user".to_string(),
+                Some("theme".to_string()),
+                Some("my-theme".to_string())
+            )
         );
 
         // Both, not either: the feature setting governs this conversation, and
@@ -406,6 +330,23 @@ mod tests {
             (feature_mode.as_str(), project_mode.as_deref()),
             ("skip", Some("skip")),
             "a worktree would hide the edits from the running app"
+        );
+    }
+
+    #[tokio::test]
+    async fn numeric_leading_theme_ids_are_valid_authoring_identity() {
+        let pool = pool().await;
+        let id = create_theme("2026 Theme").await;
+        let workspace = ensure(&pool, &id).await.expect("ensures numeric id");
+
+        assert_eq!(id, "2026-theme");
+        assert_eq!(
+            project_identity_of(&pool, workspace.project_id).await,
+            (
+                "user".to_string(),
+                Some("theme".to_string()),
+                Some("2026-theme".to_string())
+            )
         );
     }
 
@@ -476,6 +417,55 @@ mod tests {
         let second = ensure(&pool, &id).await.expect("ensures again");
         assert_eq!(first.feature_id, second.feature_id);
         assert_eq!(first.project_id, second.project_id);
+    }
+
+    #[tokio::test]
+    async fn legacy_theme_projects_remain_legacy_when_reopened() {
+        let pool = pool().await;
+        let id = create_theme("My Theme").await;
+        let cwd = paths::theme_dir(&id).unwrap().to_string_lossy().to_string();
+        let project_id: i64 = sqlx::query_scalar(
+            "INSERT INTO projects (name, path, kind) VALUES ('Legacy', ?, 'theme') RETURNING id",
+        )
+        .bind(&cwd)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let workspace = ensure(&pool, &id).await.expect("opens legacy project");
+
+        assert_eq!(workspace.project_id, project_id);
+        assert_eq!(
+            project_identity_of(&pool, project_id).await,
+            ("theme".to_string(), None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn another_projects_marker_cannot_adopt_the_theme_folder() {
+        let pool = pool().await;
+        let id = create_theme("My Theme").await;
+        let cwd = paths::theme_dir(&id).unwrap().to_string_lossy().to_string();
+        crate::domain::projects::service::create_author_project()
+            .pool(&pool)
+            .name("Other")
+            .path(&cwd)
+            .authoring_target(crate::domain::projects::models::ProjectAuthoringTarget::Provider)
+            .plugin_id("other-provider")
+            .call()
+            .await
+            .unwrap();
+
+        let error = ensure(&pool, &id)
+            .await
+            .expect_err("ownership must conflict");
+        assert!(matches!(
+            error,
+            AppError::Coded {
+                code: "THEME_PROJECT_OWNERSHIP_CONFLICT",
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

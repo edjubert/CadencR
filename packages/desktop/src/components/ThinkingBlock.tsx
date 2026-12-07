@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { memo, useMemo, useState } from "react";
 import type { ReactElement } from "react";
 import { BrainIcon, ChevronRightIcon } from "lucide-react";
@@ -6,13 +7,37 @@ import { cn } from "@/lib/utils";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import { useStreamingMarkdownThrottle } from "@/hooks/useStreamingMarkdownThrottle";
 
-/** First non-empty line of the reasoning, stripped of leading markdown markers,
- * used as a one-line preview next to the "Thinking" label when collapsed.
- * Matches only up to the first newline so the cost stays constant regardless of
- * how long the accumulated reasoning grows. */
+/** First non-empty line of the reasoning, stripped of leading markdown markers
+ * and bold marks (reasoning often opens on a `**Heading**`), used as a one-line
+ * preview next to the "Thinking" label when collapsed. Matches only up to the
+ * first newline so the cost stays constant regardless of how long the
+ * accumulated reasoning grows. */
 export function thinkingPreview(content: string): string {
   const firstLine = /^[^\n]*\S[^\n]*/m.exec(content)?.[0] ?? "";
-  return firstLine.trim().replace(/^(?:#+|[-*>]|\d+\.)\s+/, "");
+  return firstLine
+    .trim()
+    .replace(/^(?:#+|[-*>]|\d+\.)\s+/, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1");
+}
+
+/** Longest head of a live line worth keeping: a one-line summary truncates it. */
+const LIVE_LINE_HEAD = 300;
+
+/** The reasoning's newest non-empty line, cleaned like `thinkingPreview`: what
+ * a one-line summary shows while the block still streams, so a single long
+ * block (Haiku reasons in one) advances instead of repeating its opening. Scans
+ * back from the end and keeps the line's head only, so neither the cost nor
+ * the rendered text grows with the reasoning, and a line still being written
+ * past its visible head yields the same string frame after frame. */
+export function thinkingLiveLine(content: string): string {
+  let end = content.length;
+  while (end > 0) {
+    const start = content.lastIndexOf("\n", end - 1) + 1;
+    const line = content.slice(start, Math.min(end, start + LIVE_LINE_HEAD));
+    if (line.trim()) return thinkingPreview(line);
+    end = start - 1;
+  }
+  return "";
 }
 
 interface ThinkingBlockProps {
@@ -21,6 +46,7 @@ interface ThinkingBlockProps {
   isStreaming?: boolean;
   expanded?: boolean;
   onExpandedChange?: (next: boolean) => void;
+  disableCache?: boolean;
 }
 
 export const ThinkingBlock = memo(function ThinkingBlock({
@@ -29,7 +55,9 @@ export const ThinkingBlock = memo(function ThinkingBlock({
   isStreaming,
   expanded,
   onExpandedChange,
+  disableCache,
 }: ThinkingBlockProps): ReactElement | null {
+  const { t } = useUiTranslation();
   const [internalExpanded, setInternalExpanded] = useState(true);
   const isExpanded = expanded ?? internalExpanded;
   // Throttle re-parse of the actively streaming thinking block (see hook).
@@ -69,7 +97,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
             isStreaming && "thinking-glow",
           )}
         >
-          Thinking
+          {t("conversation.stream.thinkingBlock.thinking", "Thinking")}
         </span>
         {!isExpanded && preview && (
           <span className="min-w-0 flex-1 truncate text-muted-foreground" title={preview}>
@@ -90,6 +118,7 @@ export const ThinkingBlock = memo(function ThinkingBlock({
             cacheKey={cacheKey}
             isStreaming={isStreaming}
             className="text-xs text-muted-foreground"
+            disableCache={disableCache}
           />
         </div>
       </CollapsibleSection>

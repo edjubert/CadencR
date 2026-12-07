@@ -13,7 +13,7 @@ use crate::error::SdkError;
 use crate::options::Options;
 use crate::transport::{find_cli, CliProcess};
 
-use super::cancelled_control::CancelledControlRequests;
+use super::permission_requests::PermissionRequests;
 use super::query_struct::Query;
 use super::reader::reader_loop;
 use super::turn_state::TurnState;
@@ -52,8 +52,11 @@ use super::wire::{build_control_request, write_to_stdin, PendingControl};
 /// ```
 pub async fn query(content: serde_json::Value, mut options: Options) -> Result<Query, SdkError> {
     let cli_path = find_cli(options.path_to_cli.as_deref()).await?;
-    let configured_mcp_servers =
-        crate::mcp_discovery::configured_mcp_servers(&options.cwd, options.mcp_servers.as_ref());
+    let configured_mcp_servers = crate::mcp_discovery::configured_mcp_servers(
+        &options.cwd,
+        options.mcp_servers.as_ref(),
+        options.user_config_file.as_deref(),
+    );
     let configured_mcp_names = configured_mcp_servers
         .iter()
         .map(|server| format!("{}:{}", server.name, server.status))
@@ -69,6 +72,7 @@ pub async fn query(content: serde_json::Value, mut options: Options) -> Result<Q
 
     // Capture PID before moving process into reader loop.
     let pid = process.pid();
+    let process_ended = process.ended();
     info!(pid = ?pid, cli = %cli_path.display(), "CLI process spawned");
 
     // Take stdin out of the process — Query and the reader loop share it
@@ -83,13 +87,12 @@ pub async fn query(content: serde_json::Value, mut options: Options) -> Result<Q
 
     // Set up channel and shared state
     let (tx, rx) = mpsc::channel(256);
-    let (interrupt_tx, interrupt_rx) = mpsc::channel(4);
     let (kill_tx, kill_rx) = mpsc::channel(1);
     let session_id = Arc::new(Mutex::new(None));
     let mcp_servers = Arc::new(Mutex::new(Vec::new()));
     let turn_state = Arc::new(Mutex::new(TurnState::AgentWorking));
     let pending_control: PendingControl = Arc::new(Mutex::new(HashMap::new()));
-    let cancelled_control_requests = CancelledControlRequests::default();
+    let permission_requests = PermissionRequests::default();
     let control_request_counter = Arc::new(AtomicU64::new(0));
 
     // Spawn background reader
@@ -102,9 +105,8 @@ pub async fn query(content: serde_json::Value, mut options: Options) -> Result<Q
         Arc::clone(&mcp_servers),
         Arc::clone(&turn_state),
         Arc::clone(&pending_control),
-        cancelled_control_requests.clone(),
+        permission_requests.clone(),
         cancel_token.clone(),
-        interrupt_rx,
         kill_rx,
     ));
 
@@ -118,10 +120,10 @@ pub async fn query(content: serde_json::Value, mut options: Options) -> Result<Q
         pending_control,
         control_request_counter,
         reader_task: Some(reader_task),
-        interrupt_tx,
         kill_tx,
         _cancel_token: cancel_token,
         pid,
+        process_ended,
     };
 
     send_initialize_and_first_prompt(&query, &options, content).await?;
@@ -340,7 +342,10 @@ echo '{{"type":"result","subtype":"success","uuid":"u2","session_id":"s","durati
         )
     }
 
-    async fn capture_initialize_request(system_prompt: Option<String>) -> serde_json::Value {
+    async fn capture_initialize_request(
+        system_prompt: Option<String>,
+        append_system_prompt: Option<String>,
+    ) -> serde_json::Value {
         let dir = TempDir::new().unwrap();
         let captured = dir.path().join("init.json");
         let script_path = write_mock_cli(dir.path(), &init_capture_script(&captured));
@@ -348,6 +353,7 @@ echo '{{"type":"result","subtype":"success","uuid":"u2","session_id":"s","durati
             path_to_cli: Some(script_path),
             mcp_servers: Some(mock_mcp_servers()),
             system_prompt,
+            append_system_prompt,
             ..Options::default()
         };
         let mut q = query(serde_json::Value::String("hi".into()), options)
@@ -363,7 +369,7 @@ echo '{{"type":"result","subtype":"success","uuid":"u2","session_id":"s","durati
     /// omitted entirely (CLI then uses its full default preset).
     #[tokio::test]
     async fn initialize_omits_system_prompt_when_unset() {
-        let req = capture_initialize_request(None).await;
+        let req = capture_initialize_request(None, None).await;
         assert_eq!(req["request"]["subtype"], "initialize");
         assert!(
             req["request"].get("systemPrompt").is_none(),
@@ -372,8 +378,18 @@ echo '{{"type":"result","subtype":"success","uuid":"u2","session_id":"s","durati
     }
 
     #[tokio::test]
+    async fn initialize_omits_system_prompt_when_only_append_system_prompt_is_set() {
+        let req = capture_initialize_request(None, Some("Use rich Markdown".to_string())).await;
+        assert_eq!(req["request"]["subtype"], "initialize");
+        assert!(
+            req["request"].get("systemPrompt").is_none(),
+            "append_system_prompt must not populate initialize.systemPrompt, got: {req}"
+        );
+    }
+
+    #[tokio::test]
     async fn initialize_includes_system_prompt_when_set() {
-        let req = capture_initialize_request(Some("custom prompt".to_string())).await;
+        let req = capture_initialize_request(Some("custom prompt".to_string()), None).await;
         assert_eq!(req["request"]["subtype"], "initialize");
         assert_eq!(req["request"]["systemPrompt"], "custom prompt");
     }

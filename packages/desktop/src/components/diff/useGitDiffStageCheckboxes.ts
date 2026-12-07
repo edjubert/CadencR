@@ -2,103 +2,24 @@ import { useEffect, useMemo, useRef } from "react";
 import type { FileTree } from "@pierre/trees";
 import { FileStageState, type ChangedFile } from "@/api/generated";
 import { useFileTreeShadowStylesheet } from "@/components/file-tree/useFileTreeShadowStylesheet";
-import {
-  getGitFileActionAvailability,
-  type GitFileIndexAction,
-  type GitFileIndexActions,
-} from "./useGitFileIndexActions";
+import { getGitFileActionAvailability, type GitFileIndexActions } from "./useGitFileIndexActions";
+import { parseGitTreePath } from "@/lib/git-display-path";
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import { resolvedStageState } from "./useGitDiffFileTreeModel";
 import { useGitStageControlState, type GitStageControlState } from "./useGitStageControlState";
+import {
+  CHECKBOX_ATTR,
+  GIT_DIFF_TREE_CSS,
+  GIT_DIFF_TREE_STAGE_CSS,
+  LOADER_ATTR,
+} from "./gitDiffTreeShadowCss";
 
-const CHECKBOX_ATTR = "data-cadencr-stage-checkbox";
 const PATH_ATTR = "data-cadencr-stage-path";
-const LOADER_ATTR = "data-cadencr-stage-loader";
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const ROW_SELECTOR = "[data-item-path][data-item-type]";
 
-/** Search chrome + checkbox layout for the git diff file tree shadow root. */
-export const GIT_DIFF_TREE_SHADOW_CSS = `
-[data-file-tree-search-container] {
-  padding: var(--trees-padding-inline);
-  margin-bottom: 0;
-}
-[data-item-section="spacing-item"] {
-  border-inline-start-color: transparent !important;
-}
-[data-item-type="file"] {
-  padding-inline-start: 2px;
-}
-[data-item-type="file"]::before {
-  content: "";
-  width: calc(13px + 10px);
-  flex: 0 0 calc(13px + 10px);
-}
-[data-item-type="file"]:has(> input[${CHECKBOX_ATTR}])::before {
-  display: none;
-}
-[data-item-type="file"]:has(> [${LOADER_ATTR}])::before {
-  display: none;
-}
-[${CHECKBOX_ATTR}] {
-  appearance: auto;
-  box-sizing: border-box;
-  width: 13px;
-  height: 13px;
-  margin: 0 6px 0 4px;
-  flex-shrink: 0;
-  align-self: center;
-  accent-color: var(--primary);
-  cursor: pointer;
-}
-[${CHECKBOX_ATTR}]:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
-[${LOADER_ATTR}] {
-  width: 13px;
-  height: 13px;
-  margin: 0 6px 0 4px;
-  flex: 0 0 13px;
-  align-self: center;
-  color: var(--trees-fg-muted);
-}
-[${LOADER_ATTR}] svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-  animation: cadencr-stage-spinner 800ms linear infinite;
-}
-[data-item-section="decoration"] > span {
-  display: inline-flex;
-  width: 12px;
-  height: 12px;
-  flex: 0 0 12px;
-  font-size: 0;
-  color: var(--trees-git-modified-color);
-}
-[data-item-section="decoration"] > span::before {
-  content: "";
-  width: 100%;
-  height: 100%;
-  background-color: currentColor;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cg fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3'/%3E%3Cpath d='M12 9v4'/%3E%3Cpath d='M12 17h.01'/%3E%3C/g%3E%3C/svg%3E") center / contain no-repeat;
-}
-@keyframes cadencr-stage-spinner {
-  to {
-    transform: rotate(360deg);
-  }
-}
-`;
-
-/** Search-only chrome when stage checkboxes are off (e.g. branch compare). */
-export const GIT_DIFF_TREE_SEARCH_CSS = `
-[data-file-tree-search-container] {
-  padding: var(--trees-padding-inline);
-  margin-bottom: 0;
-}
-`;
-
-function checkboxVisualState(stageState: ReturnType<typeof resolvedStageState>): {
+/** A file's stage checkbox: staged checked, partly staged mixed; `null` when it has none. */
+export function checkboxVisualState(stageState: ReturnType<typeof resolvedStageState>): {
   checked: boolean;
   indeterminate: boolean;
 } | null {
@@ -121,13 +42,8 @@ function ensureCheckboxInput(row: HTMLElement): HTMLInputElement {
   return input;
 }
 
-function stageActionLabel(path: string, action: GitFileIndexAction): string {
-  return `${action === "stage" ? "Staging" : "Unstaging"} ${path}`;
-}
-
-function createLoader(path: string, action: GitFileIndexAction): HTMLSpanElement {
+function createLoader(label: string): HTMLSpanElement {
   const loader = document.createElement("span");
-  const label = stageActionLabel(path, action);
   loader.setAttribute(LOADER_ATTR, "");
   loader.setAttribute("role", "status");
   loader.setAttribute("aria-label", label);
@@ -148,16 +64,15 @@ function createLoader(path: string, action: GitFileIndexAction): HTMLSpanElement
   return loader;
 }
 
-function ensureStageLoader(row: HTMLElement, path: string, action: GitFileIndexAction): void {
+function ensureStageLoader(row: HTMLElement, label: string): void {
   row.querySelector(`input[${CHECKBOX_ATTR}]`)?.remove();
   const existing = row.querySelector<HTMLElement>(`:scope > [${LOADER_ATTR}]`);
-  const label = stageActionLabel(path, action);
   if (existing) {
     if (existing.getAttribute("aria-label") !== label) existing.setAttribute("aria-label", label);
     if (existing.title !== label) existing.title = label;
     return;
   }
-  const loader = createLoader(path, action);
+  const loader = createLoader(label);
   const icon = row.querySelector('[data-item-section="icon"]');
   if (icon) icon.before(loader);
   else row.prepend(loader);
@@ -172,6 +87,7 @@ function syncRowAdornments(
   row: HTMLElement,
   file: ChangedFile | undefined,
   controlState: GitStageControlState,
+  t: UiTranslator,
 ): void {
   const path = row.getAttribute("data-item-path");
   if (!path || !file) {
@@ -185,16 +101,21 @@ function syncRowAdornments(
     return;
   }
 
+  // `path` is the row's (escaped) tree path, for labels; actions take the real one.
   const pendingAction = controlState.pendingAction;
-  if (controlState.pendingPath === path && pendingAction) {
-    ensureStageLoader(row, path, pendingAction);
+  if (controlState.pendingPath === file.file && pendingAction) {
+    const label =
+      pendingAction === "stage"
+        ? t("workspace.git.stageCheckbox.stagingFile", "Staging {{path}}", { path })
+        : t("workspace.git.stageCheckbox.unstagingFile", "Unstaging {{path}}", { path });
+    ensureStageLoader(row, label);
     return;
   }
 
   row.querySelector(`[${LOADER_ATTR}]`)?.remove();
   const input = ensureCheckboxInput(row);
-  if (input.getAttribute(PATH_ATTR) !== path) input.setAttribute(PATH_ATTR, path);
-  const label = `Stage ${path}`;
+  if (input.getAttribute(PATH_ATTR) !== file.file) input.setAttribute(PATH_ATTR, file.file);
+  const label = t("workspace.git.gitDiffFileHeaderActions.stagePath", "Stage {{path}}", { path });
   if (input.getAttribute("aria-label") !== label) input.setAttribute("aria-label", label);
   const availability = getGitFileActionAvailability(stageState);
   const canToggle =
@@ -209,9 +130,10 @@ function syncAllStageRows(
   shadowRoot: ShadowRoot,
   byPath: ReadonlyMap<string, ChangedFile>,
   controlState: GitStageControlState,
+  t: UiTranslator,
 ): void {
   for (const row of shadowRoot.querySelectorAll<HTMLElement>(ROW_SELECTOR)) {
-    syncStageRow(row, byPath, controlState);
+    syncStageRow(row, byPath, controlState, t);
   }
 }
 
@@ -219,10 +141,15 @@ function syncStageRow(
   row: HTMLElement,
   byPath: ReadonlyMap<string, ChangedFile>,
   controlState: GitStageControlState,
+  t: UiTranslator,
 ): void {
+  // Rows carry the tree's escaped path (`displayGitTreePath`); files are keyed by the real one.
   const path = row.getAttribute("data-item-path");
-  const file = row.getAttribute("data-item-type") === "file" && path ? byPath.get(path) : undefined;
-  syncRowAdornments(row, file, controlState);
+  const file =
+    row.getAttribute("data-item-type") === "file" && path
+      ? byPath.get(parseGitTreePath(path))
+      : undefined;
+  syncRowAdornments(row, file, controlState, t);
 }
 
 function shadowRootOf(model: FileTree): ShadowRoot | null {
@@ -276,6 +203,22 @@ function observeStageCheckboxRows(
   return () => observer.disconnect();
 }
 
+/**
+ * What a tap on a file's stage checkbox asks Git for: a staged or partly
+ * staged file is unstaged, anything else staged (a conflicted file with the
+ * warning that it still holds conflicts).
+ */
+export function toggleFileStage(file: ChangedFile, actions: GitFileIndexActions): void {
+  const stageState = resolvedStageState(file);
+  const visual = checkboxVisualState(stageState);
+  if (!visual) return;
+  if (visual.checked || visual.indeterminate) {
+    actions.reset(file.file);
+    return;
+  }
+  actions.stage(file.file, { conflicted: stageState === FileStageState.conflicted });
+}
+
 function bindStageCheckboxEvents(
   shadowRoot: ShadowRoot,
   fileByPathRef: { current: ReadonlyMap<string, ChangedFile> },
@@ -294,18 +237,12 @@ function bindStageCheckboxEvents(
     if (!path) return;
     const file = fileByPathRef.current.get(path);
     if (!file) return;
-    const stageState = resolvedStageState(file);
-    const visual = checkboxVisualState(stageState);
+    const visual = checkboxVisualState(resolvedStageState(file));
     if (!visual) return;
+    // The box shows the confirmed state until Git answers.
     target.checked = visual.checked;
     target.indeterminate = visual.indeterminate;
-    if (visual.checked || visual.indeterminate) {
-      actionsRef.current.reset(path);
-      return;
-    }
-    actionsRef.current.stage(path, {
-      conflicted: stageState === FileStageState.conflicted,
-    });
+    toggleFileStage(file, actionsRef.current);
   };
   shadowRoot.addEventListener("pointerdown", stopCheckboxEventPropagation, true);
   shadowRoot.addEventListener("click", stopCheckboxEventPropagation, true);
@@ -328,19 +265,22 @@ export function useGitDiffStageCheckboxes(
   indexActions: GitFileIndexActions,
   enabled: boolean,
 ): void {
+  const { t } = useUiTranslation();
   useFileTreeShadowStylesheet(
     model,
     "data-cadencr-git-diff-tree",
-    enabled ? GIT_DIFF_TREE_SHADOW_CSS : GIT_DIFF_TREE_SEARCH_CSS,
+    enabled ? GIT_DIFF_TREE_CSS + GIT_DIFF_TREE_STAGE_CSS : GIT_DIFF_TREE_CSS,
   );
   const fileByPath = useMemo(() => new Map(files.map((file) => [file.file, file])), [files]);
   const controlState = useGitStageControlState(indexActions, fileByPath, enabled);
   const fileByPathRef = useRef<ReadonlyMap<string, ChangedFile>>(fileByPath);
   const controlStateRef = useRef(controlState);
   const actionsRef = useRef(indexActions);
+  const translateRef = useRef(t);
   fileByPathRef.current = fileByPath;
   controlStateRef.current = controlState;
   actionsRef.current = indexActions;
+  translateRef.current = t;
 
   useEffect(() => {
     if (!enabled) {
@@ -353,11 +293,16 @@ export function useGitDiffStageCheckboxes(
     const sync = (): void => {
       const shadowRoot = shadowRootOf(model);
       if (shadowRoot) {
-        syncAllStageRows(shadowRoot, fileByPathRef.current, controlStateRef.current);
+        syncAllStageRows(
+          shadowRoot,
+          fileByPathRef.current,
+          controlStateRef.current,
+          translateRef.current,
+        );
       }
     };
     const syncRow = (row: HTMLElement): void => {
-      syncStageRow(row, fileByPathRef.current, controlStateRef.current);
+      syncStageRow(row, fileByPathRef.current, controlStateRef.current, translateRef.current);
     };
 
     let detachShadow: (() => void) | null = null;
@@ -389,6 +334,6 @@ export function useGitDiffStageCheckboxes(
   useEffect(() => {
     if (!enabled) return;
     const shadowRoot = shadowRootOf(model);
-    if (shadowRoot) syncAllStageRows(shadowRoot, fileByPath, controlState);
-  }, [controlState, enabled, fileByPath, model]);
+    if (shadowRoot) syncAllStageRows(shadowRoot, fileByPath, controlState, t);
+  }, [controlState, enabled, fileByPath, model, t]);
 }

@@ -1,9 +1,11 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useState, type ReactElement } from "react";
 import { useScopedGlobalShortcutById } from "@/hooks/useShortcut";
-import { ClipboardCheck, Play, MessageSquare, Send, AlertTriangle, X } from "lucide-react";
+import { AlertTriangle, ClipboardCheck, Loader2, MessageSquare, Play, Send, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { KbdShortcut } from "@/components/KbdShortcut";
+import { useShortcutKeys } from "@/hooks/useShortcutLabel";
 
 interface PlanApprovalBarProps {
   allowedPrompts?: Array<{ tool: string; prompt: string }>;
@@ -13,6 +15,8 @@ interface PlanApprovalBarProps {
   onRequestChanges: (feedback: string) => void;
   onReject?: () => void;
   error?: string | null;
+  /** The decision was sent and the backend has not confirmed it yet. */
+  isSubmitting?: boolean;
 }
 
 interface FeedbackEditorProps {
@@ -28,12 +32,15 @@ function FeedbackEditor({
   onSend,
   onCancel,
 }: FeedbackEditorProps): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <div className="flex items-end gap-2">
       <Textarea
         value={feedback}
         onChange={(event) => onFeedbackChange(event.target.value)}
         onKeyDown={(event) => {
+          // An IME's confirming Enter belongs to the composition, not to send.
+          if (event.nativeEvent.isComposing) return;
           if (event.key === "Enter" && !event.shiftKey && feedback.trim()) {
             event.preventDefault();
             onSend();
@@ -43,7 +50,10 @@ function FeedbackEditor({
             onCancel();
           }
         }}
-        placeholder="Describe the changes you'd like..."
+        placeholder={t(
+          "conversation.composer.planApprovalBar.describeTheChangesYouDLike",
+          "Describe the changes you'd like...",
+        )}
         rows={2}
         autoFocus
         className="max-h-24 min-h-[42px] resize-none border-border/50 bg-muted/40 py-2 text-sm shadow-none focus-visible:ring-1 focus-visible:ring-ring/40"
@@ -66,6 +76,7 @@ interface PlanActionsProps {
   onApprove: () => void;
   onRequestChanges: () => void;
   onReject?: () => void;
+  isSubmitting: boolean;
 }
 
 function PlanActions({
@@ -73,34 +84,53 @@ function PlanActions({
   onApprove,
   onRequestChanges,
   onReject,
+  isSubmitting,
 }: PlanActionsProps): ReactElement {
+  const { t } = useUiTranslation();
+  const approveKeys = useShortcutKeys("plan-approve");
+  const feedbackKeys = useShortcutKeys("plan-feedback");
+  const rejectKeys = useShortcutKeys("plan-reject");
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Button variant="default" size="sm" onClick={onApprove} className="gap-1.5">
-        <Play className="size-3.5" />
-        {approveLabel ?? "Approve & Execute"}
-        <KbdShortcut keys={["cmd", "Y"]} scope="agent" />
+      <Button
+        variant="default"
+        size="sm"
+        onClick={onApprove}
+        disabled={isSubmitting}
+        aria-busy={isSubmitting}
+        className="gap-1.5"
+      >
+        {isSubmitting ? (
+          <Loader2 className="size-3.5 animate-spin" />
+        ) : (
+          <Play className="size-3.5" />
+        )}
+        {approveLabel ??
+          t("conversation.composer.planApprovalBar.approveExecute", "Approve & Execute")}
+        <KbdShortcut keys={approveKeys} scope="agent" />
       </Button>
       <Button
         variant="ghost"
         size="sm"
         onClick={onRequestChanges}
+        disabled={isSubmitting}
         className="gap-1.5 text-muted-foreground"
       >
         <MessageSquare className="size-3.5" />
-        Request Changes
-        <KbdShortcut keys={["cmd", "N"]} scope="agent" />
+        {t("conversation.composer.planApprovalBar.requestChanges", "Request Changes")}
+        <KbdShortcut keys={feedbackKeys} scope="agent" />
       </Button>
       {onReject && (
         <Button
           variant="ghost"
           size="sm"
           onClick={onReject}
+          disabled={isSubmitting}
           className="gap-1.5 text-muted-foreground"
         >
           <X className="size-3.5" />
-          Reject & Stop
-          <KbdShortcut keys={["esc"]} scope="agent" />
+          {t("conversation.composer.planApprovalBar.rejectStop", "Reject & Stop")}
+          <KbdShortcut keys={rejectKeys} scope="agent" />
         </Button>
       )}
     </div>
@@ -111,11 +141,17 @@ function PlanReviewSummary({
   allowedPrompts,
   error,
 }: Pick<PlanApprovalBarProps, "allowedPrompts" | "error">): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <>
       {allowedPrompts && allowedPrompts.length > 0 && (
         <div className="flex flex-col gap-1 rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground/70">Permissions requested:</span>
+          <span className="font-medium text-foreground/70">
+            {t(
+              "conversation.composer.planApprovalBar.permissionsRequested",
+              "Permissions requested:",
+            )}
+          </span>
           <ul className="list-inside list-disc space-y-0.5">
             {allowedPrompts.map((prompt, index) => (
               <li key={index}>{prompt.prompt}</li>
@@ -141,7 +177,9 @@ export function PlanApprovalBar({
   onRequestChanges,
   onReject,
   error,
+  isSubmitting = false,
 }: PlanApprovalBarProps) {
+  const { t } = useUiTranslation();
   const [showFeedback, setShowFeedback] = useState(false);
   const [feedback, setFeedback] = useState(initialFeedback ?? "");
 
@@ -157,7 +195,7 @@ export function PlanApprovalBar({
       onApprove();
     },
     "agent",
-    { enabled: !showFeedback },
+    { enabled: !showFeedback && !isSubmitting },
   );
 
   useScopedGlobalShortcutById(
@@ -167,7 +205,7 @@ export function PlanApprovalBar({
       openFeedback();
     },
     "agent",
-    { enabled: !showFeedback },
+    { enabled: !showFeedback && !isSubmitting },
   );
 
   useScopedGlobalShortcutById(
@@ -178,7 +216,9 @@ export function PlanApprovalBar({
       onReject!();
     },
     "agent",
-    { enabled: !!onReject },
+    // While the feedback field is open, Esc only closes the field (it is a
+    // capture-phase binding, so it would otherwise win over the textarea).
+    { enabled: !!onReject && !showFeedback && !isSubmitting },
   );
 
   const handleSendFeedback = () => {
@@ -193,7 +233,7 @@ export function PlanApprovalBar({
     <div className="agent-prompt-gate-panel flex flex-col gap-2 bg-card px-3 py-3">
       <div className="flex items-center gap-2 text-sm font-medium text-foreground">
         <ClipboardCheck className="size-4 text-primary" />
-        Plan ready for review
+        {t("conversation.composer.planApprovalBar.ready", "Plan ready for review")}
       </div>
 
       <PlanReviewSummary allowedPrompts={allowedPrompts} error={error} />
@@ -203,13 +243,11 @@ export function PlanApprovalBar({
           feedback={feedback}
           onFeedbackChange={setFeedback}
           onSend={handleSendFeedback}
+          // Backing out of the feedback field never rejects the plan: Esc
+          // means "close this", and rejecting stays an explicit button.
           onCancel={() => {
-            if (onReject) {
-              onReject();
-            } else {
-              setShowFeedback(false);
-              setFeedback(initialFeedback ?? "");
-            }
+            setShowFeedback(false);
+            setFeedback(initialFeedback ?? "");
           }}
         />
       ) : (
@@ -218,6 +256,7 @@ export function PlanApprovalBar({
           onApprove={onApprove}
           onRequestChanges={openFeedback}
           onReject={onReject}
+          isSubmitting={isSubmitting}
         />
       )}
     </div>

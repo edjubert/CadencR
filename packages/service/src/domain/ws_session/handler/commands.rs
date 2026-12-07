@@ -1,3 +1,4 @@
+use crate::shared::discard::IgnoreClosed;
 use axum::extract::ws::Message;
 use tracing::warn;
 
@@ -54,7 +55,9 @@ pub(super) async fn handle_commands_action(envelope: WsEnvelope, sender: &WsSend
                 })
                 .unwrap(),
             );
-            let _ = sender.send(Message::Text(String::from(err).into()));
+            sender
+                .send(Message::Text(String::from(err).into()))
+                .ignore_closed();
         }
     }
 }
@@ -94,8 +97,14 @@ async fn handle_commands_get(envelope: WsEnvelope, sender: &WsSender) {
     // the fresh catalog via `commands.updated` when it lands. If
     // there's no adapter, or the adapter has no probe (default impl),
     // we just reply with `refreshing: false`.
-    let cached = super::super::slash_commands::resolve_commands(&payload.cwd, provider).await;
-    let cached_payload_commands = to_payload_commands(cached);
+    let cached = super::super::slash_commands::resolve_commands_for_profile(
+        &payload.cwd,
+        provider,
+        payload.profile.as_deref(),
+    )
+    .await;
+    let cached_error = cached.error;
+    let cached_payload_commands = to_payload_commands(cached.commands);
 
     let adapter = runtime_adapter(provider);
     let refreshing = adapter
@@ -115,14 +124,18 @@ async fn handle_commands_get(envelope: WsEnvelope, sender: &WsSender) {
                 .unwrap_or_default()
                 .into(),
             refreshing,
+            error: cached_error,
         })
         .unwrap(),
     );
-    let _ = sender.send(Message::Text(String::from(reply).into()));
+    sender
+        .send(Message::Text(String::from(reply).into()))
+        .ignore_closed();
 
     if let Some(adapter) = adapter.filter(|a| a.supports_runtime_slash_command_refresh()) {
         let cwd = payload.cwd.clone();
         let provider = provider.to_string();
+        let profile = payload.profile.clone();
         let sender = sender.clone();
         tokio::spawn(async move {
             if let Err(error) = adapter.refresh_runtime_slash_commands(&cwd).await {
@@ -137,17 +150,24 @@ async fn handle_commands_get(envelope: WsEnvelope, sender: &WsSender) {
             // Re-resolve through the shared resolver so built-ins
             // (e.g. `/compact`) stay merged on top of the refreshed
             // adapter catalog.
-            let merged = super::super::slash_commands::resolve_commands(&cwd, &provider).await;
-            let merged_payload = to_payload_commands(merged);
+            let merged = super::super::slash_commands::resolve_commands_for_profile(
+                &cwd,
+                &provider,
+                profile.as_deref(),
+            )
+            .await;
             let env = WsEnvelope::new(
                 "commands",
                 "updated",
                 serde_json::to_value(CommandsUpdatedPayload {
-                    commands: merged_payload,
+                    commands: to_payload_commands(merged.commands),
+                    error: merged.error,
                 })
                 .unwrap(),
             );
-            let _ = sender.send(Message::Text(String::from(env).into()));
+            sender
+                .send(Message::Text(String::from(env).into()))
+                .ignore_closed();
         });
     }
 }

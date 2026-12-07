@@ -1,12 +1,14 @@
 import type { Loader2Icon } from "lucide-react";
-import type { AgentBlockData } from "../AgentBlock";
-import type { DisplayRowMode } from "../agentStreamDisplay";
+import type { AgentBlockData } from "@/types/agent-block";
+import type { DisplayRowMode, HistoryGap } from "@/types/agent-stream";
+import type { HistoryGapFillDirection } from "@/stores/ws-history-gaps";
+import type { FillHistoryGapOptions } from "@/stores/ws-session-history-fill";
 import type { AgentType } from "../../types/agent-types";
 import type { PromptAttachmentPayload } from "../../types/agent-types";
-import type { AgentQuestion, AgentQuestionAnswers } from "../AgentQuestionDrawer";
+import type { AgentQuestion, AgentQuestionAnswers } from "@/types/agent-question";
 import type { TodoItem } from "@/types/agent";
 import type { ContextUsageState } from "@/types/agent";
-import type { PendingPermission } from "../ToolPermissionPrompt";
+import type { PendingPermission } from "@/types/agent-permission";
 // `AgentSession` is a live UI consumer — it reads the canonical 3-value
 // status pushed by the backend. Workflow-level lifecycle decisions live
 // elsewhere (and use the legacy `AgentStatus`).
@@ -24,7 +26,21 @@ import type {
 import type { AgentCatalog } from "@/api/agentRuntime";
 import type { ClaudeProfileSelection } from "./useClaudeProfileSelection";
 import type { TurnLifecycle } from "@/stores/ws-turn-lifecycle";
-import type { TurnTimingState } from "@/stores/ws-turn-timing";
+import type { TurnClock } from "@/lib/turn-clock";
+import type { RuntimeSelection } from "@/shared/models";
+import type { RuntimeSessionConfigSnapshot, RuntimeSessionConfigValue } from "@/api/generated";
+
+import type { SessionConfigError } from "@/stores/ws-session-types";
+
+export interface SessionConfigControls {
+  config: RuntimeSessionConfigSnapshot | null;
+  loading: boolean;
+  supported: boolean | null;
+  error: SessionConfigError | null;
+  pendingId: string | null;
+  onRefresh: () => void;
+  onChange: (configId: string, value: RuntimeSessionConfigValue) => void;
+}
 
 export interface AgentSessionProps {
   /** The type of agent being displayed */
@@ -51,8 +67,8 @@ export interface AgentSessionProps {
   isCompacting?: boolean;
   /** Provider-neutral lifecycle for active/paused/terminal turn state. */
   lifecycle?: TurnLifecycle;
-  /** Provider-neutral timing accumulator for the current or latest turn. */
-  turnTiming?: TurnTimingState;
+  /** The running turn's clock, from the backend status book. */
+  turnClock?: TurnClock | null;
   /**
    * Called when the user sends a message via the prompt bar. May return a
    * Promise — the prompt bar awaits it before clearing the input so a
@@ -68,6 +84,7 @@ export interface AgentSessionProps {
   onStop: () => void;
   /** Active questions from AskUserQuestion tool calls */
   pendingQuestions?: AgentQuestion[];
+  pendingQuestionRequestId?: string;
   /** Called when the user submits a response to questions */
   onAnswerSubmit?: (response: AgentQuestionAnswers) => void;
   /** When true, disables keyboard shortcuts in the question drawer */
@@ -102,6 +119,12 @@ export interface AgentSessionProps {
   permissionMode?: PermissionMode;
   /** Called when user toggles permission mode */
   onPermissionModeToggle?: () => void;
+  /** Sets a specific permission mode (the composer's mode menu). */
+  onPermissionModeSet?: (mode: PermissionMode) => void;
+  /** Whether the session's model can hold an `auto`-risk mode; undefined if unknown. */
+  modelSupportsAutoMode?: boolean;
+  /** Mid-turn prompts steer the running turn (else Enter queues them). */
+  steeringAcknowledged?: boolean;
   /**
    * Per-provider opt-in modes the user has unlocked via provider settings.
    * Driven by provider-level opt-in workspace settings.
@@ -133,10 +156,12 @@ export interface AgentSessionProps {
   onGateClose?: () => void;
   /** Context usage data for this session */
   contextUsage?: ContextUsageState | null;
-  /** Current model ID for the session (used for inline model switcher) */
-  currentModelId?: string;
-  /** Current runtime provider ID for the session */
-  currentProviderId?: string;
+  /**
+   * The confirmed runtime pair, or `null` while it is unknown. A single object
+   * so the icon and the label cannot disagree — they now derive from the same
+   * source rather than from two independently-updated props.
+   */
+  selection?: RuntimeSelection | null;
   /** Called when the user changes the provider before the first message */
   onProviderChange?: (providerId: string) => void;
   /**
@@ -192,22 +217,34 @@ export interface AgentSessionProps {
   runtimeProvider?: string;
   /** Opaque runtime session ID to display above the prompt bar */
   runtimeSessionId?: string;
+  sessionConfigControls?: SessionConfigControls;
   /** Override slash commands (bypasses tRPC fetch). Used by ws-session. */
   slashCommandsOverride?: SlashCommand[];
   /** Provider-owned syntax for invoking commands and skills. */
   promptCommandPolicy?: PromptCommandPolicy;
   /** Whether the override commands are still loading */
   slashCommandsLoading?: boolean;
-  /** Whether older messages exist beyond current window */
-  hasMore?: boolean;
+  /** Why the provider's own commands could not be listed, shown in the `/` menu. */
+  slashCommandsError?: string | null;
+  /** Saved history not loaded yet; each gap is a transcript row (see `HistoryGap`). */
+  historyGaps?: HistoryGap[];
   /**
-   * Called when user scrolls to top and older messages should be loaded.
-   * Resolves with the number of blocks that were prepended (or `void` for
-   * legacy callers that haven't migrated). WS sessions preserve prepend
-   * anchoring through `historyPrependDisplayOffset`. `displayMode` sizes the
-   * prepend to the rows actually rendered under summary/compact collapse.
+   * Loads a gap's messages from the side the reader is on, as its row nears
+   * the viewport. Rejects with the reason a page failed. Rows landing above
+   * the reader keep their place through `historyPrependDisplayOffset`;
+   * `displayMode` sizes them to what summary/compact actually render.
    */
-  onLoadOlder?: (displayMode?: DisplayRowMode) => Promise<number | void>;
+  onFillHistoryGap?: (
+    gapId: string,
+    direction: HistoryGapFillDirection,
+    options?: FillHistoryGapOptions,
+  ) => Promise<void>;
+  /**
+   * Loads one prompt that sits in unloaded history, with the start of its
+   * turn, so the message navigator can jump to it without paging through
+   * everything in between. Resolves with whether the prompt is now loaded.
+   */
+  onLoadPromptTurn?: (messageDbId: number, displayMode?: DisplayRowMode) => Promise<boolean>;
   /**
    * Pre-first-prompt branch/worktree picker — a two-chip group: a Branch chip
    * (chevron + virtualized branch list, default = the project's current
@@ -227,6 +264,12 @@ export interface AgentSessionProps {
    * ⌘↵, ⇧Tab, ⌘⇧Z) only fire when the agent tab is active. Default: true.
    */
   agentTabActive?: boolean;
+  /**
+   * Paint the last messages in the commit that mounts the conversation, ahead
+   * of the virtualized list (`TranscriptTailPreview`). Set for the full-page
+   * workspace; off by default.
+   */
+  openingPreview?: boolean;
 }
 
 /** Handle exposed by AgentSession via forwardRef */

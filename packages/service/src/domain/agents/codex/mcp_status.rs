@@ -73,6 +73,10 @@ async fn wait_for_startup_statuses(
             }
         }
     };
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "bounded wait: the statuses collected before the deadline are the answer"
+    )]
     let _ = tokio::time::timeout(MCP_STARTUP_TIMEOUT, wait).await;
     statuses
 }
@@ -171,10 +175,7 @@ struct McpServerHealth {
 
 impl McpServerHealth {
     fn from(status: &CodexMcpServerStatus) -> Self {
-        let auth_ok = status
-            .auth_status
-            .as_deref()
-            .map_or(true, |status| status != "notLoggedIn");
+        let auth_ok = status.auth_status.as_deref() != Some("notLoggedIn");
         Self {
             name: status.name.clone(),
             auth_ok,

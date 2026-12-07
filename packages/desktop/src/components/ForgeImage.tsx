@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 /**
  * Images that belong to a pull request: the authors' faces, and whatever a
  * reviewer pasted into a comment.
@@ -22,11 +23,15 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ImageIcon, ImageOffIcon, Loader2Icon } from "lucide-react";
+import { ImageIcon } from "lucide-react";
 import type { ForgeUser } from "@/api/generated";
 import {
+  isDirectSource,
+  MARKDOWN_IMAGE_NOTICE_CLASS,
+  MarkdownImageNotice,
   MarkdownImageProvider,
   PlainMarkdownImage,
+  ProxiedMarkdownImage,
   type MarkdownImageProps,
 } from "@/components/markdown-image";
 import { useObjectUrl } from "@/hooks/useObjectUrl";
@@ -86,16 +91,12 @@ interface ForgeImageState {
   scoped: boolean;
 }
 
-/** `data:` and `blob:` sources are what the CSP already permits. */
-function isDirectSource(src: string): boolean {
-  return src.startsWith("data:") || src.startsWith("blob:");
-}
-
 function useForgeImage(
   src: string | undefined,
   kind: ForgeImageKind,
   enabled: boolean,
 ): ForgeImageState {
+  const { t } = useUiTranslation();
   const scope = useContext(ForgeImageFeature);
   const direct = !src || isDirectSource(src);
   const scoped = scope !== null;
@@ -117,7 +118,12 @@ function useForgeImage(
   const url = useObjectUrl(query.data);
   return {
     url,
-    errorMessage: query.error ? apiErrorMessage(query.error, "Could not load this image") : null,
+    errorMessage: query.error
+      ? apiErrorMessage(
+          query.error,
+          t("workspace.git.forgeImage.couldNotLoadThisImage", "Could not load this image"),
+        )
+      : null,
     direct,
     scoped,
   };
@@ -155,21 +161,27 @@ function DeferredForgeMarkdownImage({
   scope,
   ...props
 }: MarkdownImageProps & { scope: ForgeImageScopeState }): ReactElement {
+  const { t } = useUiTranslation();
   const viewportRootRef = useRef<HTMLElement | null>(null);
   const { setRef, inView } = useInViewport(viewportRootRef, "300px 0px");
   const [manualLoad, setManualLoad] = useState(false);
   const [automaticLoad] = useState(() => claimAutomaticImage(scope, props.src ?? "", "content"));
-  const label = props.alt || props.src || "image";
+  const label = props.alt || props.src || t("conversation.stream.markdownImage.image", "image");
   if (!automaticLoad && !manualLoad) {
     return (
       <span ref={setRef}>
         <button
           type="button"
           onClick={() => setManualLoad(true)}
-          className="my-2 inline-flex max-w-full items-center gap-1.5 rounded border border-border bg-muted px-2 py-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          className={cn(
+            MARKDOWN_IMAGE_NOTICE_CLASS,
+            "hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
+          )}
         >
           <ImageIcon className="size-3.5 shrink-0" aria-hidden />
-          <span className="truncate">Load {label}</span>
+          <span className="truncate">
+            {t("workspace.git.forgeImage.loadImage", "Load {{label}}", { label })}
+          </span>
         </button>
       </span>
     );
@@ -179,9 +191,9 @@ function DeferredForgeMarkdownImage({
       {inView ? (
         <LoadedForgeMarkdownImage {...props} />
       ) : (
-        <ForgeImageNotice label={label}>
+        <MarkdownImageNotice label={label}>
           <ImageIcon className="size-3.5 shrink-0" aria-hidden />
-        </ForgeImageNotice>
+        </MarkdownImageNotice>
       )}
     </span>
   );
@@ -189,42 +201,7 @@ function DeferredForgeMarkdownImage({
 
 function LoadedForgeMarkdownImage(props: MarkdownImageProps): ReactElement {
   const { url, errorMessage } = useForgeImage(props.src, "content", true);
-  const label = props.alt || props.src || "image";
-  if (errorMessage) {
-    return (
-      <ForgeImageNotice title={errorMessage} label={label}>
-        <ImageOffIcon className="size-3.5 shrink-0" aria-hidden />
-      </ForgeImageNotice>
-    );
-  }
-  if (!url) {
-    return (
-      <ForgeImageNotice label={label}>
-        <Loader2Icon className="size-3.5 shrink-0 animate-spin" aria-hidden />
-      </ForgeImageNotice>
-    );
-  }
-  return <PlainMarkdownImage {...props} src={url} />;
-}
-
-function ForgeImageNotice({
-  children,
-  label,
-  title,
-}: {
-  children: ReactNode;
-  label: string;
-  title?: string;
-}): ReactElement {
-  return (
-    <span
-      title={title}
-      className="my-2 inline-flex max-w-full items-center gap-1.5 rounded border border-border bg-muted px-2 py-1 text-xs text-muted-foreground"
-    >
-      {children}
-      <span className="truncate">{label}</span>
-    </span>
-  );
+  return <ProxiedMarkdownImage {...props} url={url} errorMessage={errorMessage} />;
 }
 
 /**

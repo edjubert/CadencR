@@ -1,9 +1,10 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { useEffect, type ReactNode } from "react";
+import { createRef, useEffect, type ReactNode } from "react";
 import { render, screen } from "@/test-utils";
 import { waitFor } from "@testing-library/react";
 import FeatureEditorTab from "../FeatureEditorTab";
 
+let mockEditorKind = "codemirror";
 const mockUseFileWatcher = vi.fn();
 const mockUseScopedShortcut = vi.fn();
 const mockUseScopedGlobalShortcutById = vi.fn();
@@ -12,18 +13,23 @@ const mockNavigatePane = vi.fn();
 const mockInitFeature = vi.fn();
 const mockEditorFocus = vi.fn();
 const mockEditorUnmount = vi.fn();
+let mockRegisterEditorView = true;
 const mockToggleSidebar = vi.fn();
 const mockPersistCollapsed = vi.fn();
 let mockSidebarVisible = false;
-const mockUseDebouncedSetting = vi.fn<
-  (
-    key: string,
-    debounceMs?: number,
-  ) => {
+const mockUseSetting = vi.fn<
+  (key: string) => {
     value: string | null;
     setValue: typeof mockPersistCollapsed;
   }
 >(() => ({ value: null, setValue: mockPersistCollapsed }));
+
+vi.mock("@/hooks/useEditorBackend", () => ({
+  useEditorBackend: () => ({ kind: mockEditorKind, id: mockEditorKind }),
+}));
+vi.mock("../SelectedEditorSurface", () => ({
+  SelectedEditorSurface: ({ children }: { children: ReactNode }) => children,
+}));
 
 vi.mock("@/hooks/useShortcut", () => ({
   useScopedShortcut: (...args: unknown[]) => mockUseScopedShortcut(...args),
@@ -44,11 +50,11 @@ vi.mock("@/stores/feature-layout-store", () => ({
   useFeatureLayoutStore: vi.fn(() => true),
   selectFeatureLayout: () => () => ({}),
   getFocusedTab: () => "editor",
+  isTabVisible: () => true,
 }));
 
-vi.mock("@/hooks/useDebouncedSetting", () => ({
-  useDebouncedSetting: (key: string, debounceMs?: number) =>
-    mockUseDebouncedSetting(key, debounceMs),
+vi.mock("@/hooks/useSetting", () => ({
+  useSetting: (key: string) => mockUseSetting(key),
 }));
 
 vi.mock("@/hooks/useEditorState", () => ({
@@ -95,6 +101,7 @@ vi.mock("../EditorSplitTree", () => ({
     onEditorViewChange?: (paneId: string, view: { focus: () => void } | null) => void;
   }) => {
     useEffect(() => {
+      if (!mockRegisterEditorView) return;
       onEditorViewChange?.("pane-1", { focus: mockEditorFocus });
       return () => {
         mockEditorUnmount();
@@ -135,6 +142,7 @@ vi.mock("@/components/ui/button", () => ({
 
 describe("FeatureEditorTab", () => {
   beforeEach(() => {
+    mockEditorKind = "codemirror";
     mockUseFileWatcher.mockReset();
     mockUseScopedShortcut.mockReset();
     mockUseScopedGlobalShortcutById.mockReset();
@@ -143,11 +151,12 @@ describe("FeatureEditorTab", () => {
     mockInitFeature.mockReset();
     mockEditorFocus.mockReset();
     mockEditorUnmount.mockReset();
+    mockRegisterEditorView = true;
     mockToggleSidebar.mockReset();
     mockPersistCollapsed.mockReset();
     mockSidebarVisible = false;
-    mockUseDebouncedSetting.mockReset();
-    mockUseDebouncedSetting.mockReturnValue({ value: null, setValue: mockPersistCollapsed });
+    mockUseSetting.mockReset();
+    mockUseSetting.mockReturnValue({ value: null, setValue: mockPersistCollapsed });
   });
 
   it("subscribes to file changes even when the file tree sidebar is hidden", () => {
@@ -167,7 +176,7 @@ describe("FeatureEditorTab", () => {
   it("uses a workspace-level collapse setting", () => {
     render(<FeatureEditorTab featureId={1} projectId={1} projectPath="/project" />);
 
-    expect(mockUseDebouncedSetting).toHaveBeenCalledWith("editor_sidebar_collapsed", 0);
+    expect(mockUseSetting).toHaveBeenCalledWith("editor_sidebar_collapsed");
   });
 
   it("reserves a rail for the expand button when the sidebar is collapsed", () => {
@@ -206,6 +215,23 @@ describe("FeatureEditorTab", () => {
     render(<FeatureEditorTab featureId={1} projectId={1} projectPath="/project" />);
 
     await waitFor(() => expect(mockEditorFocus).toHaveBeenCalled());
+  });
+
+  it("focuses the Neovim renderer input when no CodeMirror view is registered", async () => {
+    mockEditorKind = "neovim";
+    mockRegisterEditorView = false;
+    const input = document.createElement("textarea");
+    const host = document.createElement("div");
+    host.dataset.neovimFeatureId = "1";
+    host.append(input);
+    document.body.append(host);
+    const ref = createRef<import("../FeatureEditorTab").FeatureEditorTabHandle>();
+
+    render(<FeatureEditorTab ref={ref} featureId={1} projectId={1} projectPath="/project" />);
+    ref.current?.focusActiveEditor();
+
+    expect(document.activeElement).toBe(input);
+    host.remove();
   });
 
   it("keeps the editor split tree mounted when the sidebar visibility changes", () => {

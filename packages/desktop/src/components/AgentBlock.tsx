@@ -1,6 +1,8 @@
-import { useState, useCallback, memo, useMemo, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
+import { AgentResultBlock, CodeBlock, TextBlock } from "@/components/AgentTextBlocks";
 import { toRelativePath } from "@/lib/utils";
-import { CopyIcon, CheckIcon } from "lucide-react";
+import { displayBlockPreview } from "@/lib/block-content-budget";
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { isCadencrPlanPresentationTool } from "@/lib/tool-call-parser";
 import {
   extractBashCommand,
@@ -11,101 +13,46 @@ import {
   isToolCallError,
 } from "@/lib/tool-adapter";
 import { ToolCallBlock } from "@/components/AgentToolCallBlock";
-import { Markdown } from "@/components/Markdown";
-import { useStreamingMarkdownThrottle } from "@/hooks/useStreamingMarkdownThrottle";
 import { renderFileChangeBlocks } from "@/components/file-change-block";
 import { UserMessageBlock } from "@/components/UserMessageBlock";
+import { AgentMessageSender } from "@/components/AgentMessageSender";
+import {
+  interruptedToolResultText,
+  isAgentSentMessage,
+  isRestartContinuationMessage,
+} from "@/lib/agent-message-origin";
+import { toolResultOf } from "@/lib/tool-results";
 import { renderGeneratedSessionMessage } from "@/components/session-generated-message";
 import { UserMessageActions } from "@/components/agent-session/UserMessageActions";
 import { TaskAgentBlock } from "@/components/TaskAgentBlock";
+import { SpawnedSessionBlock } from "@/components/SpawnedSessionBlock";
+import { isSpawnedSessionCarrier } from "@/lib/spawned-session";
 import { PlanBlock } from "@/components/PlanBlock";
 import { BashBlock } from "@/components/BashBlock";
 import { ThinkingBlock } from "@/components/ThinkingBlock";
-import { CompactDivider, ClearDivider, TurnSummaryDivider } from "@/components/StreamDividers";
+import { TranscriptMarker } from "@/components/agent-session/TranscriptMarker";
 import { ToolSummaryBlock } from "@/components/agent-session/ToolSummaryBlock";
 import { ErrorBlock } from "@/components/ErrorBlock";
-import { CodeBlockHeader } from "@/components/CodeBlockHeader";
-import { useCodeBlockActions } from "@/components/CodeBlockActionsContext";
-import { isTaskTodoTool } from "@/lib/tool-adapter";
+import { RestartResumedDivider } from "@/components/TurnInterruptedMarker";
+import { FullContentPreview, type FullContentMode } from "@/components/FullContentPreview";
+import { CompactToolLine } from "@/components/agent-session/CompactToolLine";
 import { parseToolArgsObject, stringArg } from "@/lib/tool-args";
-import { semanticSkillPresentation, shouldHideToolCall } from "@/lib/tool-display-policy";
+import {
+  isSubagentCarrier,
+  semanticSkillPresentation,
+  shouldHideToolCall,
+} from "@/lib/tool-display-policy";
 import { verbosityControlsCollapse, type AgentVerbosityMode } from "@/lib/agent-verbosity";
-import type { PromptDeliveryState } from "@/types/agent";
-import { messageDbIdFromBlockId } from "@/stores/ws-user-message-reconciliation";
-import type { AgentMessageOrigin } from "@/api/generated";
+import { blockMessageDbId } from "@/stores/ws-message-identity";
 import type { SessionReplyEnvelope } from "@/lib/session-reply";
 
-export type BlockType =
-  | "text"
-  | "code"
-  | "tool_call"
-  | "tool_result"
-  | "thinking"
-  | "user_message"
-  | "turn_summary"
-  | "tool_summary"
-  | "compact_divider"
-  | "clear_divider"
-  | "error";
-
-export function buildToolResultMap(blocks: AgentBlockData[]): Map<string, AgentBlockData> {
-  const map = new Map<string, AgentBlockData>();
-  for (const b of blocks) {
-    if (b.type === "tool_result" && b.toolUseId) map.set(b.toolUseId, b);
-  }
-  return map;
-}
-
-export interface AgentBlockData {
-  id: string;
-  type: BlockType;
-  content: string;
-  /** For tool_call blocks */
-  toolName?: string;
-  /** For tool_call blocks — JSON string of arguments */
-  toolArgs?: string;
-  /** For tool_result blocks */
-  isError?: boolean;
-  /** For code blocks */
-  language?: string;
-  /** The tool_use_id from the SDK (for tool_call blocks) */
-  toolUseId?: string;
-  /** Parent tool_use_id if this block comes from a subagent */
-  parentToolUseId?: string | null;
-  /** Child blocks nested under this Task block, or a tool_summary's turn detail */
-  childBlocks?: AgentBlockData[];
-  /** Whether this Task's subagent has completed */
-  taskComplete?: boolean;
-  /**
-   * Whether this Task's subagent runs in the background. Claude's harness may
-   * launch a subagent asynchronously: the Agent tool returns an immediate
-   * "Async agent launched" ack (not the real output), and the subagent's work
-   * streams afterward, interleaved with the main agent. Such a subagent must
-   * NOT be completed by its own tool_result (the ack) nor by a context switch
-   * away from it — only `turn_complete` truly ends it.
-   */
-  taskBackground?: boolean;
-  /** Persisted DB message id used for chronological ordering and branching. */
-  messageDbId?: number;
-  /** Stable Cadencr-owned logical identity for a persisted user message. */
-  messageUuid?: string;
-  /** The tool name that produced this tool_result (resolved from parent tool_call) */
-  sourceToolName?: string;
-  /** ISO timestamp from the DB message */
-  createdAt?: string;
-  /** Model name for assistant messages (e.g. "claude-opus-4-6") */
-  model?: string;
-  /** Plan approval status — set after user approves or rejects */
-  planApprovalStatus?: "approved" | "rejected";
-  /** Whether `content` was server-side truncated and needs full-content fetch on expand. */
-  truncatedContent?: boolean;
-  /** Receipt state for local user prompt blocks when a runtime supports it. */
-  promptDeliveryState?: PromptDeliveryState;
-  /** For `error` blocks — machine-readable code from the backend. */
-  errorCode?: string;
-  /** Provenance for machine-generated user messages. */
-  origin?: AgentMessageOrigin | null;
-}
+export type { AgentBlockData, BlockType } from "@/types/agent-block";
+import {
+  rendersStandaloneToolResult,
+  rendersToolCall,
+  shouldGateFullContent,
+} from "@/lib/agent-block-content";
+import type { AgentBlockData } from "@/types/agent-block";
 
 interface AgentBlockProps {
   block: AgentBlockData;
@@ -117,6 +64,8 @@ interface AgentBlockProps {
   isCollapsedByPolicy?: boolean;
   onExpandedChange?: (next: boolean) => void;
   sessionReply?: SessionReplyEnvelope | null;
+  /** `preview`: a truncated wire preview, drawn without copy/retry actions. */
+  contentMode?: "normal" | "preview" | "loaded-full";
 }
 
 export const AgentBlock = memo(function AgentBlock({
@@ -128,7 +77,10 @@ export const AgentBlock = memo(function AgentBlock({
   isCollapsedByPolicy = false,
   onExpandedChange,
   sessionReply,
+  contentMode = "normal",
 }: AgentBlockProps) {
+  const loadedFullContent = contentMode === "loaded-full";
+  const actions = contentMode !== "preview";
   // Cache the rendered markdown tree for STABLE blocks (keyed by block id) so
   // Virtuoso recycling reuses it across mounts. The actively streaming block is
   // deliberately NOT cached: its content changes every batch, so caching each
@@ -144,10 +96,30 @@ export const AgentBlock = memo(function AgentBlock({
   const controlledExpanded = verbosityControlsCollapse(verbosityMode)
     ? !isCollapsedByPolicy
     : undefined;
+  if (shouldGateFullContent(block)) {
+    return (
+      <TruncatedAgentBlock
+        block={block}
+        isStreaming={isStreaming}
+        basePath={basePath}
+        toolResultMap={toolResultMap}
+        verbosityMode={verbosityMode}
+        isCollapsedByPolicy={isCollapsedByPolicy}
+        onExpandedChange={onExpandedChange}
+        sessionReply={sessionReply}
+      />
+    );
+  }
   switch (block.type) {
     case "text":
       return (
-        <TextBlock content={block.content} cacheKey={markdownCacheKey} isStreaming={isStreaming} />
+        <TextBlock
+          content={block.content}
+          cacheKey={markdownCacheKey}
+          isStreaming={isStreaming}
+          disableCache={loadedFullContent}
+          actions={actions}
+        />
       );
     case "code":
       return <CodeBlock content={block.content} language={block.language} />;
@@ -159,10 +131,13 @@ export const AgentBlock = memo(function AgentBlock({
           toolResultMap={toolResultMap}
           controlledExpanded={controlledExpanded}
           onExpandedChange={onExpandedChange}
+          compact={verbosityMode === "compact"}
         />
       );
     case "tool_result":
-      return <ToolResultContent block={block} />;
+      return rendersStandaloneToolResult(block) ? (
+        <ToolResultContent block={block} actions={actions} />
+      ) : null;
     case "thinking":
       return (
         <ThinkingBlock
@@ -171,12 +146,11 @@ export const AgentBlock = memo(function AgentBlock({
           isStreaming={isStreaming}
           expanded={controlledExpanded}
           onExpandedChange={onExpandedChange}
+          disableCache={loadedFullContent}
         />
       );
     case "user_message":
-      return <UserMessageContent block={block} sessionReply={sessionReply} />;
-    case "turn_summary":
-      return <TurnSummaryDivider content={block.content} />;
+      return <UserMessageContent block={block} sessionReply={sessionReply} actions={actions} />;
     case "tool_summary":
       return (
         <ToolSummaryBlock
@@ -187,15 +161,74 @@ export const AgentBlock = memo(function AgentBlock({
         />
       );
     case "compact_divider":
-      return <CompactDivider metadata={block.content} />;
     case "clear_divider":
-      return <ClearDivider previousSessionId={block.content} />;
+    case "turn_interrupted":
     case "error":
-      return <ErrorBlock content={block.content} code={block.errorCode} />;
+      return <TranscriptMarker block={block} />;
     default:
       return null;
   }
 });
+
+/** Prose past this sits under the preview mask anyway; parsing it only costs. */
+const PROSE_PREVIEW_CHARS = 16 * 1024;
+
+/** A bounded wire preview: its own renderer on the preview, the rest on demand. */
+function TruncatedAgentBlock(props: Omit<AgentBlockProps, "contentMode">) {
+  const { block, verbosityMode = "maximal", isCollapsedByPolicy = false } = props;
+  return (
+    <FullContentPreview
+      preview={block.content}
+      messageId={blockMessageDbId(block) ?? undefined}
+      fullBytes={block.fullContentBytes}
+      // A card the policy folded shows nothing a "Show all" would change.
+      hideLine={verbosityControlsCollapse(verbosityMode) && isCollapsedByPolicy}
+    >
+      {(content, mode) => <TruncatedBlockBody {...props} content={content} mode={mode} />}
+    </FullContentPreview>
+  );
+}
+
+function TruncatedBlockBody({
+  content,
+  mode,
+  ...props
+}: Omit<AgentBlockProps, "contentMode"> & { content: string; mode: FullContentMode }) {
+  const { block, basePath } = props;
+  const shown = useMemo<AgentBlockData>(() => {
+    if (mode === "full") {
+      const toolArgs = block.type === "tool_call" ? content : block.toolArgs;
+      return { ...block, content, toolArgs, truncatedContent: false };
+    }
+    const prose = block.type === "text" || block.type === "thinking";
+    const preview = displayBlockPreview(block);
+    return {
+      ...block,
+      content: prose ? sliceUtf16(preview, PROSE_PREVIEW_CHARS) : preview,
+      toolArgs: block.toolArgs === block.content ? preview : block.toolArgs,
+      truncatedContent: false,
+    };
+  }, [block, content, mode]);
+  // A cut edit would draw a wrong diff: its preview is the name only.
+  if (mode === "preview" && block.type === "tool_call" && isFileChangeTool(block.toolName)) {
+    return <CompactToolLine block={block} basePath={basePath} />;
+  }
+  return (
+    <AgentBlock
+      {...props}
+      block={shown}
+      isStreaming={mode === "preview" && props.isStreaming}
+      contentMode={mode === "full" ? "loaded-full" : "preview"}
+    />
+  );
+}
+
+/** `slice` without leaving a lone high surrogate at the cut. */
+function sliceUtf16(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const code = text.charCodeAt(max - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
+}
 
 interface ToolCallContentProps {
   block: AgentBlockData;
@@ -203,6 +236,8 @@ interface ToolCallContentProps {
   toolResultMap?: Map<string, AgentBlockData>;
   controlledExpanded?: boolean;
   onExpandedChange?: (next: boolean) => void;
+  /** Compact flow: sub-agents keep one line until opened. */
+  compact?: boolean;
 }
 
 function ToolCallContent({
@@ -211,32 +246,40 @@ function ToolCallContent({
   toolResultMap,
   controlledExpanded,
   onExpandedChange,
+  compact,
 }: ToolCallContentProps): ReactNode {
-  if (block.toolName === "TodoWrite" || isTaskTodoTool(block.toolName)) return null;
-  if (shouldHideToolCall(block.toolName)) return null;
+  const { t } = useUiTranslation();
+  if (!rendersToolCall(block)) return null;
   const skill = semanticSkillPresentation(block.toolName, block.toolArgs);
-  if (skill) return <ToolCallBlock name="Skill" args={skill.args} basePath={basePath} />;
-  if ((block.toolName === "Task" || block.toolName === "Agent") && block.childBlocks) {
-    return <TaskAgentBlock block={block} basePath={basePath} />;
+  if (skill) return <ToolCallBlock name="Skill" skill args={skill.args} basePath={basePath} />;
+  if (isSubagentCarrier(block)) {
+    return <TaskAgentBlock block={block} basePath={basePath} compact={compact} />;
   }
+  const result = toolResultOf(toolResultMap, block);
+  if (isSpawnedSessionCarrier(block))
+    return <SpawnedSessionBlock block={block} result={result} basePath={basePath} />;
   if (
     block.toolName === "ExitPlanMode" ||
     (isPlanPresentationTool(block.toolName) && hasAttachedPlanContent(block.toolArgs))
   ) {
     return <PlanBlock args={block.toolArgs} approvalStatus={block.planApprovalStatus} />;
   }
+  const interruption = result ? interruptedToolResultText(result, t) : undefined;
   if (block.toolName === "Bash") {
-    const result = block.toolUseId ? toolResultMap?.get(block.toolUseId) : undefined;
     const outputBlock = result ?? block;
-    const resultOutput = result ? extractBashResultOutput(result.content) : undefined;
+    const resultOutput =
+      interruption ?? (result ? extractBashResultOutput(result.content) : undefined);
     const rawCommand = extractBashCommand(block.toolArgs);
     return (
       <BashBlock
         command={rawCommand ? toRelativePath(rawCommand, basePath) : rawCommand}
         content={resultOutput ?? extractBashOutput(block.toolArgs)}
+        previewContent={
+          result && resultOutput === result.content ? displayBlockPreview(result) : undefined
+        }
         running={!result && isToolCallRunning(block.toolArgs)}
         isError={result?.isError ?? isToolCallError(block.toolArgs)}
-        messageId={messageDbIdFromBlockId(outputBlock.id) ?? undefined}
+        messageId={blockMessageDbId(outputBlock) ?? undefined}
         truncatedContent={outputBlock.truncatedContent === true}
         expanded={controlledExpanded}
         onExpandedChange={onExpandedChange}
@@ -251,39 +294,64 @@ function ToolCallContent({
       controlledExpanded,
       onExpandedChange,
     );
-    if (fileChangeBlocks) return fileChangeBlocks;
+    // Same outer margin as the stream's other cards (Bash, thinking, tools).
+    if (fileChangeBlocks) return <div className="my-1">{fileChangeBlocks}</div>;
   }
+  // A failed call shows its result's message (a Read of a missing file); a
+  // successful one keeps its result folded away.
   return (
-    <ToolCallBlock name={block.toolName ?? "unknown"} args={block.toolArgs} basePath={basePath} />
+    <ToolCallBlock
+      name={block.toolName}
+      args={block.toolArgs}
+      basePath={basePath}
+      error={result?.isError ? (interruption ?? displayBlockPreview(result)) : undefined}
+    />
   );
 }
 
-function ToolResultContent({ block }: { block: AgentBlockData }): ReactNode {
-  if (block.sourceToolName === "Bash" || isFileChangeTool(block.sourceToolName)) return null;
+function ToolResultContent({
+  block,
+  actions,
+}: {
+  block: AgentBlockData;
+  actions: boolean;
+}): ReactNode {
+  const { t } = useUiTranslation();
+  const content = interruptedToolResultText(block, t) ?? block.content;
   if (block.isError && shouldHideToolCall(block.sourceToolName)) {
-    return <ErrorBlock content={block.content} />;
+    return <ErrorBlock content={content} />;
   }
-  if (block.sourceToolName === "Agent" || block.sourceToolName === "Task") {
-    return <AgentResultBlock content={block.content} />;
-  }
-  return null;
+  return <AgentResultBlock content={content} actions={actions} />;
 }
 
 function UserMessageContent({
   block,
   sessionReply,
+  actions,
 }: {
   block: AgentBlockData;
   sessionReply?: SessionReplyEnvelope | null;
+  /** Off for a truncated preview: Retry would resend it without its images. */
+  actions: boolean;
 }): ReactNode {
+  if (isRestartContinuationMessage(block))
+    return <RestartResumedDivider sentAt={block.createdAt} />;
   const generated = renderGeneratedSessionMessage(block.content, block.origin, sessionReply);
   if (generated) return generated;
   return (
     <UserMessageBlock
       content={block.content}
-      origin={block.origin}
+      senderTab={
+        isAgentSentMessage(block) ? (
+          <AgentMessageSender origin={block.origin} sentAt={block.createdAt} />
+        ) : undefined
+      }
       deliveryState={block.promptDeliveryState}
-      actions={<UserMessageActions block={block} />}
+      renderActions={
+        actions
+          ? (bubbleRef) => <UserMessageActions block={block} bubbleRef={bubbleRef} />
+          : undefined
+      }
     />
   );
 }
@@ -294,97 +362,4 @@ function isPlanPresentationTool(toolName: string | undefined): boolean {
 
 function hasAttachedPlanContent(args: string | undefined): boolean {
   return !!stringArg(parseToolArgsObject(args), "plan");
-}
-
-/** Render the final text output from an Agent/Task tool_result (JSON content blocks). */
-function AgentResultBlock({ content }: { content: string }) {
-  const text = useMemo(() => {
-    try {
-      const blocks = JSON.parse(content) as Array<{
-        type?: string;
-        text?: string;
-      }>;
-      return blocks
-        .filter((b) => b.type === "text" || (!b.type && typeof b.text === "string"))
-        .map((b) => b.text ?? "")
-        .join("\n");
-    } catch {
-      return content;
-    }
-  }, [content]);
-  if (!text) return null;
-  return <TextBlock content={text} />;
-}
-
-const TextBlock = memo(function TextBlock({
-  content,
-  cacheKey,
-  isStreaming,
-}: {
-  content: string;
-  cacheKey?: string;
-  isStreaming?: boolean;
-}) {
-  const [copied, setCopied] = useState(false);
-  // Throttle re-parse of the actively streaming block; copy always uses the
-  // full latest content.
-  const displayContent = useStreamingMarkdownThrottle(content, !!isStreaming);
-
-  const handleCopy = useCallback(() => {
-    navigator.clipboard.writeText(content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  }, [content]);
-
-  return (
-    <div className="group/textblock">
-      <Markdown content={displayContent} cacheKey={cacheKey} isStreaming={isStreaming} />
-      <div className="opacity-0 group-hover/textblock:opacity-100 transition-colors">
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-foreground/70 hover:bg-accent hover:text-foreground transition-colors"
-          title="Copy to clipboard"
-        >
-          {copied ? (
-            <>
-              <CheckIcon className="size-3 text-green-400" />
-              <span className="text-green-400">Copied</span>
-            </>
-          ) : (
-            <>
-              <CopyIcon className="size-3" />
-              <span>Copy</span>
-            </>
-          )}
-        </button>
-      </div>
-    </div>
-  );
-});
-
-const SHELL_LANGUAGES = new Set(["bash", "sh", "zsh", "shell", "console", "terminal"]);
-
-function CodeBlock({ content, language }: { content: string; language?: string }) {
-  const { sendToTerminal } = useCodeBlockActions();
-  const isShell = !!language && SHELL_LANGUAGES.has(language);
-
-  return (
-    <div
-      data-code-block
-      className="my-1 rounded-md border border-border bg-muted/50 overflow-hidden group/codeblock"
-    >
-      {language && (
-        <CodeBlockHeader
-          language={language}
-          code={content}
-          showTerminalButton={isShell && !!sendToTerminal}
-          onSendToTerminal={sendToTerminal}
-        />
-      )}
-      <pre className="overflow-x-auto p-3 text-xs leading-relaxed">
-        <code>{content}</code>
-      </pre>
-    </div>
-  );
 }

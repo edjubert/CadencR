@@ -3,12 +3,15 @@ pub(in crate::domain::agents) mod agents;
 mod branching;
 pub(in crate::domain::agents::opencode) mod commands;
 pub(crate) mod permissions;
+mod prompt_attachments;
 mod questions;
 mod runtime_error;
 mod stream_synthesizer;
 mod tool_names;
+pub mod updates;
 mod worktree_config;
 use async_trait::async_trait;
+use opencode_sdk_rs::OpenCodeGeneration;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -33,7 +36,19 @@ fn normalize_resume_session_id(session_id: &str) -> Option<String> {
 
 #[async_trait]
 impl AgentRuntimeAdapter for OpenCodeAdapter {
+    fn prompt_attachment_block(
+        &self,
+        attachment: &super::adapter::RuntimePromptAttachment<'_>,
+    ) -> Value {
+        prompt_attachments::attachment_block(attachment)
+    }
+
     fn user_shell_strategy(&self) -> RuntimeUserShellStrategy {
+        // 2.x keeps its server private: the native shell route is out of reach,
+        // so Cadencr runs the command and hands the record to the next prompt.
+        if opencode_sdk_rs::cached_generation().is_some_and(OpenCodeGeneration::is_v2) {
+            return RuntimeUserShellStrategy::CadencrManaged;
+        }
         RuntimeUserShellStrategy::ProviderNative
     }
 
@@ -96,6 +111,11 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
     }
 
     fn supports_thinking_effort_level(&self, model_id: &str, effort: &str) -> Option<bool> {
+        // 2.x negotiates effort per model over ACP (its `effort` option lists
+        // the model's variants); only the 1.x name table is known up front.
+        if opencode_sdk_rs::cached_generation().is_some_and(OpenCodeGeneration::is_v2) {
+            return None;
+        }
         Some(super::providers::opencode::supports_effort_level_for_model_ref(model_id, effort))
     }
 
@@ -150,6 +170,13 @@ impl AgentRuntimeAdapter for OpenCodeAdapter {
         // it, and reap. Single-flighted per cwd so concurrent `/`
         // triggers share one probe.
         commands::refresh_via_acp(cwd).await
+    }
+
+    fn resume_command(&self) -> Option<crate::domain::agents::runtime::ProviderResumeCommand> {
+        Some(crate::domain::agents::runtime::ProviderResumeCommand::new(
+            "opencode",
+            &["--session", "{session_id}"],
+        ))
     }
 
     fn compaction_strategy(&self) -> Option<RuntimeCompactionStrategy> {

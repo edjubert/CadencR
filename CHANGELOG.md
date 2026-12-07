@@ -1,5 +1,485 @@
 # Changelog
 
+## v0.16.4 - 2026-11-25
+
+Previous release: v0.16.3 - 2026-11-19
+
+### ✨ Added
+
+- [**Backend**] Added support for Google Antigravity through a separate provider plugin. The integration exposes native models, permission modes, and slash commands, and shows background replies and subagent activity with model and token usage. It requires a local `agy` installation and Google sign-in — [@rle-mino](https://github.com/rle-mino).
+- [**provider:opencode**] Added support for OpenCode 2.x alongside 1.x, including model selection, session forking, interactive questions, subagent activity, and conversation and token-history imports — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Send follow-up messages during a running turn with ACP providers that support steering. The conversation shows when the agent has received each follow-up — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Messages queued by agents in other conversations appear above the composer with their sender. You can edit, remove, or send them immediately, and your own queued prompts retain priority — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Share an in-app browser tab with an agent through an approval prompt. Before you share, the agent sees the site's origin. Shared tabs are marked, and you can revoke access from the tab menu. Page load failures appear inside the affected tab with a retry action where available — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Open Vega-Lite charts and interactive HTML visuals in full screen. Click an inline image or screenshot in an agent reply to inspect it in a lightbox — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] See how many subagents are running from the conversation's sidebar row in presets that display activity details — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] The `@@` conversation picker, composer chips, and transcript links show each conversation's project badge, making cross-project references easier to recognize — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] New conversations reuse the provider, model, profile, reasoning effort, and permission mode from the last prompt, plus Fast mode where supported. CadencR validates those choices for the new conversation — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Supported automatic permission modes can grant one-time approval to verified CadencR tools attached to the current conversation. External MCP tools and actions that require review continue through the provider's permission flow — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Agent questions that require a listed answer show the available choices in the conversation and in sidebar quick replies. The permission picker uses provider-defined colors when available — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Recently opened workspaces stay ready for faster switching, and visible conversations preload their history. Creating a conversation makes fewer requests to refresh other workspaces — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Live replies and sidebar activity remain more responsive while multiple agents stream or Git and terminal tasks are running. Model and slash-command lists remain available while CadencR refreshes them in the background — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Large Git diffs load on demand. When a diff exceeds its size limit, the Git tab directs you to the per-file view or the Editor — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Editor search reports how many files exceeded its size limit and follows file symlinks whose targets are inside the project. The file tree and live updates follow Git ignore rules, including nested `.gitignore` files and `.git/info/exclude` — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Native agents receive consistent formatting guidance for rich Markdown and inline local images in conversation replies — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Conversation history fills gaps as you scroll or jump through the timeline, keeps your reading position when earlier messages load, and retries loading missed messages after reconnecting — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Opening a conversation during a live reply shows the text already streamed. Rewind waits for the interrupted turn's final text to be saved, preventing incomplete-history errors — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Archiving the open conversation selects the next active conversation in sidebar order and keeps the Archived section collapsed — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Saved conversations still open when provider discovery is unavailable. Model discovery errors explain how to recover, and MCP connection status follows the active session through reconnects and runtime changes — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Stop escalates when an agent fails to finish after cancellation. Restart recovery resumes conversations whose background work was interrupted and respects recorded user stops — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] ACP compaction clears its working indicator when the turn ends, and queued prompts can proceed once the conversation is ready. Reject & Stop delivers the next queued prompt after the blocked turn has ended — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Claude Code and Codex plans accept approval, change requests, and rejection through the API and MCP. Rejecting a Codex plan closes the request without sending a revision prompt, and repeated answers report that the request has already closed — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Subagent cards report uncached input and output tokens, avoiding inflated totals from repeated cached context — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Large terminal pastes keep their input order, failed input shows an error in the Terminal and Neovim, and closing a terminal leaves any unfinished command unexecuted — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Git shows when a target branch is missing and keeps unpublished commits visible when an upstream branch is deleted. Editor blame and change markers report failed Git reads — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Project port badges stay visible between scans and exclude provider infrastructure listeners. Pull request badges keep refreshing after credential changes and during slow Git reads — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Unreadable workspace settings show the affected file and the reason, preserving the existing onboarding state — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**provider:codex**] CadencR masks potentially sensitive values in Codex configuration errors while keeping the affected setting visible for troubleshooting — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Revoking a paired remote device closes its active connections and immediately invalidates its cached credentials, even if the request is interrupted — [@rle-mino](https://github.com/rle-mino).
+
+## v0.16.3 - 2026-11-19
+
+Previous release: v0.16.2 - 2026-11-11
+
+### ✨ Added
+
+- [**Desktop**] Rename a project or its folder, move the folder to a new location, or reconnect a project to a folder you moved outside CadencR. The sidebar flags missing folders. Moving a project from CadencR requires idle agents and preserves Git worktree links and supported agent state — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] The bundled `cadencr` command can open the app, jump to a project or a specific line in a file, add projects, and check for updates. The Linux alpha server archive supports running CadencR without a desktop session via `cadencr serve`, generating device pairing links via `cadencr pair`, and installing server updates via `cadencr update` — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Smoothed conversation scrolling while replies stream. Follow mode keeps the Working timer steady, new lines glide in when animations are enabled, and folded rows keep their height as they come into view — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Compact flow shows the latest reasoning line while the agent thinks and gives failed tool steps a separate line for the error reason — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed live replies appearing frozen until the turn ended, including during fast output and when the window stopped drawing frames. Stream updates continue reaching the transcript as the reply arrives — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Connection drops show a Reconnecting notice while conversation, app, and custom-tab streams recover. The sidebar checks service health as soon as a connection comes back — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Model, thinking effort, permission mode, and Codex Fast mode changes made during a service outage wait for reconnection. The composer shows what is waiting and applies the latest choice after the service confirms it — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Conversation history and older messages show the reason and a Retry action when they fail to load. Worktree and first-prompt setup wait for the saved history — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Failed responses to questions, permission requests, and plans show an error with the request available to retry. Requests remain open if they cannot be saved or delivered, and the sidebar waits quietly while a restarted agent restores a request — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed a failed worktree setup sending the next prompt to the project root. Retry provisions or recovers the chosen worktree before the agent starts — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Archiving a conversation pauses its scheduled prompts and custom actions, including deliveries waiting on a running check. After unarchiving, you can resume the schedules manually — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Dismissing a non-blocking Codex question leaves the agent's turn running. Questions can still be answered after a restart, and a dismissed question stays dismissed when a turn finishes — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Stop ends commands left running by the interrupted turn and reports when there is no turn to stop. The next turn can finish normally after an earlier Stop races with completion — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed fork and rewind with Codex 0.167 and later while preserving support for earlier versions. Refused operations report the actual rejection, and missing history identifies the provider that no longer has the conversation — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Claude Code's first prompt can start while MCP status loads in the background — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Claude Code turns resumed by background-task results stay active even when the conversation is closed or the first response is slow — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed Claude using Sonnet to write a plan when Haiku was selected — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] The permission chip shows Default when Claude is using its manual approval mode — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed imports, rewind, and fork missing Claude Code transcripts when the project path is long — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Update progress and Restart when agents finish survive a window reload. Unofficial Linux installations show their update status as unsupported from startup — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] The in-app browser shows the active tab's page error and clears it when the tab recovers or closes — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Editor file trees keep refreshing independently across devices even when one device switches conversations — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] The Git and Editor tabs show control characters in filenames explicitly so the original paths remain identifiable — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Restored readable menus and confirmation dialogs for installed textured themes such as Catppuccin Frost — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Opening Excalidraw files with bundled fonts no longer generates blocked CDN font requests — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed live terminal settings missing changes to nested Alacritty imports or switched symlinks on macOS — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Improved cleanup of leftover agent processes during restart and prevented exited process groups from being reported as failed stops on macOS — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed errors when the same screenshot was saved concurrently — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Surfaced failures to read or save session state while keeping ongoing turns active where possible — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**Backend**] Paired remote devices have independent rate limits, so heavy traffic or retries with revoked credentials from one device are less likely to disrupt other devices behind the same tunnel — [@rle-mino](https://github.com/rle-mino).
+- [**dependencies**] Updated `quinn-udp` to 0.5.16 to address a security advisory — [@rle-mino](https://github.com/rle-mino).
+
+## v0.16.2 - 2026-11-11
+
+Previous release: v0.16.1 - 2026-11-08
+
+### ✨ Added
+
+- [**Desktop**] Added custom-tab replacements for Terminal, Git, Editor, and Preview, selected in Settings. Replacements keep the built-in location and shortcut, fall back when unavailable, and let the original tab return when opening content that needs it. Custom tabs with Git read access can also resolve monorepo paths to open files correctly — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Expanded sidebar quick replies to handle permission denials with feedback, multiple questions, multiple selections, and free-text answers, with a queue of waiting requests, open and close controls, and an Off setting. Phones use a manually opened bottom sheet; plans remain in the conversation — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added durable archive cleanup: the confirmation dialog closes immediately while a progress toast follows terminal shutdown, browser-tab closure, worktree removal, and branch deletion. Cleanup continues through window reloads, with per-step results and interrupted cleanup available to resume after a service restart. Unarchiving waits for active cleanup to stop before making the conversation usable again. Removing blocked worktrees or branches requires explicit confirmation — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Refined the Detailed sidebar preset with clearer title and reply hierarchy, status-colored timestamps, and lighter counters, while keeping running-check indicators inside folded rows — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Made model selection more resilient and responsive by keeping the last known catalog during refresh failures, showing a visible notice, and sharing cached configuration probes when opening sessions or changing models. Agent provider listings use the same service catalog — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Reduced marketplace downloads and repeated signature verification by reusing verified catalog versions and conditional refreshes. Installation and preview requests resolve their packages from the service’s verified catalog — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed app zoom changing when opening Settings or narrowing the desktop window. Rapid zoom steps add up consistently, and desktop and remote-phone zoom preferences stay separate — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Kept question Submit and dismiss buttons reachable when option previews contain wide or tall diagrams. Previews scroll within the form, and long paths wrap instead of clipping its controls — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Made failed tool calls visible in compact flow, expanded tool cards, and sub-agent summaries, including failed reads, searches, directory listings, commands, and MCP calls reported by Codex — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed Stop waiting behind prompt startup or manual compaction, and prevented undelivered follow-up prompts from starting a new turn after Stop. Cancelled follow-ups remain visible as not delivered and can be retried; compaction cancelled before it starts is shown as stopped — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed shutdown and cancellation leaving child processes running after custom actions, Claude commands, or worktree setup. Setup scripts no longer hang on interactive shell-startup questions, and are cancelled when their conversation or worktree is removed or the service exits — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed resumed conversations ending before Claude answers when old background-task notifications arrive. Sleep interruptions use a shorter stop deadline, and a refused pause keeps pending permission requests answerable — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed rewind, fork, transcript imports, commands, extensions, and usage reads ignoring a profile’s Claude configuration directory. Branching with a deleted profile now fails before changing the conversation, and a slow model probe no longer blocks other profiles — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Preserved running sub-agents’ streamed output and tool-call associations across new root turns, avoiding missing output and duplicate or unmatched tool blocks — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed pane layouts losing their latest changes during saves, made failed saves visible and retryable, and applied settings, model choices, worktree defaults, and starter layouts only after the service confirms them — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed Git gutter markers misclassifying added and removed lines, review comments naming files from the wrong directory in monorepos, and accented or newline-containing filenames losing diff statistics or review associations — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed one slow repository blocking other Git watchers and subscriptions. Watchers skip ignored directories and read-only events, reducing unnecessary refreshes and Linux watch exhaustion; older Git versions use compatible commands, with installed capabilities shown in Settings → About — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Kept Add comment accessible in narrow browser toolbars and restored keyboard focus to its composer after selecting a page element or editing a comment — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed terminal cursor shapes and blinking requested by Neovim and shells, and applied live Alacritty cursor defaults through CeleriTTY 1.3.2 — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Added qualified tsgo 0.1.1 marketplace sources with a pinned shutdown fix, so clean language-server shutdown exits successfully. The rebuilt executable is identified as a Cadencr build and does not carry the upstream executable’s signature — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Replaced misleading marketplace configuration errors with the actual trust failure and recovery guidance. Unreadable stored trust can be preserved and rebuilt; trust written by a newer app requires an update — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Made provider crashes report a bounded, credential-masked reason, avoided false idle-runtime errors during shutdown, and made MCP writes go through the running service with a clear error when it cannot be reached — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**Desktop**] Applied one revocation policy across marketplace providers, language servers, custom tabs, and themes: installation, updates, and native-code startup are refused without a current authenticated policy, while unblocked installed themes and tab pages remain usable — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Ensured revoked custom-tab connections receive their policy close reason — [@rle-mino](https://github.com/rle-mino).
+
+## v0.16.1 - 2026-11-08
+
+Previous release: v0.16.0 - 2026-11-03
+
+### ✨ Added
+
+- [**Desktop**] Added marketplace management for language servers: browse compatible versions, explicitly install, update, or remove servers, and choose a primary server plus optional linters per language, globally or per project. Editors suggest compatible tools without downloading them automatically, combine diagnostics from active servers, and retain support for existing local installations. Available packages depend on the signed catalog and each server's runtime requirements — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a Reconnecting notice while an agent provider retries its stream, with the reported reason visible until the connection recovers — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Extended Stop all agents, sleep handling, and application shutdown to agents in conversations that are not open in this window, including work started by schedules, MCP, or another device. Stop progress and failures remain visible until the service confirms the outcome — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added marketplace guides covering installation, updates, permissions, and publishing your own providers, themes, custom tabs, and multi-export plugins — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Removed the first-party Pi connector source and added support for signed marketplace retirement and ownership handoffs, with a separate catalog channel that preserves compatibility for older clients. Existing installations and conversations are retained; a successor connector requires separate admission and installation, without automatic migration of old sessions — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Brought scheduled prompts into the conversation composer's card layout, with the launch destination, mode, model, effort, access, and profile controls together — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Reduced unnecessary prompt-composer updates to keep typing responsive during long streaming replies — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Sped up local application packaging with a dedicated Rust build profile and compilation limited to the service binary; release builds also reuse warmed dependency caches — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed Copy and other message actions overlapping the next tool step in compact flow, with balanced spacing around prompts and replies while actions are visible — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Kept dialogs within the visible screen on phones and small windows. Merge and Update branch dialogs wrap long names and paths, keep their action buttons accessible, bring submission errors into view, and hide keyboard hints on touchscreens — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed agent sessions freezing when model, effort, access, or runtime changes waited on a busy provider. Mid-turn prompts defer incompatible setting changes until the agent is free, and failed status saves or forced stops are reported explicitly — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed conversations remaining stuck on Working when Claude's result or background-task messages change shape, and Stop timing out after a sub-agent permission request. Malformed results and unresponsive stops now end with an explicit error instead of leaving the turn running indefinitely — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed ACP connectors losing streamed events or permission requests during busy turns. Stop now waits for protocol cancellation before escalating, terminal waits no longer block other events, and terminating a terminal also stops its child processes — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed stale agent statuses after reconnecting and controls appearing successful before the service acknowledged them. Plan decisions can also be submitted after the original agent process has gone, with delivery failures shown to every connected viewer — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed clearing a conversation reporting success when its archive or resume-state changes could not be saved. The operation now saves atomically and preserves the conversation on failure — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Kept the saved thinking effort aligned with runtime changes so forks, schedules, session lists, and usage records use the effective setting — [@rle-mino](https://github.com/rle-mino).
+- [**provider:opencode**] Fixed large model catalogs being truncated and OpenCode appearing unavailable after a temporary refresh failure. The last known models remain available while refreshes retry — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed prompts being rejected when the composer attached a profile that the conversation's actual provider could not use — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed Git operations targeting the wrong checkout for projects opened in monorepo subfolders. Changed files, editor gutters, conflicts, staging, and review comments now use consistent repository paths, and failed refreshes no longer discard review comments — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed concurrent Git mutations interfering with each other and localized Git output breaking conflict detection. Merge recovery failures remain visible instead of leaving an unexplained partial operation — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed cancelling a quit confirmation affecting the next window close. The app can quit when its renderer stops responding, reports a failed background service with a Restart action, and prevents that service from lingering after the desktop exits — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed starting a development worktree from stopping the main checkout's agents or replaying copied schedules and queued messages — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed project deletion failing when conversations contained review comments or recorded agent runtime IDs — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Replaced generic Git, port, and database failures with actionable error messages — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed missing stack frames in opted-in renderer diagnostic reports, preserving valid application locations while excluding private error text and machine paths — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Kept announcement artwork and interface screenshots sharp in the v0.16.0 news article, including when enlarged — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**Desktop**] Closed active remote connections when remote access is disabled or a device is revoked, and made failed listener or tunnel restarts leave remote access visibly off — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Bound project and workspace MCP control access to the individual server process and its conversation, preventing callers from substituting another conversation's identity or reaching an unattached server's routes — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Kept browser-control credentials out of agent, terminal, and custom-action environments, restricted browser MCP credentials to their own conversation, and limited automatic browser-tool approval to Cadencr's verified server rather than a matching name — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Required explicit code-trust consent for custom tabs that run commands, including renewed consent for previously approved command tabs. Listed programs run with your account's rights and are not a sandbox — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Matched simultaneous permission answers to their exact requests, preventing an answer for one tool from approving another. Prompt acknowledgements also no longer consume unrelated tool results — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Rejected unknown server requests instead of presenting a generic approval and inventing an acceptance response, and surfaced terminal stream errors to the conversation — [@rle-mino](https://github.com/rle-mino).
+
+## v0.16.0 - 2026-11-03
+
+Previous release: v0.15.1 - 2026-10-28
+
+![CadencR v0.16.0 marketplace announcement, with four minimal tilted tiles over a subtle emerald gradient on graphite](https://raw.githubusercontent.com/merkr-software/cadencr/v0.16.0/docs/changelog/v0.16.0/marketplace-minimal.png)
+
+### ✨ Added
+
+- [**Desktop**] Opened the marketplace for discovering, installing, and updating agent providers, themes, and custom tabs, with theme previews, compatible versions, and packages that combine several extensions. Skills and MCP servers appear alongside them, managed through each supported agent CLI in its active profile, with per-CLI installation state and updates — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added pop panes: turn a split pane into a header or side rail that expands when focused and folds away when another pane takes focus. Keep tools within reach while giving the active pane more space, with smooth transitions and the layout preserved — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added automatic recovery for agent turns interrupted by an update, restart, or crash. The quit dialog lets you resume working agents next time or stop them, with visible transcript markers and a manual Resume action; recovery can be disabled in Settings — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added pull-request approval details and merge controls in the pull-request tab, including the available merge methods, auto-merge, and merge queues where the forge supports them. Readiness, missing approvals, and blocking checks remain visible before confirmation — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a composer wizard for `/cadencr` skills that spawn conversations, so you can choose their provider, model, thinking effort, mode, and worktree before sending — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added sidebar block and project reordering, remembered folds, fixed-height rows, and stronger detail colors, with shared display options for project conversations, For me, In progress, and Recent — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Introduced telemetry with separate opt-ins for diagnostics and detailed usage, both off until enabled. A minimal monthly installation counter is on when configured and has its own switch; all three channels can be disabled in Settings → About → Privacy and telemetry. Remote payloads exclude code, prompts, replies, terminal output, and credentials — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Cursor now runs through the official marketplace provider plugin. Install the Cursor connector and restart Cadencr to continue existing Cursor conversations; access choices are configured per conversation, and the unsupported `/compact` and terminal-resume actions are no longer offered — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Rebuilt Settings as focused pages with searchable individual settings, direct command-palette entries, and a live sidebar preview — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Reworked custom actions around one header launcher with a searchable menu, live output and run history, remembered per-conversation variables, and project/global action management. Background actions can also run from the Schedules page, once or on interval, daily, weekly, and monthly rules — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Made compact flow the default: consecutive tools and thinking fold into one line showing the latest step, with expandable history and more even conversation spacing — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Refreshed sub-agent cards with live status, the latest action and available run details, including agents that pause or resume. Spawned Cadencr conversations use the same cards and open directly from the transcript — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Brought running agents, side questions, schedules, the prompt queue, deferred requests, and skill setup into a shared stack above the prompt. Crowded sections fold into summaries, while the block you are using stays open — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Turn timers now retain agent time, time waiting on you, and reported model changes across reloads and connected devices, with the same saved summary in conversation history — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Marking the open For me conversation done now opens the next waiting entry automatically, or shows “All caught up” when the list is empty — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed conversations silently switching back to an older or default model when a scheduled prompt, another connection, or a retry started the next turn. For me also refreshes stale provider and model details — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed question drafts disappearing when switching conversations and preserved entered answers after a failed submission — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed the mobile prompt being covered by the on-screen keyboard, composer suggestions extending off-screen, and sideways prompt scrolling while an agent runs — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed sidebar taps triggering the wrong row action on touchscreens and project guide lines crossing the expand/collapse chevrons — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed terminal history replay injecting old query replies into the shell prompt, and updated the terminal renderer for focused-pane cursor and query-reply ordering fixes — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed hidden tool results appearing in previews. Truncated results now render in place with their full size and explicit Show all / Show less controls, while image payloads stay out of bounded previews — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Made transcript-save failures visible and reconciled recovered persistence without interrupting an agent whose work was already accepted — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed Escape failing to dismiss keyboard-opened shortcut tooltips — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Retained important React diagnostic evidence when ResizeObserver notifications fill the report — [@rle-mino](https://github.com/rle-mino).
+
+## v0.15.1 - 2026-10-27
+
+Previous release: v0.15.0 - 2026-10-26
+
+### ✨ Added
+
+- [**provider:codex**] Added support for asynchronous questions: Codex can ask for your input while continuing to work, and your answer reaches the active turn or starts a follow-up if it has already finished. Overlapping question forms appear one at a time without losing later questions — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added diagnostic reports that retain recent UI errors and activity across restarts, with export from crash screens and Settings → About Cadencr → Diagnostics. Reports include available JavaScript and React component stacks and stay local until you choose to share them — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**provider:claude**] Fixed dismissing a question terminating Claude's session and causing subsequent prompts to fail with “Broken pipe.” Closing a question now stops the turn without killing the runtime, preserves queued prompts and inter-agent replies, and shows the intentional-stop marker — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed follow-up messages being lost or duplicated around context compaction. Messages wait in the persistent queue while compaction blocks input, delivery is confirmed only after Codex accepts it, and retries preserve the same message without duplicating the transcript — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed a React update loop when an untitled editor tab was missing or removed while its editor was still mounted — [@rle-mino](https://github.com/rle-mino).
+
+## v0.15.0 - 2026-10-26
+
+Previous release: v0.14.1 - 2026-10-22
+
+![CadencR v0.15.0 announcement, with Command and K keycaps above an abstract prompt field](https://raw.githubusercontent.com/merkr-software/cadencr/v0.15.0/docs/changelog/v0.15.0/find-it-faster.png)
+
+### ✨ Added
+
+- [**Desktop**] Added inline charts and interactive visuals to agent replies with `/cadencr:visualize`. Charts, diagrams, explainers, and small interactive tools appear directly in the conversation, follow the current theme, and offer source viewing and copying; interactive HTML runs in an isolated frame without network or application access — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added `/cadencr:side` for asking a read-only side question without steering the working agent. Answers stream in a temporary mini-conversation above the composer, survive reloads, and can be closed or kept as a separate thread in the sidebar — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a persistent prompt queue for follow-up messages that should wait until the agent finishes its current turn. Queued messages can be edited, removed, or sent immediately to steer the current turn; delivery failures remain visible with their explanation and retry controls — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Added MCP tools for reading and changing global and project settings, including worktree setup commands, editor preferences, and notification options. Changes are validated together and update open windows; permission bypasses, agent executable paths, credential routing, and remote-access controls remain user-only — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a notification-destination choice during onboarding, recommending the notch only when a notched display is connected. Your choice is saved after confirmation, replacing the automatic switch to notch notifications on every Mac — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Redesigned the prompt composer around a single card with a clear launch summary, a tray for attachments, pasted text, editor and terminal selections, pull requests, and review comments, plus searchable prompt history and saved drafts. Mode, model, effort, access, and context controls stay accessible in narrow panes and on mobile; stopping an agent requires two presses of Escape, and review comments leave the Git pane only after their prompt is sent — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Rebuilt the command palette around conversations that need attention, working agents, and recent activity, with previews and improved ranking. Search active or archived conversations, files with `@`, commands with `>`, and message content with `#`; switch between project and workspace scope, open matching messages directly, and use result actions from the keyboard — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Reworked the Agents view to show all agents by default and prioritize waiting requests, failures, active work, and unread replies. Cards show pending questions and permissions, adapt to available width, refresh as work changes, and offer an explicit Re-sort action so cards do not move while you interact with them — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Made shortcut hints clearer with consistent key symbols and labels that follow your custom bindings, including controls, menus, and the shortcut reference — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Passed automatic-title task hints and naming instructions to ACP connectors so they can distinguish title generation from an ordinary coding conversation — [@edjubert](https://github.com/edjubert).
+
+### 🐛 Fixed
+
+- [**provider:claude**] Fixed background commands, agents, monitors, and scheduled wakeups being stopped before Claude could resume. Idle connection cleanup now preserves pending background work, and runtime-changing settings wait until that work settles instead of silently cancelling it — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed copying long terminal selections losing text that had scrolled outside the viewport; selections now retain their original starting point when dragging or auto-scrolling in either direction — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Fixed file links opened before Neovim finished starting missing syntax highlighting and plugin initialization. The editor appears early enough to answer startup prompts, then opens the requested file once initialization completes — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Fixed pull-request checks and review statuses stopping their updates while an integrated browser pane or custom tab had keyboard focus — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed custom tabs swallowing conversation-wide keyboard shortcuts. Cadencr respects your rebound shortcuts first, and tabs can declare their own bindings with visible conflict explanations — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed custom-tab native backends continuing to run after their conversation was archived or deleted, including changes made from another client; unarchiving restores their availability — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed live Git status missing continuous file changes and accumulating redundant refreshes during sustained writes — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed database permission checks releasing SQLite locks while other connections were active, preserving transaction isolation when additional read or write pools open — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed onboarding buttons running their action twice from a single click — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**Backend**] Hardened remote pairing and authentication with pairing codes kept out of URL query strings, stricter origin handling, and limits on repeated failed authentication attempts — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Restricted privileged desktop operations to trusted application frames and tightened browser automation permissions. Agents cannot inspect local files or Cadencr itself through browser tools, and external-site approval is limited to the requested origin — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Sanitized rendered diagram SVG before display and isolated HTML and SVG previews with restrictions on network access, embedded frames, form submissions, and forwarded keyboard shortcuts — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Tightened permissions for private databases, settings, and temporary storage, and prevented Git-host authentication failures from exposing credential-command output — [@rle-mino](https://github.com/rle-mino).
+- [**dependencies**] Updated vulnerable JavaScript and Rust dependencies, including diagram sanitization, content preview, and archive-processing components — [@rle-mino](https://github.com/rle-mino).
+
+## v0.14.1 - 2026-10-22
+
+Previous release: v0.14.0 - 2026-10-20
+
+### ✨ Added
+
+- [**Desktop**] Added a documented stdio protocol and Rust SDK for custom-tab native backends, with conformance checks and executable packaging for Apple Silicon and Intel Macs and Linux x86_64. Activity explains refused starts and repeated crashes and offers an Allow restart action. Existing backend manifests must replace `command`/`args` with `protocol` and per-platform `binary` entries; scripts and programs launched from PATH are no longer supported as backends — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Added the `project_archive_session` MCP tool so agents can archive completed conversations in their current project, optionally include their spawn parent or descendants, and clean up terminals, browser tabs, worktrees, and branches. Conversation history is retained, cleanup results are reported per step, and working agents, pending requests, and the caller's own conversation are protected — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Made messages sent by another conversation's agent easier to identify with a sender tab showing its provider, conversation title, and time; hovering or focusing the sender highlights that conversation in the sidebar, and clicking opens it — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added project and conversation context to background Git results, Git status errors, and fallback notifications, so their source stays clear while you work elsewhere; repeated Git status errors now share one notification — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Updated the built-in terminal engine to CeleriTTY 1.2.5 — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Separated CLI and SDK versioning and publishing from application releases so developer tools can be updated independently. Application releases no longer include the CLI binary — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed uncommitted local changes disabling Push and Open pull request even when committed changes were ready to push or compare; both actions remain available from the Git menu and keyboard shortcuts — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed absolute file links outside the project failing to open in Neovim, including reports in shared or temporary folders; failed opens now show the backend's explanation — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Fixed provider update notifications disappearing after clicking Update or retaining outdated Update and Details buttons after the update finished — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**dependencies**] Updated Electron to fix HID/USB permission checks being attributed to the wrong origin, and updated Markdown, HTTP redirect, development-server, and test dependencies to address security advisories — [@rle-mino](https://github.com/rle-mino).
+
+## v0.14.0 - 2026-10-20
+
+Previous release: v0.13.1 - 2026-10-15
+
+![CadencR v0.14.0 custom tabs announcement, with a large emerald plus and abstract overlapping tabs](https://raw.githubusercontent.com/merkr-software/cadencr/v0.14.0/docs/changelog/v0.14.0/everyday-improvements.png)
+
+### ✨ Added
+
+- [**Desktop**] Added local custom tabs alongside the built-in workspace tabs, with tools to create or import a tab project, choose where it is available, and configure it globally or per project. Tabs can use scoped Cadencr data, request permission to run declared commands, or bring a trusted native backend; access badges, consent controls, and an Activity view make their access visible. An SDK, design kit, authoring guide, and examples help you build tools that fit the workspace — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a Preview tab for PDF, Word, Excel, PowerPoint, CSV, and TSV documents, also accessible from file links and the editor. Documents written by an agent can open beside the conversation automatically; spreadsheet previews calculate missing formula results when supported and flag formulas they could not compute — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added support for displaying local images and screenshots posted by agents when using Cadencr remotely, so conversation visuals remain available from another device — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added provider version checks and updates in Settings, showing installed and available versions, notifying you when updates are available, and offering a version picker for supported providers. Remote clients can inspect versions while updates run from the host — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added tracking for every branch a conversation works on, with controls to link or unlink branches and switch between their pull requests inside the Git tab. The conversation header follows the checked-out branch, and sidebar PR badges open the corresponding review — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Added command-gated schedules that send a prompt only when a check fails, including the command's output. Agents can create one-time or recurring schedules, then list, update, pause, or delete schedules targeting their own conversation; checks are skipped while that conversation is busy or needs your input, and timeouts stop child processes even after their launcher exits — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added manual conversation ordering within sidebar groups through drag-and-drop or keyboard shortcuts, with saved ordering shared by the project tree, Pinned, and filtered views — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added back and forward navigation through conversations, focused workspace tabs, and pages with Cmd+[ / Cmd+] on macOS or Ctrl+[ / Ctrl+] elsewhere — [@baptou12](https://github.com/baptou12), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added macOS notch controls to show the island on the built-in display, primary display, or both, with thin activity strips, a full notch style, or hidden compact status on screens without a hardware notch — [@edjubert](https://github.com/edjubert).
+
+### 🔧 Changed
+
+- [**Desktop**] Made For me a prioritized list of next actions: answer requests, inspect failed turns, address pull-request checks or feedback, review replies, and merge ready proposals. Choose 3, 5, or all actions, and optionally keep entries until marked done; unread and failed-turn markers survive a reload — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Improved Mermaid diagram readability with theme-aware rendering, less aggressive shrinking in messages, and a full-screen view with pan, zoom, and keyboard controls — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Redesigned the Commits view around commit messages and push state, with distinct branch and tag labels, explicit Not pushed indicators, and remote ahead/behind counts; pushing now refreshes the graph immediately — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Improved pull-request readability with clearer headings, separated review threads, quieter successful checks, and accessible status colors. Review badges, images, and external-link indicators now stay inline in Markdown — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Made file trees more compact and readable, fixed overlapping long filenames on transparent themes, and simplified Git status colors while keeping deleted files and staging controls distinct — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Restyled notifications and placed them above the sidebar footer so they leave the workspace visible, with a top-center fallback when the sidebar is collapsed or on mobile — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed prompts sent from Agents-view cards remaining undelivered until the individual conversation was opened, including after a restart or reconnect. Sending stays visibly pending, preserves drafts until delivery, and restores text and attachments on failure — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed agent statuses and working timers disagreeing between devices or staying stale after a service restart; opening an already running conversation now shows its actual elapsed time, and pending requests retain their attention indicators after a reload — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed merges reporting success without including changes after an agent switched branches inside its worktree; merges now use the checked-out branch and reject sources with nothing new to merge — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed split-pane keyboard shortcuts leaving focus in the previous pane, and docking a split tab unexpectedly switching the main tab; the dock control also uses a clearer icon and tooltip — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed sidebar conversation rows disappearing into a blank area when sections above them changed height, without requiring a scroll to restore them — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed closing a terminal shell triggering false backend-disconnection messages or attempts to restart the exited shell — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed closing or snoozing a macOS notch notification bringing the main window to the foreground; Cadencr activates only when opening a conversation — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed notification and menu clicks dragging the application window — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed the mobile keyboard remaining open after submitting a prompt — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed invalid image requests and image-decoding failures lacking a clear error in changelogs, pull requests, and image previews; replacing a failed image source now retries the new image — [@rle-mino](https://github.com/rle-mino).
+
+## v0.13.1 - 2026-10-15
+
+Previous release: v0.13.0 - 2026-10-13
+
+### ✨ Added
+
+- [**Desktop**] Added an Archive all sessions action to project menus, with confirmation and a count of archived and retained conversations; pinned conversations, running agents, and pending questions or permission requests are kept — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a 5-minute to 2-hour snooze for macOS notch notifications, with early resume and continued access to the agent list on hover; notification previews can also be closed without opening their conversation — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Made Pinned foldable while keeping attention indicators visible, kept projects reachable beneath long sidebar sections, and added conversation menus, label editing, and row shortcuts to Pinned, For me, In progress, Recent, and cross-project views. Opening a pinned conversation now leaves its parent project folded, and sticky project headers stay readable on iOS — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Improved terminal wheel and trackpad scrolling, Zellij scrollback, selection anchoring and drag-to-scroll, and recovery from WebGPU glyph upload failures; terminal color queries now receive immediate theme-aware replies, avoiding startup delays in tools such as Vibe — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Reduced the installed application's size by removing duplicate copies of libraries already bundled into the interface — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Refreshed the user guides and screenshots for the current interface, clarified provider capabilities and branching behavior, and improved full-size screenshot viewing and wide tables on mobile — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed the Mac Intel application launching without a working backend by packaging the service for the matching processor; Intel downloads now include an explicit x64 suffix — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed new conversations unexpectedly reverting from AutoReview to Default access mode because of legacy project settings or a selection made before initialization; existing conversations keep their saved mode — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed imported Alacritty font and color settings being ignored, including nested imports and partial palettes; edits to imported files now reload live, and configuration or watcher failures are visible — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed terminal applications reducing truecolor themes to 256 colors, restoring accurate colors in tools such as Vibe — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed newly opened terminal panes missing keyboard focus while their engine initializes, so terminal shortcuts work without an extra click and delayed focus requests are cancelled when you move elsewhere — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed installed ACP providers ignoring built-in and custom conversation auto-naming instructions — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed recent settings edits being lost when leaving the page or overwritten by older saves; failed saves report an error and restore the last confirmed value — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed page headers shifting and sidebar controls appearing twice when collapsing the sidebar on macOS; native window controls now align with the page header — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed compact notch agent indicators and their overflow count disappearing beneath the hardware cutout when several agents are active — [@rle-mino](https://github.com/rle-mino).
+
+## v0.13.0 - 2026-10-13
+
+Previous release: v0.12.1 - 2026-10-10
+
+### ✨ Added
+
+- [**Desktop**] Added a configurable sidebar with Classic, Focus, Supervise, and Detailed presets, live sample previews, and undo. Choose row details, last-reply previews, and todo progress; group and sort conversations across projects, save filtered views, and use For me, In progress, Recent, and a collapsed rail to reach agents that need attention. Display choices sync between devices, while sidebar width and expansion state are remembered — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added automatic pane layouts, enabled by default, that keep the agent visible when browser pages or file-and-line links open beside the conversation. The mode remembers pane sizes, respects manual layout changes, preserves prompt focus, and offers undo plus workspace and conversation controls — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added a message navigator along the conversation's right edge: preview your prompts on hover, jump to one with a click or Alt+Up/Down, and reach older prompts without loading every intervening turn; it can be disabled in Interface settings — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added macOS notch notifications with live agent activity, brief previews for completed turns and requests, and an attention-first list that opens conversations on click. Presence and animation are configurable; macOS installs adopt this destination while preserving disabled notifications, and unsupported devices use system banners — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added message counts by provider and model to Usage Stats, alongside token totals, with daily cell grids and detailed day cards. New conversations show the last 30 days before the first prompt, with a remembered Messages/Tokens switch; Settings includes message totals and daily averages — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added an editable auto-naming prompt in Settings, prefilled with the built-in instructions and resettable, so you can customize how new conversations are titled — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] New conversations now start with the provider and model from your last accepted manual prompt across projects, replacing project-level and global session-model defaults while keeping conversation overrides — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Folded the worktree branch and setup status into the conversation title block, correcting header spacing and keeping setup details accessible from the keyboard — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Improved contributor setup with matching frontend/backend credentials and environment diagnostics, shortened checks through scoped pre-commit hooks and parallel CI, and reduced worktree database disk usage with copy-on-write clones on APFS — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed reading positions jumping or briefly showing blank content when scrolling up through long conversations or loading older history — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed thinking levels being lost or carried over from the wrong model when starting conversations or switching models and providers; saved choices now resolve consistently, native profile defaults are respected, and persistence errors are visible — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed unsupported-permission-mode errors when starting Codex, Cursor, or other non-Claude conversations, and kept the mode control aligned with the provider's effective mode — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed queued prompt and slash-command lifecycle updates in current Claude Code versions appearing as unrecognized-message errors in the transcript — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Restored visible reasoning summaries for supported models using Codex's default OpenAI provider, including resumed conversations, while preserving explicit profile choices and other inference providers' defaults — [@rle-mino](https://github.com/rle-mino).
+- [**provider:opencode**] Fixed OpenCode conversations failing to start after an installation moved or was upgraded by rediscovering missing or stale executable paths without requiring a service restart — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed checkpoints missing local edits in files marked assume-unchanged or changed immediately after an index write, preventing rewinds from restoring stale content over those edits — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**Backend**] Closed a local authentication bypass where an ordinary API request carrying a WebSocket Upgrade header could skip its token check; only the known, self-authenticating WebSocket routes are exempt — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Hardened Git comparison-target validation against option injection and multi-record input, rejected object IDs absent from the local repository, and prevented read-only checks from triggering remote transport — [@rle-mino](https://github.com/rle-mino).
+
+## v0.12.1 - 2026-10-10
+
+Previous release: v0.12.0 - 2026-09-21
+
+### ✨ Added
+
+- [**Desktop**] Added an explicit pending state for context usage when the provider has not reported its window size, showing known token counts without a guessed percentage; Claude's reported windows are remembered across restarts — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**provider:claude**] New Claude Code conversations now default to Auto permission mode, falling back to Accept Edits when the selected model is known not to support Auto and keeping the displayed mode in sync — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Reduced prompt startup delays by reusing the runtime when its configuration is unchanged and avoiding duplicated waits for MCP startup — [@rle-mino](https://github.com/rle-mino).
+- [**provider:opencode**] Reduced conversation startup delays and fixed incomplete MCP configuration discovery when OpenCode returns a large configuration — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Made per-turn checkpoints faster in larger repositories and included newly staged files in their snapshots — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Improved touch interactions in conversations: web links open on a tap or plain click, dragging link text preserves selection, long presses allow native text selection, and a mobile Copy as menu offers Markdown, Slack, plain text, and email formats — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**provider:claude**] Restored Cadencr's browser, project, and workspace MCP tools in current Claude Code versions while retaining compatibility with older clients — [@rle-mino](https://github.com/rle-mino).
+- [**provider:claude**] Fixed advertised model aliases such as Opus or Sonnet failing to resolve when their capitalization differs — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed slow model discovery making Codex models disappear from the picker, while keeping Stop, session closure, and stream recovery responsive — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed event-stream failures during bursts of agent or command output, preserving event order and reducing processing overhead for large outputs — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed resuming long conversations failing because their returned history exceeded the transport message limit — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed Cursor conversations failing to start after switching to Auto or another model that does not support the previous model's Fast or thinking options — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed missing Nerd Font glyphs and ignored font settings in Neovim by using the same font family and size resolution as the terminal; configuration errors now appear visibly without discarding an already running editor — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Fixed agent links written as bare absolute paths failing to open supported local documents in their default application — [@baptou12](https://github.com/baptou12).
+- [**Desktop**] Fixed terminals failing to load when accessing Cadencr remotely through a browser — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed the blurred top edge and incorrect viewport sizing in the installed iOS web app — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Aligned sidebar conversation status indicators with project logos and their title text — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed scrolling the pull-request checks list also moving the review timeline underneath it — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**dependencies**] Updated vulnerable Electron, HTTP, Markdown, sanitization, image-processing, and build-tool dependencies, with additional hardening against unsafe HTTP cache reuse — [@rle-mino](https://github.com/rle-mino).
+
+## v0.12.0 - 2026-09-21
+
+Previous release: v0.11.5 - 2026-09-02
+
+### ✨ Added
+
+- [**Desktop**] Added a real Neovim editor pane using your own configuration and plugins, with file-tree and quick-open navigation, file-and-line references, mouse input, and restart controls when Neovim exits — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added local ACP provider connectors: create a connector project with authoring instructions or import an existing built Git repository, then restart Cadencr to discover its models and use its supported session controls and resume capabilities — [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Added named Codex profiles with an optional native `config.toml` and environment overrides, profile management in Settings, a default profile, and per-session selection in Info with matching model catalogs and runtime controls — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added optional parent and descendant selection when archiving a conversation, with linked-session counts before confirmation — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added browser profile and site controls to manage isolated or persistent browsing sessions, site permissions, stored site data, and agent access from the workspace — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added local browsing history and bookmarks with address-bar suggestions to find and revisit pages — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added browser tab organization and lazy workspace restoration so saved tabs load when needed — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added native find-in-page and page zoom controls in the embedded browser — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added browser popup handling with blocked-popup controls and support for opening links through secondary clicks — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added per-workspace browser downloads with progress, pause, resume, cancel, and reveal-in-folder controls, plus destination handling that avoids overwriting existing files — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Added responsive viewport emulation in the embedded browser to inspect layouts at different screen sizes while keeping screenshots and element annotations aligned — [@rle-mino](https://github.com/rle-mino).
+
+### 🔧 Changed
+
+- [**Desktop**] Replaced the terminal renderer with CeleriTTY 1.2.2, powered by WebGPU and Rust/WASM, with persistent shell sessions, split-pane reconnection, copy/paste, and live Alacritty font, color, cursor, and scrollback settings — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Improved responsiveness in long conversations, large code blocks, nested agent activity, sidebar lists, and conversation search; large outputs use previews with explicit full-content loading, while Bash output keeps its command card and access to earlier lines — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Separated provider branding from sidebar status: a blue activity ring identifies working agents, a green check identifies finished responses with unread messages, and permission/question indicators remain directly accessible — [@rle-mino](https://github.com/rle-mino).
+
+### 🐛 Fixed
+
+- [**Desktop**] Fixed mismatched provider logos, model selections, and agent modes when loading or switching providers; provider and model now update together using the resolved session, project, and global defaults — [@edjubert](https://github.com/edjubert), [@rle-mino](https://github.com/rle-mino).
+- [**provider:codex**] Fixed parent and subagent activity appearing in the wrong conversation or leaving the session in an incorrect working/completed state, including resumed activity and completion around compaction — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Preserved unsaved editor buffers across formatting and external file updates, and fixed large save/format requests being rejected by the API's default request-size limit — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed Git sub-tab keyboard sequences stopping when text was selected — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed stale allocated-port badges reappearing after a service disconnect or restart — [@rle-mino](https://github.com/rle-mino).
+- [**Desktop**] Fixed unnecessary missing-project errors after deleting a custom theme workspace — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed Git status and branch lookups failing for plain-folder projects while preserving errors for broken repositories — [@rle-mino](https://github.com/rle-mino).
+- [**Backend**] Fixed agent CLI discovery under fish by reading the exported login-shell path correctly — [@edjubert](https://github.com/edjubert).
+- [**Desktop**] Fixed remote browser clients attempting desktop-only embedded-browser operations; the Browser tab now explains its desktop requirement — [@rle-mino](https://github.com/rle-mino).
+
+### 🔒 Security
+
+- [**dependencies**] Updated vulnerable JavaScript and Rust dependency chains, including Astro, Sharp, Orval, concurrency primitives, and HTTP libraries — [@rle-mino](https://github.com/rle-mino).
+
 ## v0.11.5 - 2026-09-02
 
 Previous release: v0.11.4 - 2026-08-31
@@ -183,6 +663,12 @@ Previous release: v0.7.1 - 2026-07-15
 
 - [**Desktop**] Added leading-`!` shell commands to the prompt composer for Claude, Codex, and OpenCode sessions, with a dedicated shell mode, streamed and persisted output, worktree-aware local execution where needed, provider-native execution when supported, cancellation and restart recovery, and command results carried into subsequent conversation context.
 - [**Backend**] Added push-based agent orchestration so spawned or messaged sessions can deliver permission, plan, and question gates plus completed results directly into the parent’s active turn, with explicit queue and reject modes, interruption-safe follow-ups, and durable delivery claims and UUIDs that recover replies across interruptions and restarts without duplicating stored messages.
+- [**Desktop**] Added first-class Linux x86-64 releases as AppImage, DEB, and RPM packages, with XDG-aware data paths, executable sidecar packaging, and in-app updates for every official Linux format.
+- [**Documentation**] Added macOS and Linux download detection, distro-specific installation guidance, and copy-paste install commands across the website, repository README, and GitHub release notes.
+
+### 🔧 Changed
+
+- [**Developer experience**] Made macOS and Linux compatibility an explicit repository requirement, including platform-specific automated coverage where practical and a required disclosure of any real-platform verification still needed.
 
 ### 🐛 Fixed
 

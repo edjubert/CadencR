@@ -1,14 +1,18 @@
 import { useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { suppressAutoScrollPin } from "@/lib/agent-scroll-suppression";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
+import { useUiTranslation } from "@/lib/i18n/ui";
 
 interface CollapsibleBlockProps {
   /** Total number of items in the list */
   totalCount: number;
   /** Number of items to show when collapsed (shows last N) */
   visibleCount: number;
-  /** Unit label for the truncation indicator (e.g. "lines", "actions") */
-  unit: string;
+  /** Older items exist outside the local preview; expanding loads them. */
+  hasMore?: boolean;
+  /** Complete truncation notice, formatted with the caller's unit. */
+  formatHiddenCount: (count: number) => string;
   /** Header content (icons, labels, etc.) — placed before the toggle button */
   header: ReactNode;
   /**
@@ -53,7 +57,8 @@ interface CollapsibleBlockProps {
 export function CollapsibleBlock({
   totalCount,
   visibleCount,
-  unit,
+  hasMore = false,
+  formatHiddenCount,
   header,
   headerTrailing,
   children,
@@ -65,9 +70,10 @@ export function CollapsibleBlock({
   bodyHidden = false,
   onHeaderClick,
 }: CollapsibleBlockProps) {
+  const { t } = useUiTranslation();
   const [showAll, setShowAll] = useState(false);
-  const needsCollapse = totalCount > visibleCount;
-  const hiddenCount = totalCount - visibleCount;
+  const needsCollapse = hasMore || totalCount > visibleCount;
+  const hiddenCount = Math.max(0, totalCount - visibleCount);
 
   return (
     <div className={cn("my-1 rounded-md border overflow-hidden", className)}>
@@ -86,10 +92,19 @@ export function CollapsibleBlock({
             className={cn("shrink-0", toggleClassName)}
             onClick={(e) => {
               e.stopPropagation();
+              suppressAutoScrollPin();
               setShowAll((prev) => !prev);
             }}
           >
-            {showAll ? `Show last ${visibleCount}` : `Show all ${totalCount}`}
+            {showAll
+              ? t("conversation.stream.collapsibleBlock.showLast", "Show last {{count, number}}", {
+                  count: visibleCount,
+                })
+              : hasMore
+                ? t("conversation.stream.collapsibleBlock.loadPrevious", "Load previous lines")
+                : t("conversation.stream.collapsibleBlock.showAll", "Show all {{count, number}}", {
+                    count: totalCount,
+                  })}
           </button>
         )}
         {headerTrailing}
@@ -98,7 +113,12 @@ export function CollapsibleBlock({
         <div className={bodyClassName}>
           {!showAll && needsCollapse && (
             <div className={cn("text-xs", truncationClassName)}>
-              ... ({hiddenCount} {unit} above)
+              {hasMore
+                ? t(
+                    "conversation.stream.collapsibleBlock.earlierOutputAvailable",
+                    "... (earlier output available)",
+                  )
+                : formatHiddenCount(hiddenCount)}
             </div>
           )}
           {children({ showAll: showAll || !needsCollapse })}

@@ -1,0 +1,45 @@
+/* WebKit samples the computed background color of a fixed element at the
+ * top edge to suppress its system scroll-edge blur. This requires the PWA's
+ * default status-bar mode; black-translucent disables the color extension.
+ * Keep the element outside transformed route ancestors and above overlays.
+ * https://zenn.dev/uakihir0/articles/260920-ios27-pwa-blur
+ */
+.mobile-status-bar {
+  display: none;
+}
+
+@supports (-webkit-touch-callout: none) {
+  .is-standalone .mobile-status-bar {
+    display: block;
+    position: fixed;
+    inset: 0 0 auto;
+    z-index: 2147483647;
+    /* The native sampler reads 4px inside the edge and requires >10px.
+     * Clip the background to this empty element's text: WebKit still reads
+     * its opaque color, but it paints nothing over the title at any zoom. */
+    height: 12px;
+    background-color: var(--ambient-base, var(--background));
+    -webkit-background-clip: text;
+    background-clip: text;
+    pointer-events: none;
+  }
+}
+
+/* The drawer covers the page up to the status bar: the bar takes the
+ * sidebar's color so the two read as one surface. A textured theme's sidebar
+ * (Frost, or a user theme with a texture base) is translucent, and the
+ * sampler needs an opaque color, so it keeps the page's. */
+@supports (-webkit-touch-callout: none) {
+  :root.is-standalone:not([data-texture-base]) .mobile-status-bar[data-drawer-open] {
+    background-color: var(--sidebar);
+  }
+}
+
+/* A full-page dialog opened from the drawer (project settings) covers it: the
+ * bar goes back to the page's color. */
+@supports (-webkit-touch-callout: none) {
+  :root.is-standalone:has(.phone-page-dialog[data-state="open"])
+    .mobile-status-bar[data-drawer-open] {
+    background-color: var(--ambient-base, var(--background));
+  }
+}

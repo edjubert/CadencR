@@ -1,7 +1,12 @@
+import { UiTrans, useUiTranslation } from "@/lib/i18n/ui";
 import type { EditorView } from "@codemirror/view";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useEditorStore, isUntitledPath } from "@/stores/editor-store";
 import { useScopedGlobalShortcutById } from "@/hooks/useShortcut";
+import { useShortcutKeys } from "@/hooks/useShortcutLabel";
+import { KbdShortcut } from "@/components/KbdShortcut";
+import { useShowsKeyboardHints } from "@/hooks/useShowsKeyboardHints";
+import { isBinaryDocumentFile } from "@/lib/document-file";
 import { isExcalidrawFile, isImageFile } from "@/lib/file-language";
 import EditorSubTabs from "./EditorSubTabs";
 import { copyFilePath } from "./copyFilePath";
@@ -13,6 +18,13 @@ const ConflictResolverEditor = lazy(() => import("./ConflictResolverEditor"));
 const UntitledCodeMirrorEditor = lazy(() => import("./UntitledCodeMirrorEditor"));
 const ImageFileViewer = lazy(() => import("./ImageFileViewer"));
 const ExcalidrawEditor = lazy(() => import("./ExcalidrawEditor"));
+// Binary documents have no text to edit: the editor shows the same read-only
+// preview the Preview tab does.
+const DocumentPreview = lazy(() =>
+  import("@/components/document-preview/DocumentPreview").then((module) => ({
+    default: module.DocumentPreview,
+  })),
+);
 
 interface EditorPaneProps {
   featureId: number;
@@ -226,9 +238,7 @@ export default function EditorPane({
             projectId={projectId}
           />
         ) : (
-          <div className="flex items-center justify-center h-full px-4 text-muted-foreground text-sm text-center text-balance">
-            Open a file from the sidebar, press CMD+N for a new buffer, or use CMD+P
-          </div>
+          <EditorEmptyState />
         )}
       </div>
     </div>
@@ -266,6 +276,7 @@ function EditorPaneContent({
         <ConflictResolverEditor
           key={`conflict:${activeFilePath}`}
           filePath={activeFilePath}
+          gitFilePath={activeConflict.gitPath}
           conflictKind={activeConflict.kind}
           projectId={projectId}
           paneId={paneId}
@@ -282,6 +293,13 @@ function EditorPaneContent({
         />
       ) : isImageFile(activeFilePath) ? (
         <ImageFileViewer
+          key={activeFilePath}
+          filePath={activeFilePath}
+          projectId={projectId}
+          featureId={featureId}
+        />
+      ) : isBinaryDocumentFile(activeFilePath) ? (
+        <DocumentPreview
           key={activeFilePath}
           filePath={activeFilePath}
           projectId={projectId}
@@ -315,5 +333,34 @@ function EditorPaneContent({
         />
       )}
     </Suspense>
+  );
+}
+
+/**
+ * Empty pane hint; the keys follow the user's rebinds of the editor shortcuts.
+ * A touch pointer has no keys to press: the key clause goes.
+ */
+function EditorEmptyState() {
+  const { t } = useUiTranslation();
+  const showsKeys = useShowsKeyboardHints();
+  const newBufferKeys = useShortcutKeys("editor-new");
+  const fuzzyKeys = useShortcutKeys("editor-fuzzy");
+  return (
+    <div className="flex items-center justify-center h-full px-4 text-muted-foreground text-sm text-center text-balance">
+      <p className="leading-7">
+        {showsKeys ? (
+          <UiTrans
+            i18nKey="workspace.editor.editorPane.emptyPane"
+            defaults="Open a file from the sidebar, press <newBuffer /> for a new buffer, or use <fuzzy />"
+            components={{
+              newBuffer: <KbdShortcut keys={newBufferKeys} variant="hint" />,
+              fuzzy: <KbdShortcut keys={fuzzyKeys} variant="hint" />,
+            }}
+          />
+        ) : (
+          t("workspace.editor.editorPane.emptyPaneTouch", "Open a file from the sidebar")
+        )}
+      </p>
+    </div>
   );
 }

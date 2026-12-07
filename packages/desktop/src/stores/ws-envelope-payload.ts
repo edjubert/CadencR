@@ -1,5 +1,14 @@
+import { z } from "zod";
 import type { CommandsListPayload } from "@/lib/ws-envelope";
 import type { McpServerStatus } from "./ws-session-types";
+import type {
+  ProviderSetOkPayload,
+  SessionPromptSteeringPayload,
+  RuntimeSessionConfigChoices,
+  RuntimeSessionConfigOption,
+  RuntimeSessionConfigSelectOption,
+  SessionConfigSnapshotPayload,
+} from "@/api/generated";
 
 import {
   asRecord,
@@ -14,11 +23,13 @@ export function parseCommandsListPayload(payload: unknown): CommandsListPayload 
   if (!record) return null;
   const commands = optionalArray(record, "commands");
   const promptCommandPolicy = parsePromptCommandPolicy(record.prompt_command_policy);
+  const error = optionalString(record, "error");
+  const extras = {
+    ...(promptCommandPolicy ? { prompt_command_policy: promptCommandPolicy } : {}),
+    ...(error ? { error } : {}),
+  };
   if (!commands) {
-    return {
-      commands: [],
-      ...(promptCommandPolicy ? { prompt_command_policy: promptCommandPolicy } : {}),
-    };
+    return { commands: [], ...extras };
   }
   const parsed = commands
     .map(
@@ -51,10 +62,7 @@ export function parseCommandsListPayload(payload: unknown): CommandsListPayload 
         kind: "command" | "skill" | "cadencr";
       } => entry !== null,
     );
-  return {
-    commands: parsed,
-    ...(promptCommandPolicy ? { prompt_command_policy: promptCommandPolicy } : {}),
-  };
+  return { commands: parsed, ...extras };
 }
 
 function parsePromptCommandPolicy(
@@ -93,12 +101,112 @@ export function parseRuntimeSessionIdPayload(
   return { runtime_session_id: optionalString(record, "runtime_session_id") };
 }
 
-export function parseMcpServersPayload(payload: unknown): { mcpServers: McpServerStatus[] } | null {
+export function parseSessionConfigSnapshotPayload(
+  payload: unknown,
+): SessionConfigSnapshotPayload | null {
+  const record = asRecord(payload);
+  const config = record ? asRecord(record.config) : null;
+  const rawOptions = config ? optionalArray(config, "options") : undefined;
+  const sessionId = record ? optionalString(record, "session_id") : undefined;
+  if (!sessionId || !rawOptions) return null;
+  const options = rawOptions.map(parseSessionConfigOption);
+  if (options.some((option) => option === null)) return null;
+  return {
+    session_id: sessionId,
+    config: { options: options as RuntimeSessionConfigOption[] },
+  };
+}
+
+function parseSessionConfigOption(value: unknown): RuntimeSessionConfigOption | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const id = optionalString(record, "id");
+  const name = optionalString(record, "name");
+  const type = optionalString(record, "type");
+  if (!id || !name) return null;
+  const common = {
+    id,
+    name,
+    description: optionalString(record, "description"),
+    category: optionalString(record, "category"),
+    ...(record._meta !== undefined ? { _meta: record._meta } : {}),
+  };
+  if (type === "boolean") {
+    const currentValue = optionalBoolean(record, "current_value");
+    return currentValue == null
+      ? null
+      : { ...common, type: "boolean", current_value: currentValue };
+  }
+  if (type !== "select") return null;
+  const currentValue = optionalString(record, "current_value");
+  const choices = parseSessionConfigChoices(record.choices);
+  return currentValue == null || !choices
+    ? null
+    : { ...common, type: "select", current_value: currentValue, choices };
+}
+
+function parseSessionConfigChoices(value: unknown): RuntimeSessionConfigChoices | null {
+  const record = asRecord(value);
+  const layout = record ? optionalString(record, "layout") : undefined;
+  if (!record || !layout) return null;
+  if (layout === "ungrouped") {
+    const options = parseSessionConfigSelectOptions(record.options);
+    return options ? { layout, options } : null;
+  }
+  if (layout !== "grouped") return null;
+  const rawGroups = optionalArray(record, "groups");
+  if (!rawGroups) return null;
+  const groups = rawGroups.map((value) => {
+    const group = asRecord(value);
+    const id = group ? optionalString(group, "id") : undefined;
+    const name = group ? optionalString(group, "name") : undefined;
+    const options = group ? parseSessionConfigSelectOptions(group.options) : null;
+    return id && name && options
+      ? {
+          id,
+          name,
+          options,
+          ...(group?._meta !== undefined ? { _meta: group._meta } : {}),
+        }
+      : null;
+  });
+  if (groups.some((group) => group === null)) return null;
+  return { layout, groups: groups.filter((group) => group !== null) };
+}
+
+function parseSessionConfigSelectOptions(
+  value: unknown,
+): RuntimeSessionConfigSelectOption[] | null {
+  if (!Array.isArray(value)) return null;
+  const options = value.map((entry) => {
+    const option = asRecord(entry);
+    const name = option ? optionalString(option, "name") : undefined;
+    const optionValue = option ? optionalString(option, "value") : undefined;
+    return option && name && optionValue !== undefined
+      ? {
+          name,
+          value: optionValue,
+          description: optionalString(option, "description"),
+          ...(option?._meta !== undefined ? { _meta: option._meta } : {}),
+        }
+      : null;
+  });
+  return options.some((option) => option === null)
+    ? null
+    : options.filter((option) => option !== null);
+}
+
+export function parseMcpServersPayload(
+  payload: unknown,
+): { sessionId: string; mcpServers: McpServerStatus[]; error: string | null } | null {
   const record = asRecord(payload);
   if (!record) return null;
+  const sessionId = optionalString(record, "session_id");
   const servers = optionalArray(record, "mcp_servers");
-  if (!servers) return null;
+  if (!sessionId || !servers) return null;
   return {
+    sessionId,
+    error: optionalString(record, "error") ?? null,
     mcpServers: servers
       .map((entry): McpServerStatus | null => {
         const item = asRecord(entry);
@@ -120,17 +228,36 @@ export function parseInitializedPayload(payload: unknown): {
   thinking_effort?: string;
   fast_mode?: boolean;
   profile?: string;
+  permission_mode?: string;
   codex_permission_mode?: string;
   access_mode?: string;
   input_tokens?: number;
   output_tokens?: number;
   context_window?: number;
   supports_prompt_receipts?: boolean;
+  prompt_receipts_at_submission?: boolean;
+  runtime_overrides?: {
+    model: string | null;
+    thinking_effort: string | null;
+    fast_mode: boolean | null;
+  };
 } | null {
   const record = asRecord(payload);
   if (!record) return null;
   const explicitSessionDbId = optionalNumber(record, "session_db_id");
   const sessionId = optionalString(record, "session_id");
+  const overrides = asRecord(record.runtime_overrides);
+  const runtimeOverrides =
+    overrides &&
+    (overrides.model === null || typeof overrides.model === "string") &&
+    (overrides.thinking_effort === null || typeof overrides.thinking_effort === "string") &&
+    (overrides.fast_mode === null || typeof overrides.fast_mode === "boolean")
+      ? {
+          model: overrides.model,
+          thinking_effort: overrides.thinking_effort,
+          fast_mode: overrides.fast_mode,
+        }
+      : undefined;
   return {
     session_id: sessionId,
     sessionDbId: explicitSessionDbId ?? sessionDbIdFromSessionId(sessionId),
@@ -139,12 +266,15 @@ export function parseInitializedPayload(payload: unknown): {
     thinking_effort: optionalString(record, "thinking_effort"),
     fast_mode: optionalBoolean(record, "fast_mode"),
     profile: optionalString(record, "profile"),
+    permission_mode: optionalString(record, "permission_mode"),
     codex_permission_mode: optionalString(record, "codex_permission_mode"),
     access_mode: optionalString(record, "access_mode"),
     input_tokens: optionalNumber(record, "input_tokens"),
     output_tokens: optionalNumber(record, "output_tokens"),
     context_window: optionalNumber(record, "context_window"),
     supports_prompt_receipts: optionalBoolean(record, "supports_prompt_receipts"),
+    prompt_receipts_at_submission: optionalBoolean(record, "prompt_receipts_at_submission"),
+    runtime_overrides: runtimeOverrides,
   };
 }
 
@@ -172,20 +302,37 @@ export function parseModelPayload(payload: unknown): {
   };
 }
 
-export function parseProviderPayload(payload: unknown): {
-  provider?: string;
-  supports_prompt_receipts?: boolean;
-  codex_permission_mode?: string;
-  access_mode?: string;
-} | null {
-  const record = asRecord(payload);
-  if (!record) return null;
-  return {
-    provider: optionalString(record, "provider"),
-    supports_prompt_receipts: optionalBoolean(record, "supports_prompt_receipts"),
-    codex_permission_mode: optionalString(record, "codex_permission_mode"),
-    access_mode: optionalString(record, "access_mode"),
-  };
+const promptSteeringSchema = z.object({ session_id: z.string(), supported: z.boolean() });
+
+export function parsePromptSteeringPayload(payload: unknown): SessionPromptSteeringPayload | null {
+  const result = promptSteeringSchema.safeParse(payload);
+  return result.success ? result.data : null;
+}
+
+const providerPayloadSchema = z.object({
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  supports_prompt_receipts: z.boolean().optional(),
+  prompt_receipts_at_submission: z.boolean().optional(),
+  codex_permission_mode: z.string().optional(),
+  access_mode: z.string().optional(),
+  profile: z.string().nullable().optional(),
+  thinking_effort: z.string().nullable().optional(),
+  fast_mode: z.boolean().optional(),
+  runtime_overrides: z
+    .object({
+      model: z.string().nullable(),
+      thinking_effort: z.string().nullable(),
+      fast_mode: z.boolean().nullable(),
+    })
+    .optional(),
+}) satisfies z.ZodType<Partial<ProviderSetOkPayload>>;
+
+export function parseProviderPayload(
+  payload: unknown,
+): z.infer<typeof providerPayloadSchema> | null {
+  const result = providerPayloadSchema.safeParse(payload);
+  return result.success ? result.data : null;
 }
 
 export function parseModePayload(payload: unknown): { mode?: string } | null {
@@ -194,10 +341,25 @@ export function parseModePayload(payload: unknown): { mode?: string } | null {
   return { mode: optionalString(record, "mode") };
 }
 
-export function parseProfilePayload(payload: unknown): { profile?: string } | null {
+export function parseProfilePayload(payload: unknown): {
+  profile?: string;
+  effective?: { model: string | null; thinking_effort: string | null; fast_mode: boolean };
+} | null {
   const record = asRecord(payload);
   if (!record) return null;
-  return { profile: optionalString(record, "profile") };
+  const effective = asRecord(record.effective);
+  const parsedEffective =
+    effective &&
+    (effective.model === null || typeof effective.model === "string") &&
+    (effective.thinking_effort === null || typeof effective.thinking_effort === "string") &&
+    typeof effective.fast_mode === "boolean"
+      ? {
+          model: effective.model,
+          thinking_effort: effective.thinking_effort,
+          fast_mode: effective.fast_mode,
+        }
+      : undefined;
+  return { profile: optionalString(record, "profile"), effective: parsedEffective };
 }
 
 export function parseEffortPayload(payload: unknown): { thinking_effort?: string } | null {
@@ -225,13 +387,6 @@ export function parseFeatureUpdatedPayload(
     feature_id: optionalNumber(record, "feature_id"),
     changed,
   };
-}
-
-export function parseCompactingPayload(payload: unknown): { active: boolean } | null {
-  const record = asRecord(payload);
-  if (!record) return null;
-  const active = optionalBoolean(record, "active");
-  return active == null ? null : { active };
 }
 
 export * from "./ws-envelope-payload-session";

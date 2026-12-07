@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { startTransition, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import {
@@ -16,6 +17,7 @@ import { useFileTreeIconSet, type FileTreeIconSet } from "@/hooks/useFileTreeIco
 import { useFileTreeShadowStylesheet } from "@/components/file-tree/useFileTreeShadowStylesheet";
 import { cn } from "@/lib/utils";
 import { resetFileTreePathsPreservingState } from "./cadencrFileTreeModel";
+import { CADENCR_FILE_TREE_BASE_CSS } from "./fileTreeBaseCss";
 export {
   buildPierreInputs,
   fromPierrePath,
@@ -131,7 +133,7 @@ export function useCadencrFileTree({
   initialSelectedPaths,
   initialExpansion,
   composition,
-  density,
+  density = "compact",
   stickyFolders,
   filesOnly = false,
   sort,
@@ -172,6 +174,7 @@ export function useCadencrFileTree({
       onSelectionChange: (selectedPaths) => onSelectionChangeRef.current?.(selectedPaths),
       renderRowDecoration: (context) => renderRowDecorationRef.current?.(context) ?? null,
       icons: effectiveIconSet,
+      unsafeCSS: CADENCR_FILE_TREE_BASE_CSS,
     }),
     // We intentionally only seed once. Updates flow through model methods
     // (see effects below) so we don't tear down and re-create the model.
@@ -281,6 +284,7 @@ export function CadencrFileTree({
   className,
   ...pierreProps
 }: CadencrFileTreeProps): React.JSX.Element {
+  const { t } = useUiTranslation();
   if (isLoading) {
     return (
       <div
@@ -289,7 +293,9 @@ export function CadencrFileTree({
         aria-live="polite"
       >
         <Loader2 className="size-4 animate-spin text-muted-foreground" aria-hidden />
-        <span className="sr-only">Loading file tree…</span>
+        <span className="sr-only">
+          {t("workspace.editor.cadencrFileTree.loadingFileTree", "Loading file tree…")}
+        </span>
       </div>
     );
   }

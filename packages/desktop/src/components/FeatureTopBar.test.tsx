@@ -1,6 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen } from "@/test-utils";
+import { toast } from "sonner";
+import { act, fireEvent, render, screen } from "@/test-utils";
+import { changeUiLanguage } from "@/shared/ui-i18n";
+import { DEFAULT_SIDEBAR_CONFIG } from "@/lib/sidebar-config";
+import { useSidebarConfigStore } from "@/stores/sidebar-config-store";
+import { formatCompactCombo } from "@/lib/shortcuts/format";
+import { getRegistryShortcut } from "@/lib/shortcuts/resolve";
 import { FeatureTopBar } from "./FeatureTopBar";
+
+function hideRail(): void {
+  useSidebarConfigStore.setState({ config: { ...DEFAULT_SIDEBAR_CONFIG, rail: "none" } });
+}
 
 const platformMock = vi.hoisted(() => ({ hasMacWindowControls: false }));
 
@@ -15,9 +25,9 @@ vi.mock("@/lib/mac-window-controls", () => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children, to }: { children: unknown; to: string }) => {
+  Link: ({ children, to, ...props }: { children: unknown; to: string }) => {
     const React = require("react");
-    return React.createElement("a", { href: to }, children);
+    return React.createElement("a", { ...props, href: to }, children);
   },
 }));
 
@@ -39,6 +49,7 @@ vi.mock("@/hooks/useTheme", () => ({
 
 const mockSetFeatureSetting = vi.fn();
 const mockAutoName = vi.fn();
+let mockAutoNameError: unknown = null;
 
 let mockFeatureData: Record<string, unknown> = {
   id: 1,
@@ -48,6 +59,9 @@ let mockFeatureData: Record<string, unknown> = {
   created_at: "2024-01-01",
 };
 
+vi.mock("@/components/ToastScope", () => ({
+  scopedToastDescription: (scope: unknown, description?: unknown) => ({ scope, description }),
+}));
 vi.mock("@/api/generated", () => ({
   useGetFeature: vi.fn(() => ({ data: mockFeatureData })),
   useGetFeatureSettings: vi.fn(() => ({
@@ -55,7 +69,14 @@ vi.mock("@/api/generated", () => ({
   })),
   getGetFeatureSettingsQueryKey: vi.fn((id: number) => ["features", "settings", id]),
   useSetFeatureSetting: vi.fn(() => ({ mutate: mockSetFeatureSetting })),
-  useAutoNameFeature: vi.fn(() => ({ mutate: mockAutoName })),
+  useAutoNameFeature: vi.fn(
+    ({ mutation }: { mutation: { onError: (error: unknown) => void } }) => ({
+      mutate: (variables: { id: number }) => {
+        mockAutoName(variables);
+        if (mockAutoNameError) mutation.onError(mockAutoNameError);
+      },
+    }),
+  ),
   useGetStats: vi.fn(() => ({
     data: { commits: 3, insertions: 10, deletions: 2 },
     refetch: vi.fn(),
@@ -68,14 +89,25 @@ vi.mock("@/api/generated", () => ({
   usePush: vi.fn(() => ({ mutateAsync: vi.fn(), isPending: false })),
   useCommit: vi.fn(() => ({ mutateAsync: vi.fn(), isPending: false })),
   useGetUncommittedFiles: vi.fn(() => ({ data: [], isLoading: false, isError: false })),
+  getGetGitStatusQueryKey: (params: { feature_id: number }) => ["/api/git/status", params],
   useListBranches: vi.fn(() => ({ data: [], isLoading: false, isError: false })),
   useUpdateTargetBranch: vi.fn(() => ({ mutateAsync: vi.fn() })),
   getCompareUrl: vi.fn(),
 }));
 
-// CustomActionsBar pulls in network hooks we don't care about for these tests.
-vi.mock("./CustomActionsBar", () => ({
-  CustomActionsBar: () => {
+// The embedded (unified-grid) header reads live attention; the full store
+// graph would need the whole generated API client.
+vi.mock("@/hooks/useFeatureAttention", () => ({
+  useFeatureAttention: () => ({ state: "idle", sourceFeatureId: 0 }),
+}));
+
+vi.mock("@/stores/session-status-selectors", () => ({
+  useFeatureStatus: () => ({ status: "idle", kind: null }),
+}));
+
+// The launcher pulls in network hooks we don't care about for these tests.
+vi.mock("./custom-actions/CustomActionsLauncher", () => ({
+  CustomActionsLauncher: () => {
     const React = require("react");
     return React.createElement("div", { "data-testid": "custom-actions-bar" });
   },
@@ -101,6 +133,9 @@ vi.mock("./ModelSelector", () => ({
 }));
 
 const mockSetCollapsed = vi.fn();
+const EXPAND_TITLE = `Expand sidebar (${formatCompactCombo(
+  getRegistryShortcut("toggle-sidebar").keys,
+)})`;
 let mockSidebarCollapsed = false;
 
 vi.mock("@/components/SidebarContext", () => ({
@@ -112,8 +147,10 @@ describe("FeatureTopBar", () => {
     mockSetFeatureSetting.mockClear();
     mockSetCollapsed.mockClear();
     mockAutoName.mockClear();
+    mockAutoNameError = null;
     mockSidebarCollapsed = false;
     platformMock.hasMacWindowControls = false;
+    useSidebarConfigStore.setState({ config: DEFAULT_SIDEBAR_CONFIG });
     mockFeatureData = {
       id: 1,
       title: "My Test Feature",
@@ -126,6 +163,29 @@ describe("FeatureTopBar", () => {
   it("renders feature title", () => {
     render(<FeatureTopBar featureId={1} projectId={1} />);
     expect(screen.getByText("My Test Feature")).toBeInTheDocument();
+  });
+
+  it("carries the worktree summary inside the header and the details below it", async () => {
+    const { user } = render(
+      <FeatureTopBar
+        featureId={1}
+        projectId={1}
+        wsWorktreeStatus="ready"
+        wsWorktreeBranch="feature/my-branch"
+      />,
+    );
+    const header = screen
+      .getByRole("heading", { name: "My Test Feature" })
+      .closest("[data-feature-header]");
+    expect(header).not.toBeNull();
+    const toggle = screen.getByRole("button", { name: /worktree setup/i });
+    expect(header).toContainElement(toggle);
+    expect(screen.queryByText("Create worktree")).not.toBeInTheDocument();
+
+    await user.click(toggle);
+
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(header).not.toContainElement(screen.getByText("Create worktree"));
   });
 
   it("renders the feature label next to the title", () => {
@@ -143,7 +203,80 @@ describe("FeatureTopBar", () => {
     expect(mockAutoName).toHaveBeenCalledWith({ id: 1 });
   });
 
-  it("shows auto-rename on default session titles so users can retry after a silent failure", async () => {
+  it("explains a masked database error from the auto-rename request", async () => {
+    mockAutoNameError = {
+      isAxiosError: true,
+      response: { data: { code: "DATABASE_ERROR", error: "Internal server error" } },
+    };
+    const showError = vi.spyOn(toast, "error").mockReturnValue("test-toast");
+    try {
+      const { user } = render(<FeatureTopBar featureId={1} projectId={1} />);
+      fireEvent.contextMenu(screen.getByRole("heading", { name: "My Test Feature" }));
+      await user.click(await screen.findByText("Auto-rename"));
+
+      expect(showError).toHaveBeenCalledExactlyOnceWith(
+        "A database error prevented auto-renaming this conversation. Try again.",
+      );
+    } finally {
+      showError.mockRestore();
+    }
+  });
+
+  it.each([
+    [
+      "AUTO_NAME_TIMEOUT",
+      undefined,
+      "The auto-naming provider did not finish in time.",
+      "Le fournisseur de renommage automatique n’a pas terminé à temps. Réessayez ou choisissez un modèle de renommage plus rapide.",
+    ],
+    [
+      "RUNTIME_CLOSE_FAILED",
+      "close_failed",
+      "The auto-naming provider did not close cleanly. Try again.",
+      "Le fournisseur de renommage automatique ne s’est pas arrêté correctement. Réessayez.",
+    ],
+    [
+      "RUNTIME_CLOSE_FAILED",
+      "close_timeout",
+      "The auto-naming provider did not close in time. Try again.",
+      "Le fournisseur de renommage automatique ne s’est pas arrêté à temps. Réessayez.",
+    ],
+    [
+      "SETTINGS_INVALID",
+      "settings_prompt",
+      "The settings for the auto-naming system prompt are invalid.",
+      "Les réglages concernant l’invite système de renommage automatique sont invalides. Vérifiez-les via Modifier le JSON dans les réglages de l’espace de travail.",
+    ],
+    [
+      "SETTINGS_INVALID",
+      undefined,
+      "/tmp/settings.json: expected an object",
+      "/tmp/settings.json: expected an object",
+    ],
+  ])(
+    "presents the right French auto-rename error for %s (%s)",
+    async (code, reason, error, expected) => {
+      await changeUiLanguage("fr-FR");
+      mockAutoNameError = {
+        isAxiosError: true,
+        response: {
+          data: { code, error, details: reason ? { auto_name_reason: reason } : undefined },
+        },
+      };
+      const showError = vi.spyOn(toast, "error").mockReturnValue("test-toast");
+      try {
+        const { user } = render(<FeatureTopBar featureId={1} projectId={1} />);
+        fireEvent.contextMenu(screen.getByRole("heading", { name: "My Test Feature" }));
+        await user.click(await screen.findByText("Renommer automatiquement"));
+        expect(showError).toHaveBeenCalledExactlyOnceWith(expected);
+      } finally {
+        showError.mockRestore();
+        await act(async () => changeUiLanguage("en-US"));
+      }
+    },
+  );
+
+  it("shows auto-rename on default session titles so users can retry after a failure", async () => {
     mockFeatureData = {
       ...mockFeatureData,
       title: "Session 3",
@@ -175,6 +308,7 @@ describe("FeatureTopBar", () => {
   });
 
   it("keeps collapsed chrome mounted while toggling its accessibility state", () => {
+    platformMock.hasMacWindowControls = true;
     const { container, rerender } = render(<FeatureTopBar featureId={1} projectId={1} />);
     const chrome = container.querySelector("[data-sidebar-collapsed-chrome]");
     expect(chrome).toHaveAttribute("data-visible", "false");
@@ -190,38 +324,36 @@ describe("FeatureTopBar", () => {
     expect(chrome).not.toHaveAttribute("inert");
   });
 
-  it("shows logo and app name when sidebar is collapsed", () => {
-    mockSidebarCollapsed = true;
-    const { container } = render(<FeatureTopBar featureId={1} projectId={1} />);
-    const chrome = container.querySelector("[data-sidebar-collapsed-chrome]");
-    expect(chrome).toHaveAttribute("data-visible", "true");
-    expect(chrome).not.toHaveAttribute("inert");
-    expect(screen.getByText("Cadencr")).toBeInTheDocument();
-    expect(screen.getByAltText("Cadencr")).toBeInTheDocument();
-  });
-
-  it("shows expand button when sidebar is collapsed", () => {
+  it("leaves expand and settings to the rail when the sidebar is collapsed", () => {
     mockSidebarCollapsed = true;
     render(<FeatureTopBar featureId={1} projectId={1} />);
-    expect(screen.getByTitle("Expand sidebar (⌘B)")).toBeInTheDocument();
+    expect(screen.queryByTitle(EXPAND_TITLE)).not.toBeInTheDocument();
+    expect(screen.queryByText("Settings")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cadencr")).not.toBeInTheDocument();
   });
 
-  it("shows settings link when sidebar is collapsed", () => {
+  it("shows expand and settings when collapsed without a rail", () => {
     mockSidebarCollapsed = true;
+    hideRail();
     render(<FeatureTopBar featureId={1} projectId={1} />);
+    expect(screen.getByTitle(EXPAND_TITLE)).toBeInTheDocument();
     expect(screen.getByText("Settings")).toBeInTheDocument();
   });
 
-  it("uses compact Mac spacing when the sidebar is collapsed", () => {
-    mockSidebarCollapsed = true;
+  it("keeps the Mac header's expanded height when the sidebar collapses", () => {
     platformMock.hasMacWindowControls = true;
-    render(<FeatureTopBar featureId={1} projectId={1} />);
-
+    hideRail();
+    const { rerender } = render(<FeatureTopBar featureId={1} projectId={1} />);
     const header = screen
       .getByRole("heading", { name: "My Test Feature" })
       .closest("[data-feature-header]");
-    expect(header).toHaveClass("pt-1.5", "pb-0");
-    expect(screen.getByTitle("Expand sidebar (⌘B)")).toHaveClass("size-6");
+    const expandedClasses = header?.className;
+
+    mockSidebarCollapsed = true;
+    rerender(<FeatureTopBar featureId={1} projectId={1} />);
+
+    expect(header?.className).toBe(expandedClasses);
+    expect(screen.getByTitle(EXPAND_TITLE)).toHaveClass("size-6");
     expect(screen.getByTitle("Settings")).toHaveClass("size-6");
   });
 
@@ -241,10 +373,11 @@ describe("FeatureTopBar", () => {
 
   it("calls setCollapsed(false) when expand button is clicked", async () => {
     mockSidebarCollapsed = true;
+    hideRail();
     const { default: userEvent } = await import("@testing-library/user-event");
     const user = userEvent.setup();
     render(<FeatureTopBar featureId={1} projectId={1} />);
-    await user.click(screen.getByTitle("Expand sidebar (⌘B)"));
+    await user.click(screen.getByTitle(EXPAND_TITLE));
     expect(mockSetCollapsed).toHaveBeenCalledWith(false);
   });
 });

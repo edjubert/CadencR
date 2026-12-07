@@ -1,10 +1,6 @@
-import { forwardRef, useImperativeHandle, useMemo, useState } from "react";
-import { cn } from "@/lib/utils";
+import type { SessionConfigControls } from "./types";
+import { forwardRef, memo, useState, type ReactNode } from "react";
 import { AgentTodoList } from "../AgentTodoList";
-import { AutoScrollChip } from "./AutoScrollChip";
-import { PermissionModeChip } from "./PermissionModeChip";
-import { SessionInfoChip } from "./SessionInfoChip";
-import { WorktreeChip } from "./WorktreeChip";
 import type { WorktreeMode } from "@/lib/worktree-mode";
 import type { TodoItem } from "@/types/agent";
 import type { ThinkingEffortLevel } from "@/shared/thinking-effort";
@@ -15,13 +11,24 @@ import type {
   RuntimeProviderModeOption,
 } from "@/api/agentRuntime";
 import type { ClaudeCodeProfile } from "@/api/agentRuntime";
+import type { RuntimeSelection } from "@/shared/models";
 import { ModelMetaChip, type Model, type Provider } from "./ModelMetaChip";
+import { useInstrumentPlacement } from "../composer/InstrumentPlacement";
+import type { InstrumentSlot } from "../composer/instrument-layout";
 import { META_BAR_CHIP } from "./meta-bar-chip-styles";
-import { AccessModePopover } from "./AccessModePopover";
-import { ClaudeProfileCombobox } from "./ClaudeProfileCombobox";
-import type { ModelSelectionStatus } from "./useAgentSessionModelState";
+import {
+  MetaBarLeadingChips,
+  MetaBarTrailingGroup,
+  useMetaBarDerivedState,
+} from "./meta-bar-sections";
+import {
+  useMetaBarInput,
+  useMetaBarForwardRef,
+  useMetaBarContainerClassName,
+} from "./meta-bar-context";
 
 export interface MetaBarProps {
+  sessionConfigControls?: SessionConfigControls;
   showAutoScrollChip: boolean;
   autoScrollEnabled: boolean;
   onToggleAutoScroll: () => void;
@@ -55,7 +62,6 @@ export interface MetaBarProps {
   worktreeSelectedBranch?: string | null;
   onWorktreeBranchChange?: (next: string | null) => void;
   onProviderChange?: (providerId: string) => void;
-  currentProviderId?: string;
   /**
    * Called when the user picks a model from the inline picker. The picker
    * always knows both the provider and the model the user just chose, so we
@@ -76,17 +82,15 @@ export interface MetaBarProps {
   claudeProfiles?: ClaudeCodeProfile[];
   claudeProfilesLoading?: boolean;
   claudeProfilesError?: boolean;
-  activeClaudeProfile?: string;
   onClaudeProfileChange?: (profile: string) => void;
+  activeClaudeProfile?: string;
   showReadOnlyModel?: boolean;
-  currentModelId?: string;
-  currentModelLabel: string;
-  modelSelectionStatus?: ModelSelectionStatus;
+  /** The confirmed runtime pair, or `null` while it is unknown (loading state). */
+  currentSelection: RuntimeSelection | null;
   models: Model[];
   providers?: Provider[];
   canChangeProvider?: boolean;
   todos?: TodoItem[] | null;
-  runtimeProvider?: string;
   runtimeSessionId?: string;
   /** Feature (conversation) id — enables the Info chip's "Sync from CLI" button. */
   featureId?: number;
@@ -97,197 +101,163 @@ export interface MetaBarProps {
   onPause?: () => void;
   onModelSelected?: () => void;
   /**
-   * Vertical density. `"session"` (default) is the roomier row that hangs under
-   * the agent stream; `"standalone"` tightens it for a container that already
-   * frames the bar — a bordered card, or a schedule banner sitting right above.
+   * Layout variant. Only the vertical padding differs: `"standalone"` tightens
+   * it so the bar can sit on its own inside a bordered container.
    */
   variant?: "session" | "standalone";
   /**
-   * When `true`, the auto-scroll, todos, session-info, and worktree chips are
-   * omitted because the parent renders them in a separate `MetaBarSecondary`
-   * strip below the prompt (used when the container is too narrow to fit them
-   * inline with the model picker / mode chips).
+   * Which half of the bar to render. The session composer renders the
+   * `instruments` (autonomy, model, access, session config) inside its card
+   * and the `utilities` (auto-scroll, todos, info) on a quiet strip above it;
+   * `all` keeps the original single row.
    */
-  secondaryBelow?: boolean;
+  section?: MetaBarSection;
+  /** Jump straight to a mode (the instrument mode menu). */
+  onPermissionModeSet?: (mode: PermissionMode) => void;
+  /** Why the active mode won't hold with the current model, if it won't. */
+  modeIncompatibleReason?: string | null;
 }
+
+export type MetaBarSection = "all" | "instruments" | "utilities";
 
 export interface MetaBarHandle {
   openModelPicker: () => void;
 }
 
-function useMetaBarState(props: MetaBarProps, ref: React.ForwardedRef<MetaBarHandle>) {
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const displayProviderId = props.currentProviderId || props.runtimeProvider;
-  const isSelectionPending = (props.modelSelectionStatus ?? "ready") !== "ready";
-  useImperativeHandle(ref, () => ({ openModelPicker: () => setModelPickerOpen(true) }), []);
-  const pickerProviders = useMemo(() => {
-    if (props.providers && props.providers.length > 0) {
-      return props.providers.map((provider) => ({
-        id: provider.id,
-        label: provider.label,
-        disabled: !!provider.disabled,
-        models: provider.models,
-      }));
-    }
-    if (!displayProviderId) return [];
-    return [
-      {
-        id: displayProviderId,
-        label: displayProviderId,
-        disabled: false,
-        models: props.models,
-      },
-    ];
-  }, [displayProviderId, props.models, props.providers]);
-  return useMemo(
-    () => ({
-      displayProviderId,
-      isSelectionPending,
-      modelPickerOpen,
-      pickerProviders,
-      setModelPickerOpen,
-    }),
-    [displayProviderId, isSelectionPending, modelPickerOpen, pickerProviders],
-  );
-}
+const MetaBarImpl = forwardRef<MetaBarHandle, MetaBarProps>(function MetaBar(props, ref) {
+  const input = useMetaBarInput(props);
+  const [internalModelPickerOpen, setInternalModelPickerOpen] = useState(false);
+  const displayProviderId = input.currentSelection?.providerId;
 
-type MetaBarState = ReturnType<typeof useMetaBarState>;
+  useMetaBarForwardRef(ref, setInternalModelPickerOpen);
+  const section = props.section ?? "all";
+  const containerClassName = useMetaBarContainerClassName(props.variant ?? "session", section);
 
-export const MetaBar = forwardRef<MetaBarHandle, MetaBarProps>(function MetaBar(props, ref) {
-  const state = useMetaBarState(props, ref);
-  // No fade and no overhang of its own: the transcript dissolves at its own
-  // bottom edge (`STREAM_DISSOLVE_STYLE`), so this row always sits on plain page.
-  return (
-    <div
-      className={cn(
-        // `@container`: Fast mode drops its text label by this bar's width,
-        // not the window — the agent pane is often a narrow side column.
-        "@container flex items-center gap-1.5 px-3",
-        props.variant === "standalone" ? "py-2" : "py-3",
-      )}
-    >
-      <MetaBarPrimary props={props} state={state} />
-      <MetaBarTrailing props={props} state={state} />
-    </div>
-  );
-});
+  const {
+    pickerProviders,
+    displayMode,
+    shouldShowModel,
+    hasAccessMode,
+    hasProfileSelector,
+    hasTrailingGroup,
+  } = useMetaBarDerivedState(props, displayProviderId);
 
-function MetaBarPrimary({ props, state }: { props: MetaBarProps; state: MetaBarState }) {
-  const showModel = !!props.onModelChange || props.showReadOnlyModel;
-  return (
+  // Inside a composer card each instrument group takes its own slot in the
+  // card's instrument rows; elsewhere they share this bar.
+  const placement = useInstrumentPlacement();
+  const placed = section === "instruments" ? placement : null;
+  const place = (slot: InstrumentSlot, node: ReactNode): ReactNode =>
+    placed ? placed(slot, node) : node;
+
+  const content = (
     <>
-      {props.showAutoScrollChip && !props.secondaryBelow && (
-        <AutoScrollChip enabled={props.autoScrollEnabled} onToggle={props.onToggleAutoScroll} />
-      )}
-      {/* Hidden mid-selection, as it was inline: the provider is about to change
-          and with it which modes exist. */}
-      {!state.isSelectionPending && (
-        <PermissionModeChip
-          providerId={state.displayProviderId}
+      {place(
+        "mode",
+        <MetaBarLeadingChips
+          section={section}
+          providerId={displayProviderId}
           permissionMode={props.permissionMode}
           enabledOptInModes={props.enabledOptInModes}
           providerModes={props.providerModes}
-          onToggle={props.onPermissionModeToggle}
-        />
+          onPermissionModeSet={props.onPermissionModeSet}
+          modeIncompatibleReason={props.modeIncompatibleReason}
+          showAutoScrollChip={input.showAutoScrollChip}
+          autoScrollEnabled={input.autoScrollEnabled}
+          onToggleAutoScroll={input.onToggleAutoScroll}
+          displayMode={displayMode}
+          onPermissionModeToggle={props.onPermissionModeToggle}
+          showWorktreeChip={input.showWorktreeChip}
+          worktreeProjectId={input.worktreeProjectId}
+          worktreeDefaultBranch={input.worktreeDefaultBranch}
+          worktreeProjectPath={input.worktreeProjectPath}
+          worktreeMode={input.worktreeMode}
+          onWorktreeModeChange={input.onWorktreeModeChange}
+          worktreeSelectedBranch={input.worktreeSelectedBranch}
+          onWorktreeBranchChange={input.onWorktreeBranchChange}
+        />,
       )}
-      {props.showWorktreeChip && !props.secondaryBelow && (
-        <WorktreeChip
-          worktreeProjectId={props.worktreeProjectId}
-          worktreeDefaultBranch={props.worktreeDefaultBranch}
-          worktreeProjectPath={props.worktreeProjectPath}
-          worktreeMode={props.worktreeMode}
-          onWorktreeModeChange={props.onWorktreeModeChange}
-          worktreeSelectedBranch={props.worktreeSelectedBranch}
-          onWorktreeBranchChange={props.onWorktreeBranchChange}
-        />
+
+      {shouldShowModel &&
+        section !== "utilities" &&
+        place(
+          "model",
+          <ModelMetaChip
+            variant={section === "instruments" ? "instrument" : "chip"}
+            open={internalModelPickerOpen}
+            onOpenChange={setInternalModelPickerOpen}
+            selection={input.currentSelection}
+            pickerProviders={pickerProviders}
+            canChangeProvider={input.canChangeProvider}
+            onProviderChange={input.onProviderChange}
+            onModelChange={input.onModelChange}
+            currentThinkingEffort={input.currentThinkingEffort}
+            supportedThinkingEfforts={input.supportedThinkingEfforts}
+            onThinkingEffortChange={input.onThinkingEffortChange}
+            supportsFastMode={props.supportsFastMode ?? false}
+            fastMode={props.fastMode ?? false}
+            isFastModePending={props.isFastModePending ?? false}
+            onFastModeChange={props.onFastModeChange}
+            onModelSelected={input.onModelSelected}
+          />,
+        )}
+
+      {section !== "instruments" && input.todos && input.todos.length > 0 && (
+        <AgentTodoList todos={input.todos} chipClass={META_BAR_CHIP} />
       )}
-      {showModel && (
-        <ModelMetaChip
-          open={state.modelPickerOpen}
-          onOpenChange={state.setModelPickerOpen}
-          currentProviderId={state.displayProviderId}
-          currentModelId={props.currentModelId}
-          currentModelLabel={props.currentModelLabel}
-          modelSelectionStatus={props.modelSelectionStatus}
-          pickerProviders={state.pickerProviders}
-          canChangeProvider={props.canChangeProvider ?? false}
-          onProviderChange={props.onProviderChange}
-          onModelChange={props.onModelChange}
-          currentThinkingEffort={props.currentThinkingEffort}
-          supportedThinkingEfforts={props.supportedThinkingEfforts ?? []}
-          onThinkingEffortChange={props.onThinkingEffortChange}
-          supportsFastMode={props.supportsFastMode ?? false}
-          fastMode={props.fastMode ?? false}
-          isFastModePending={props.isFastModePending ?? false}
-          onFastModeChange={props.onFastModeChange}
-          onModelSelected={props.onModelSelected}
-        />
-      )}
-      {!props.secondaryBelow && props.todos && props.todos.length > 0 && (
-        <AgentTodoList todos={props.todos} chipClass={META_BAR_CHIP} />
-      )}
+
+      {hasTrailingGroup &&
+        place(
+          "access",
+          trailingGroup(props, input, {
+            section,
+            hasProfileSelector,
+            hasAccessMode,
+            displayProviderId,
+          }),
+        )}
     </>
   );
-}
+  return placed ? content : <div className={containerClassName}>{content}</div>;
+});
 
-function MetaBarTrailing({ props, state }: { props: MetaBarProps; state: MetaBarState }) {
-  const hasProfile =
-    !state.isSelectionPending &&
-    props.showClaudeProfileSelector &&
-    !!props.claudeProfile &&
-    !!props.onClaudeProfileChange;
-  const hasAccess =
-    !state.isSelectionPending &&
-    !!props.accessMode &&
-    !!props.onAccessModeChange &&
-    (props.providerAccessModes?.length ?? 0) > 0;
-  const hasSession = !props.secondaryBelow && !!props.runtimeSessionId && !!props.onPause;
-  if (!hasProfile && !hasAccess && !hasSession) return null;
+/** Memoized: it sits beside the agent stream, whose every delta re-renders its parents. */
+export const MetaBar = memo(MetaBarImpl);
+
+/** The access / session-config group (and, outside the composer, the info chip). */
+function trailingGroup(
+  props: MetaBarProps,
+  input: ReturnType<typeof useMetaBarInput>,
+  state: {
+    section: MetaBarSection;
+    hasProfileSelector: boolean;
+    hasAccessMode: boolean;
+    displayProviderId: string | undefined;
+  },
+): ReactNode {
   return (
-    <div className="ml-auto flex items-center gap-1.5">
-      {hasProfile && props.claudeProfile && props.onClaudeProfileChange && (
-        <ClaudeProfileCombobox
-          value={props.claudeProfile}
-          profiles={props.claudeProfiles ?? []}
-          isLoading={props.claudeProfilesLoading ?? false}
-          isError={props.claudeProfilesError ?? false}
-          activeProfile={props.activeClaudeProfile}
-          onChange={props.onClaudeProfileChange}
-          variant="compact"
-          label="Profile"
-        />
-      )}
-      {hasAccess &&
-        props.accessMode &&
-        props.onAccessModeChange &&
-        (props.providerAccessModes?.length ?? 0) > 0 && (
-          <AccessModePopover
-            mode={props.accessMode}
-            selectedMode={props.accessModeDefault}
-            isPending={props.isAccessModePending ?? false}
-            onChange={props.onAccessModeChange}
-            providerId={state.displayProviderId}
-            options={props.providerAccessModes ?? []}
-          />
-        )}
-      {hasSession && props.runtimeSessionId && props.onPause && (
-        <SessionInfoChip
-          runtimeProvider={props.runtimeProvider}
-          runtimeSessionId={props.runtimeSessionId}
-          featureId={props.featureId}
-          wsSessionId={props.wsSessionId}
-          projectPath={props.projectPath}
-          isRunning={props.isRunning ?? false}
-          onPause={props.onPause}
-          chipClass={META_BAR_CHIP}
-          claudeProfile={props.claudeProfile}
-          claudeProfiles={props.claudeProfiles ?? []}
-          claudeProfilesLoading={props.claudeProfilesLoading ?? false}
-          claudeProfilesError={props.claudeProfilesError ?? false}
-          activeClaudeProfile={props.activeClaudeProfile}
-          onClaudeProfileChange={props.onClaudeProfileChange}
-        />
-      )}
-    </div>
+    <MetaBarTrailingGroup
+      section={state.section}
+      sessionConfigControls={props.sessionConfigControls}
+      hasProfileSelector={state.hasProfileSelector}
+      hasAccessMode={state.hasAccessMode}
+      claudeProfile={input.claudeProfile}
+      claudeProfiles={input.claudeProfiles}
+      claudeProfilesLoading={input.claudeProfilesLoading}
+      claudeProfilesError={input.claudeProfilesError}
+      onClaudeProfileChange={input.onClaudeProfileChange}
+      activeClaudeProfile={props.activeClaudeProfile}
+      accessMode={props.accessMode}
+      accessModeDefault={input.accessModeDefault}
+      isAccessModePending={input.isAccessModePending}
+      onAccessModeChange={input.onAccessModeChange}
+      displayProviderId={state.displayProviderId}
+      providerAccessModes={input.providerAccessModes}
+      runtimeSessionId={input.runtimeSessionId}
+      featureId={input.featureId}
+      wsSessionId={input.wsSessionId}
+      projectPath={input.projectPath}
+      isRunning={input.isRunning}
+      onPause={input.onPause}
+    />
   );
 }

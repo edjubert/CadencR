@@ -1,211 +1,295 @@
-import { randomUUID } from "node:crypto";
-import { BrowserWindow, WebContentsView } from "electron";
-import { normalizeBrowserOpenUrl } from "./browser-policy";
-import type { BrowserDomOutline, BrowserDomSnapshot, BrowserEvalResult } from "./browser-dom";
-import {
-  clearCommentBadges,
-  removeCommentBadge,
-  selectElementContext,
-} from "./browser-comment-context";
+import { BrowserWindow } from "electron";
+import { isHttpBrowserUrl } from "../../src/shared/browser-url";
+import { BrowserAgentAccessController } from "./browser-agent-access-controller";
+import { BrowserAutomationAuthority } from "./browser-automation-authority";
+import { toggleTabDevTools } from "./browser-devtools";
+import type { BrowserDownloadManager } from "./browser-download-manager";
 import { BrowserFocusGuard } from "./browser-focus-guard";
+import { BrowserInspectionController } from "./browser-inspection-controller";
+import { BrowserLibraryController } from "./browser-library-controller";
+import { BrowserLibraryStore } from "./browser-library-store";
+import { isIgnoredLoadUrlRejection } from "./browser-load-errors";
+import { prepareBrowserShutdown } from "./browser-manager-downloads";
+import { rendererBoundsToWindow } from "./browser-manager-layout";
+import type { BrowserManagerState } from "./browser-manager-state";
+import { profileFromSelection } from "./browser-manager-utils";
 import {
-  clickPage,
-  clickTargetPage,
-  evaluatePage,
-  fillPage,
-  hoverPage,
-  keypressPage,
-  screenshotPage,
-  screenshotTargetPage,
-  snapshotPage,
-  typeTextPage,
-  waitForPage,
-} from "./browser-page-actions";
-import {
-  waitForLoad,
-  type BrowserTarget,
-  type BrowserWaitResult,
-  type ResolvedTarget,
-} from "./browser-interactions";
-import { BrowserNetworkCollector } from "./browser-network-collector";
-import { BrowserOriginStore } from "./browser-origin-store";
-import { installTabEvents, type ManagedTab } from "./browser-tab-events";
+  createBrowserManagerControllers,
+  ensureBrowserAgentAccess,
+} from "./browser-manager-wiring";
+import type { BrowserOpenController, EnsureAgentAccessOptions } from "./browser-open-controller";
+import { BrowserPageController } from "./browser-page-controller";
+import { normalizeBrowserOpenUrl } from "./browser-policy";
+import type { BrowserPopupController } from "./browser-popup-controller";
+import type { BrowserResponsiveController } from "./browser-responsive-controller";
+import { browserErrorMessage, browserScopeIssue } from "./browser-scope-failure";
 import { BrowserScopeState } from "./browser-scope-state";
-import { contentOffset, scaleBounds, windowRelativeBounds } from "./browser-manager-layout";
-import { BrowserViewLayout } from "./browser-view-layout";
-import {
-  metadataFor,
-  originOf,
-  profileFromSelection,
-  pushBounded,
-  reclaimFocusForShortcut,
-  secureWebPreferences,
-  zoomWebContents,
-} from "./browser-manager-utils";
-import { createBrowserProfile } from "./browser-profiles";
-import { sendToWindow } from "./safe-send";
-import {
-  MAX_NETWORK_PER_TAB,
-  countTabsByScope,
-  tabCountRecordsEqual,
-} from "./browser-manager-tabs";
+import { BrowserSiteApi } from "./browser-site-api";
+import { BrowserSiteController } from "./browser-site-controller";
+import type { BrowserTabCreationController } from "./browser-tab-creation-controller";
+import { unknownBrowserTab } from "./browser-tab-errors";
+import type { ManagedTab } from "./browser-tab-events";
+import { BrowserTabLifecycle } from "./browser-tab-lifecycle";
+import type { BrowserTabOrganizationController } from "./browser-tab-organization-controller";
+import { BrowserTabSessionStore } from "./browser-tab-session-store";
+import type { BrowserTabWorkspaceController } from "./browser-tab-workspace-controller";
 import type {
+  BrowserAutomationState,
   BrowserBounds,
-  BrowserElementContext,
   BrowserOpenUrlOptions,
-  BrowserShortcut,
+  BrowserResponsiveRequest,
   BrowserStateSnapshot,
+  BrowserTabError,
   BrowserTabMetadata,
 } from "./browser-types";
+import { BrowserViewLayout } from "./browser-view-layout";
+import { sendToWindow } from "./safe-send";
 
 export class BrowserManager {
   private readonly tabs = new Map<string, ManagedTab>();
-  private lastTabCountsByScope: Record<number, number> = {};
   private readonly scopes = new BrowserScopeState();
-  private lastError: string | null = null;
   readonly focusGuard = new BrowserFocusGuard(() => this.getMainWindow());
-  private readonly layout = new BrowserViewLayout(() => this.getMainWindow());
-  private readonly origins = new BrowserOriginStore();
-  private readonly network = new BrowserNetworkCollector((webContentsId, entry) => {
-    const tab = [...this.tabs.values()].find((t) => t.view.webContents.id === webContentsId);
-    if (!tab) return;
-    pushBounded(tab.networkEntries, { ...entry, tabId: tab.metadata.id }, MAX_NETWORK_PER_TAB);
-    this.emitState(tab.metadata.scopeId);
+  private readonly layout = new BrowserViewLayout(
+    () => this.getMainWindow(),
+    (tab, scale) => this.responsive.syncScale(tab, scale),
+  );
+  private readonly tabLifecycle = new BrowserTabLifecycle(this.tabs, this.layout);
+  readonly downloads: BrowserDownloadManager;
+  private readonly workspace: BrowserTabWorkspaceController;
+  private readonly organization: BrowserTabOrganizationController;
+  private readonly creator: BrowserTabCreationController;
+  readonly popup: BrowserPopupController;
+  private readonly opener: BrowserOpenController;
+  private readonly stateAuthority: BrowserManagerState;
+  private readonly responsive: BrowserResponsiveController;
+  readonly library = new BrowserLibraryController(
+    new BrowserLibraryStore(undefined, undefined, (change) =>
+      sendToWindow(this.getMainWindow(), "browser:library-changed", change),
+    ),
+    (tabId) => this.requireTab(tabId),
+    (message, scopeId) => console.warn("[browser] library error", { scopeId, message }),
+  );
+  private readonly siteController = new BrowserSiteController({
+    send: (channel, payload) => sendToWindow(this.getMainWindow(), channel, payload),
+    reportError: (message, tab) => this.reportTabError(tab, message),
+  });
+  readonly site = new BrowserSiteApi(
+    this.siteController,
+    (tabId) => this.requireTab(tabId),
+    (scopeId) => this.stateAuthority.emit(scopeId),
+    (tabId, shared) => this.agentAccess.syncExternalAccessChange(tabId, shared),
+  );
+  readonly agentAccess = new BrowserAgentAccessController({
+    send: (channel, payload) => sendToWindow(this.getMainWindow(), channel, payload),
+    activateTab: (tabId) => this.activateTab(tabId),
+    emitState: (scopeId) => this.stateAuthority.emit(scopeId),
+    suspendFocusGuard: (action) => this.focusGuard.suspend(action),
+  });
+  readonly automation = new BrowserAutomationAuthority(
+    this.tabs,
+    (scopeId) => this.automationState(scopeId),
+    (scopeId) => this.state(scopeId),
+  );
+  readonly inspection = new BrowserInspectionController(
+    (tabId) => this.requireTab(tabId),
+    (tab) => this.responsive.inputScaleGuard(tab),
+  );
+  readonly page = new BrowserPageController({
+    tabs: this.tabs,
+    requireTab: (tabId) => this.requireTab(tabId),
+    emitState: (scopeId) => this.stateAuthority.emit(scopeId),
+    emitFindResult: (result) => sendToWindow(this.getMainWindow(), "browser:find-result", result),
+    syncResponsive: (tab) => this.responsive.syncZoom(tab),
+    clearTabError: (tab) => {
+      if (this.setTabError(tab, null)) this.stateAuthority.emit(tab.metadata.scopeId);
+    },
+    retryFailedLoad: (tab) => this.retryFailedLoad(tab),
   });
 
-  constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
+  private readonly getMainWindow: () => BrowserWindow | null;
+  constructor(
+    getMainWindow: () => BrowserWindow | null,
+    sessionStore = new BrowserTabSessionStore(),
+  ) {
+    this.getMainWindow = getMainWindow;
+    const wired = createBrowserManagerControllers({
+      tabs: this.tabs,
+      scopes: this.scopes,
+      layout: this.layout,
+      lifecycle: this.tabLifecycle,
+      focusGuard: this.focusGuard,
+      site: this.siteController,
+      library: this.library,
+      page: this.page,
+      agentAccess: this.agentAccess,
+      automation: this.automation,
+      inspection: this.inspection,
+      sessionStore,
+      getWindow: () => this.getMainWindow(),
+      setTabError: (tab, error) => this.setTabError(tab, error),
+      reportTabError: (tab, error) => this.reportTabError(tab, error),
+      reportError: (error, scopeId) => this.reportError(error, scopeId),
+      activateLive: (tabId) => this.activateLiveTab(tabId),
+      activateTab: (tabId) => this.activateTab(tabId),
+      navigate: (tabId, url) => this.navigate(tabId, url),
+      toggleDevTools: (tabId) => this.toggleDevTools(tabId),
+      applyLayout: () => this.applyLayout(),
+      persistScope: (scopeId) => this.persistScope(scopeId),
+      state: (scopeId) => this.state(scopeId),
+      requireTab: (tabId) => this.requireTab(tabId),
+      ensureAgentAccess: (tabId, scopeId, options) =>
+        this.ensureAgentAccess(tabId, scopeId, options),
+    });
+    this.workspace = wired.workspace;
+    this.stateAuthority = wired.stateAuthority;
+    this.responsive = wired.responsive;
+    this.downloads = wired.downloads;
+    this.popup = wired.popup;
+    this.creator = wired.creator;
+    this.organization = wired.organization;
+    this.opener = wired.opener;
+  }
 
   createTab(
     rawUrl?: string,
     profileId = "fresh",
     scopeId: number | null = null,
   ): BrowserTabMetadata {
-    const id = randomUUID();
     const profile = profileFromSelection(profileId);
-    const view = new WebContentsView({
-      webPreferences: secureWebPreferences(profile),
-    });
-    const tab: ManagedTab = {
-      metadata: metadataFor(id, profileId, scopeId),
-      view,
-      devtoolsView: null,
-      consoleEntries: [],
-      networkEntries: [],
-      externalAutomationOrigin: null,
-    };
-    this.tabs.set(id, tab);
-    this.emitTabCountsIfChanged();
-    installTabEvents(tab, {
-      emitState: () => this.emitState(scopeId),
-      setLastError: (message) => {
-        this.lastError = message;
-      },
-      openChildTab: (url, childProfileId) => this.openChildTab(url, childProfileId, scopeId),
-      recordOrigin: (url) => this.origins.record(url),
-      emitShortcut: (shortcut) => this.emitShortcut(shortcut),
-      emitCommentBadgeClick: (id, anchorId, box) =>
-        sendToWindow(this.getMainWindow(), "browser:comment-badge-click", {
-          tabId: id,
-          anchorId,
-          box,
-        }),
-    });
-    this.network.ensure(view.webContents.session);
-    this.focusGuard.watch(view.webContents);
-    this.activateTab(id);
-    if (rawUrl) this.navigate(id, rawUrl);
-    this.emitState(scopeId);
-    return tab.metadata;
+    return this.creator.create(rawUrl, profileId, profile, scopeId);
   }
-
-  listTabs(scopeId?: number | null): BrowserTabMetadata[] {
-    return this.state(scopeId).tabs;
+  readonly tabCountsByScope = (): Record<number, number> => this.workspace.countByScope(this.tabs);
+  async ensureScopeRestored(scopeId: number): Promise<void> {
+    await this.workspace.ensureRestored(scopeId, this.scopes.activeTabId(scopeId));
   }
-
-  tabCountsByScope(): Record<number, number> {
-    return countTabsByScope(this.tabs.values());
+  async restoreScope(scopeId: number): Promise<BrowserStateSnapshot> {
+    const activeId = await this.workspace.ensureRestored(scopeId, this.scopes.activeTabId(scopeId));
+    if (
+      activeId &&
+      this.scopes.activeTabId(scopeId) === null &&
+      (this.tabs.has(activeId) || this.workspace.dormantTab(activeId))
+    ) {
+      await this.activateTab(activeId);
+    }
+    return this.state(scopeId);
   }
-
+  async restoreScopeMetadata(scopeId: number): Promise<BrowserStateSnapshot> {
+    await this.ensureScopeRestored(scopeId);
+    return this.state(scopeId);
+  }
   navigate(tabId: string, rawUrl: string): BrowserTabMetadata {
     const tab = this.requireTab(tabId);
     const url = normalizeBrowserOpenUrl(rawUrl);
-    this.lastError = null;
-    this.emitState(tab.metadata.scopeId);
-    void tab.view.webContents.loadURL(url).catch((error: unknown) => {
-      this.lastError = error instanceof Error ? error.message : String(error);
-      this.emitState(tab.metadata.scopeId);
+    tab.metadata = { ...tab.metadata, url };
+    if (this.scopes.errors.clearForNavigation(tab.metadata.scopeId, tabId)) this.applyLayout();
+    this.page.invalidateFind(tab);
+    this.stateAuthority.emit(tab.metadata.scopeId);
+    if (tab.profile.mode === "persistent" && tab.automationAccess !== "agent") {
+      this.persistScope(tab.metadata.scopeId);
+    }
+    void tab.webContents.loadURL(url).catch((error: unknown) => {
+      if (!isIgnoredLoadUrlRejection(error)) this.reportTabError(tab, error);
     });
     return tab.metadata;
   }
-
-  activateTab(tabId: string): BrowserTabMetadata {
+  navigateFromChrome(tabId: string, rawUrl: string): BrowserTabMetadata {
+    const tab = this.requireTab(tabId);
+    const normalizedUrl = normalizeBrowserOpenUrl(rawUrl);
+    this.creator.promoteTemporaryForChrome(tab);
+    return this.navigate(tabId, normalizedUrl);
+  }
+  async activateTab(tabId: string): Promise<BrowserTabMetadata> {
+    const dormant = this.workspace.dormantTab(tabId);
+    if (dormant) {
+      const metadata = dormant.metadata;
+      try {
+        return this.creator.create(
+          metadata.url,
+          metadata.sessionProfileId,
+          profileFromSelection(metadata.sessionProfileId),
+          metadata.scopeId,
+          "user",
+          metadata,
+          true,
+        );
+      } catch (error) {
+        this.reportError(error, metadata.scopeId);
+        throw error;
+      }
+    }
+    return this.activateLiveTab(tabId);
+  }
+  private activateLiveTab(tabId: string): BrowserTabMetadata {
     const tab = this.requireTab(tabId);
     this.scopes.activate(tab.metadata.scopeId, tabId);
     this.scopes.refreshActiveFlags(this.tabs);
     this.applyLayout();
-    this.emitState(tab.metadata.scopeId);
+    this.stateAuthority.emit(tab.metadata.scopeId);
+    if (this.workspace.noteActivation(tabId, this.tabs)) this.persistScope(tab.metadata.scopeId);
     return tab.metadata;
   }
-
-  /**
-   * Hide (or restore) every native view. Called when a renderer overlay opens
-   * so React dialogs/popovers aren't painted under the always-on-top guest
-   * page. Idempotent.
-   */
   setSuppressed(value: boolean): void {
     if (this.layout.setSuppressed(value)) this.applyLayout();
   }
-
   private applyLayout(): void {
-    this.layout.apply(this.tabs, this.scopes.active, this.scopes.bounds);
+    this.layout.apply(
+      this.tabs,
+      this.scopes.active,
+      this.scopes.bounds,
+      this.scopes.rendererZoom,
+      (tabId) => this.scopes.errors.hasViewportPageError(tabId),
+    );
   }
 
-  /** Detach and destroy a tab's native views, then drop it from the map. The
-   *  caller handles scope promotion and emitting counts/layout/state. */
-  private destroyTab(tab: ManagedTab): void {
-    this.layout.detach(tab.view);
-    if (tab.devtoolsView) this.layout.detach(tab.devtoolsView);
-    tab.view.webContents.close();
-    this.tabs.delete(tab.metadata.id);
+  readonly closeTab = (tabId: string): Promise<BrowserStateSnapshot> => {
+    this.agentAccess.cancelTab(
+      tabId,
+      "The browser tab was closed before agent access was approved.",
+    );
+    return this.organization.close(tabId);
+  };
+  async closeTabsForScope(scopeId: number): Promise<BrowserStateSnapshot> {
+    this.agentAccess.cancelScope(
+      scopeId,
+      "The browser tab was closed before agent access was approved.",
+    );
+    this.scopes.errors.clearScope(scopeId);
+    return this.downloads.closeScope(scopeId, () => this.organization.closeScope(scopeId));
+  }
+  readonly duplicateTab = (tabId: string): BrowserTabMetadata => this.organization.duplicate(tabId);
+  readonly setTabPinned = (tabId: string, pinned: boolean): BrowserStateSnapshot =>
+    this.organization.setPinned(tabId, pinned);
+  readonly reorderTab = (tabId: string, targetIndex: number): BrowserStateSnapshot =>
+    this.organization.reorder(tabId, targetIndex);
+  async closeOtherTabs(tabId: string): Promise<BrowserStateSnapshot> {
+    return this.organization.closeOthers(tabId);
+  }
+  readonly reopenLastClosedTab = (scopeId: number): BrowserTabMetadata | null =>
+    this.organization.reopen(scopeId);
+  readonly flushTabSessions = (): Promise<void> => this.workspace.flush();
+
+  async prepareForWindowClose(): Promise<void> {
+    this.agentAccess.cancelAll();
+    await this.workspace.prepareForWindowClose(this.tabs, this.scopes.active);
+    this.layout.detachAll();
+    this.scopes.clearBounds();
+  }
+  async prepareForShutdown(): Promise<void> {
+    this.agentAccess.cancelAll();
+    await prepareBrowserShutdown(this.downloads, () => this.saveWorkspaceForQuit());
   }
 
-  closeTab(tabId: string): BrowserStateSnapshot {
-    const tab = this.requireTab(tabId);
-    const scope = tab.metadata.scopeId;
-    this.destroyTab(tab);
-    this.emitTabCountsIfChanged();
-    // Closing a scope's active tab promotes the next tab *in the same scope*,
-    // so closing a tab never reveals another feature's tab.
-    const next = this.scopes.forget(scope, tabId, this.tabs);
-    if (next) {
-      this.activateTab(next);
-      return this.state(scope);
-    }
-    this.scopes.refreshActiveFlags(this.tabs);
-    this.applyLayout();
-    this.emitState(scope);
-    return this.state(scope);
+  saveWorkspaceForQuit(): Promise<void> {
+    return this.workspace.prepareForShutdown(this.tabs, this.scopes.active);
   }
 
-  /**
-   * Close every tab belonging to a feature scope in one pass. Used by the
-   * sidebar "Close terminals & browsers" action so the user can tear down a
-   * feature's browsers without entering it. Destroys all of the scope's tabs
-   * first, then emits counts/layout/state once — going through `closeTab`
-   * per tab would promote (and re-render) intermediate tabs we're about to
-   * destroy anyway. Returns the (now empty) snapshot for that scope.
-   */
-  closeTabsForScope(scopeId: number): BrowserStateSnapshot {
-    const tabs = [...this.tabs.values()].filter((tab) => tab.metadata.scopeId === scopeId);
-    for (const tab of tabs) {
-      this.destroyTab(tab);
-      this.scopes.forget(scopeId, tab.metadata.id, this.tabs);
-    }
-    this.emitTabCountsIfChanged();
-    this.scopes.refreshActiveFlags(this.tabs);
-    this.applyLayout();
-    this.emitState(scopeId);
-    return this.state(scopeId);
+  resumeAfterShutdownAbort(): void {
+    this.workspace.resumeAfterShutdownAbort();
+  }
+
+  async finishVoluntaryQuit(): Promise<void> {
+    this.agentAccess.cancelAll();
+    await prepareBrowserShutdown(this.downloads, () => Promise.resolve());
   }
 
   setBounds(
@@ -213,188 +297,123 @@ export class BrowserManager {
     scopeId: number | null = null,
     zoomFactor?: number,
   ): BrowserStateSnapshot {
-    const win = this.getMainWindow();
-    // Prefer the renderer-supplied zoom factor: it was read in the same process
-    // and instant as the getBoundingClientRect measurement, so bounds and factor
-    // always agree. Reading our own getZoomFactor() races with zoom propagation
-    // and mis-places the view toward the origin until the next zoom change.
-    const factor = zoomFactor ?? win?.webContents.getZoomFactor() ?? 1;
-    this.scopes.setBounds(
-      scopeId,
-      windowRelativeBounds(scaleBounds(bounds, factor), contentOffset(win)),
-    );
+    const placed = rendererBoundsToWindow(this.getMainWindow(), bounds, zoomFactor);
+    this.scopes.setBounds(scopeId, placed.bounds, placed.factor);
     this.applyLayout();
     return this.state(scopeId);
   }
 
-  goBack(tabId: string): void {
-    const contents = this.requireTab(tabId).view.webContents;
-    if (contents.canGoBack()) contents.goBack();
-  }
-
-  goForward(tabId: string): void {
-    const contents = this.requireTab(tabId).view.webContents;
-    if (contents.canGoForward()) contents.goForward();
-  }
-
-  reload(tabId: string): void {
-    this.requireTab(tabId).view.webContents.reload();
-  }
-
-  stop(tabId: string): void {
-    this.requireTab(tabId).view.webContents.stop();
-  }
-
-  zoomIn(tabId: string): void {
-    zoomWebContents(this.requireTab(tabId).view.webContents, "in");
-  }
-
-  zoomOut(tabId: string): void {
-    zoomWebContents(this.requireTab(tabId).view.webContents, "out");
-  }
+  readonly setResponsive = (
+    tabId: string,
+    request: BrowserResponsiveRequest,
+  ): Promise<BrowserTabMetadata> => this.responsive.set(this.requireTab(tabId), request);
 
   toggleDevTools(tabId: string): BrowserTabMetadata {
     const tab = this.requireTab(tabId);
-    if (!tab.devtoolsView) {
-      tab.devtoolsView = new WebContentsView({
-        webPreferences: secureWebPreferences(createBrowserProfile("fresh")),
-      });
-      tab.view.webContents.setDevToolsWebContents(tab.devtoolsView.webContents);
-    }
-    const open = !tab.metadata.devToolsOpen;
-    tab.metadata = { ...tab.metadata, devToolsOpen: open };
-    this.applyLayout();
-    if (open) tab.view.webContents.openDevTools({ mode: "detach" });
-    else tab.view.webContents.closeDevTools();
-    this.emitState(tab.metadata.scopeId);
-    return tab.metadata;
+    return toggleTabDevTools(
+      tab,
+      () => this.applyLayout(),
+      () => this.stateAuthority.emit(tab.metadata.scopeId),
+      () => this.responsive.devToolsLoaded(tab),
+    );
   }
 
-  async openUrl(url: string, options: BrowserOpenUrlOptions = {}): Promise<BrowserTabMetadata> {
-    const scopeId = options.scopeId ?? null;
-    const targetTabId =
-      options.tabId ?? (options.newTab === true ? null : this.scopes.activeTabId(scopeId));
-    const meta = targetTabId
-      ? this.navigate(targetTabId, url)
-      : this.createTab(url, "fresh", scopeId);
-    await waitForLoad(this.requireTab(meta.id).view.webContents);
-    return this.requireTab(meta.id).metadata;
-  }
-
-  // Permission-gated external opener (browser_open_external_url). Opens any web
-  // URL and unlocks automation for the resulting origin only; if the tab later
-  // navigates to a different origin it re-locks (see assertMutatingAllowed).
-  async openExternalUrl(
+  openUrl(
     url: string,
     options: BrowserOpenUrlOptions = {},
+    signal?: AbortSignal,
   ): Promise<BrowserTabMetadata> {
-    const meta = await this.openUrl(url, options);
-    const tab = this.requireTab(meta.id);
-    tab.externalAutomationOrigin = originOf(tab.view.webContents.getURL());
-    return tab.metadata;
+    return this.opener.open(url, options, signal);
+  }
+  openExternalUrl(
+    url: string,
+    options: BrowserOpenUrlOptions = {},
+    signal?: AbortSignal,
+  ): Promise<BrowserTabMetadata> {
+    return this.opener.openExternal(url, options, signal);
   }
 
-  async snapshot(
+  readonly state = (scopeId?: number | null): BrowserStateSnapshot =>
+    this.stateAuthority.snapshot(scopeId);
+  readonly automationState = (scopeId?: number | null): BrowserAutomationState =>
+    this.stateAuthority.automationSnapshot(scopeId);
+
+  private persistScope(scopeId: number | null): void {
+    if (scopeId === null) return;
+    this.workspace.schedulePersistence(scopeId, this.tabs, this.scopes.activeTabId(scopeId));
+  }
+
+  activeScopeTabId(scopeId?: number | null): string | null {
+    return this.scopes.activeTabId(scopeId);
+  }
+
+  ensureAgentAccess(
     tabId: string,
-    selector?: string,
-    maxLength?: number,
-    format?: string,
-  ): Promise<BrowserDomSnapshot | BrowserDomOutline> {
-    return snapshotPage(this.requireTab(tabId), selector, maxLength, format);
+    scopeId: number | null,
+    options: EnsureAgentAccessOptions = {},
+  ): Promise<void> {
+    return ensureBrowserAgentAccess(
+      {
+        tabs: this.tabs,
+        workspace: this.workspace,
+        automation: this.automation,
+        agentAccess: this.agentAccess,
+        inspection: this.inspection,
+        activateTab: (id) => this.activateTab(id),
+        emitState: (scope) => this.stateAuthority.emit(scope),
+      },
+      tabId,
+      scopeId,
+      options,
+    );
   }
 
-  async screenshot(tabId: string, clip?: BrowserBounds): Promise<string> {
-    return screenshotPage(this.requireTab(tabId), clip);
+  clearError(scopeId: number | null, tabId?: string | null): void {
+    if (!this.scopes.errors.dismiss(scopeId, tabId)) return;
+    if (tabId != null) this.applyLayout();
+    this.stateAuthority.emit(scopeId);
   }
 
-  async screenshotTarget(tabId: string, target: BrowserTarget): Promise<string> {
-    return screenshotTargetPage(this.requireTab(tabId), target);
-  }
-
-  async evaluate(tabId: string, script: string): Promise<BrowserEvalResult> {
-    return evaluatePage(this.requireTab(tabId), script);
-  }
-
-  async click(tabId: string, x: number, y: number): Promise<void> {
-    clickPage(this.requireTab(tabId), x, y);
-  }
-
-  async typeText(tabId: string, text: string): Promise<void> {
-    typeTextPage(this.requireTab(tabId), text);
-  }
-
-  async keypress(tabId: string, keyCode: string): Promise<void> {
-    keypressPage(this.requireTab(tabId), keyCode);
-  }
-
-  async clickTarget(tabId: string, target: BrowserTarget): Promise<ResolvedTarget> {
-    return clickTargetPage(this.requireTab(tabId), target);
-  }
-
-  async hover(tabId: string, target: BrowserTarget): Promise<ResolvedTarget> {
-    return hoverPage(this.requireTab(tabId), target);
-  }
-
-  async fill(tabId: string, target: BrowserTarget, value: string): Promise<void> {
-    return fillPage(this.requireTab(tabId), target, value);
-  }
-
-  async waitFor(
-    tabId: string,
-    opts: { selector?: string; text?: string },
-    timeoutMs?: number,
-  ): Promise<BrowserWaitResult> {
-    return waitForPage(this.requireTab(tabId), opts, timeoutMs);
-  }
-
-  selectElementContext(tabId: string, anchorId?: string): Promise<BrowserElementContext> {
-    return selectElementContext(this.requireTab(tabId), anchorId);
-  }
-
-  removeCommentBadge(tabId: string, anchorId: string): Promise<void> {
-    return removeCommentBadge(this.requireTab(tabId), anchorId);
-  }
-
-  clearCommentBadges(tabId: string): Promise<void> {
-    return clearCommentBadges(this.requireTab(tabId));
-  }
-
-  state(scopeId?: number | null): BrowserStateSnapshot {
-    return this.scopes.snapshot(scopeId, this.tabs, this.origins.list(), this.lastError);
-  }
-
-  private openChildTab(url: string, profileId: string, scopeId: number | null): void {
-    try {
-      this.createTab(url, profileId, scopeId);
-    } catch (error) {
-      this.lastError = error instanceof Error ? error.message : String(error);
-      this.emitState(scopeId);
+  private retryFailedLoad(tab: ManagedTab): boolean {
+    const error = this.scopes.errors.tabErrorFor(tab.metadata.id);
+    const retryableLoad = error?.kind === "load" || error?.kind === "security";
+    if (!error?.retryable || !retryableLoad || !error.url || !isHttpBrowserUrl(error.url)) {
+      return false;
     }
+    this.navigate(tab.metadata.id, error.url);
+    return true;
+  }
+
+  private reportError(error: unknown, scopeId: number | null): void {
+    if (this.scopes.errors.report(scopeId, browserErrorMessage(error), browserScopeIssue(error))) {
+      this.stateAuthority.emit(scopeId);
+    }
+  }
+
+  private setTabError(tab: Pick<ManagedTab, "metadata">, error: BrowserTabError | null): boolean {
+    const { id, scopeId } = tab.metadata;
+    const changed =
+      error === null
+        ? this.scopes.errors.releaseTab(id)
+        : this.tabs.has(id) && this.scopes.errors.reportTab(scopeId, id, error);
+    if (changed) this.applyLayout();
+    return changed;
+  }
+
+  private reportTabError(tab: Pick<ManagedTab, "metadata">, error: unknown): void {
+    const tabError: BrowserTabError = {
+      kind: "internal",
+      failure: { reason: "internal" },
+      title: "Browser error",
+      description: browserErrorMessage(error),
+      retryable: false,
+    };
+    if (this.setTabError(tab, tabError)) this.stateAuthority.emit(tab.metadata.scopeId);
   }
 
   private requireTab(tabId: string): ManagedTab {
     const tab = this.tabs.get(tabId);
-    if (!tab) throw new Error(`Unknown browser tab: ${tabId}`);
+    if (!tab) throw unknownBrowserTab(tabId);
     return tab;
-  }
-
-  /** Push the snapshot only to the feature scope changed by an operation. */
-  private emitState(scope: number | null): void {
-    const win = this.getMainWindow();
-    if (scope === null) return;
-    sendToWindow(win, "browser:state", this.state(scope));
-  }
-
-  private emitTabCountsIfChanged(): void {
-    const counts = this.tabCountsByScope();
-    if (tabCountRecordsEqual(this.lastTabCountsByScope, counts)) return;
-    this.lastTabCountsByScope = counts;
-    sendToWindow(this.getMainWindow(), "browser:tab-counts", counts);
-  }
-
-  private emitShortcut(shortcut: BrowserShortcut): void {
-    const win = this.getMainWindow();
-    reclaimFocusForShortcut(win, shortcut);
-    sendToWindow(win, "browser:shortcut", shortcut);
   }
 }

@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import {
   useCallback,
   useEffect,
@@ -6,7 +7,7 @@ import {
   type CSSProperties,
   type MouseEvent,
 } from "react";
-import { useSetWorkspaceSettingWithCache } from "@/hooks/useSetWorkspaceSettingWithCache";
+import { useSettingWriter } from "@/hooks/useSetting";
 import { ONBOARDING_INTRO_SHOWN_SETTING_KEY } from "@/lib/onboarding-step";
 import { EMERALD, INK, ringDots, STANDARD_CUT } from "@cadencr/brand";
 import "./WelcomeIntro.css";
@@ -34,20 +35,19 @@ const FADE_OUT_MS = 600;
 const INTRO_DOTS = ringDots();
 
 export function WelcomeIntro({ onComplete }: { onComplete: () => void }) {
+  const { t } = useUiTranslation();
   const [isFading, setIsFading] = useState(false);
-  const { setValue: setIntroShown } = useSetWorkspaceSettingWithCache(
-    ONBOARDING_INTRO_SHOWN_SETTING_KEY,
-  );
+  const { setValue: setIntroShown } = useSettingWriter(ONBOARDING_INTRO_SHOWN_SETTING_KEY);
   const dismissedRef = useRef(false);
 
   const dismiss = useCallback(() => {
     if (dismissedRef.current) return;
     dismissedRef.current = true;
 
-    // Fire and forget. A persistence failure replays the intro on next
-    // launch (harmless) — the user has already seen it; we don't want to
-    // block the fade-out on the network. The helper toasts on error.
-    void setIntroShown("true").catch(() => {});
+    // The intro is this screen's own animation, not a reflection of the
+    // setting, so it fades without waiting. A failed save (toasted by the
+    // writer) only replays the intro on next launch.
+    void setIntroShown("true");
 
     setIsFading(true);
     window.setTimeout(onComplete, FADE_OUT_MS);
@@ -109,16 +109,20 @@ export function WelcomeIntro({ onComplete }: { onComplete: () => void }) {
 
       <div className="welcome-intro__wordmark">Cadencr</div>
       <div className="welcome-intro__accent" />
-      <div className="welcome-intro__tagline">Find your rhythm with every agent.</div>
+      <div className="welcome-intro__tagline">
+        {t("onboarding.intro.tagline", "Find your rhythm with every agent.")}
+      </div>
 
       <button type="button" className="welcome-intro__cta" onClick={onCtaClick}>
-        <span className="welcome-intro__cta-label">Let&apos;s find your cadence</span>
+        <span className="welcome-intro__cta-label">
+          {t("onboarding.intro.start", "Let's find your cadence")}
+        </span>
         <span className="welcome-intro__cta-arrow" aria-hidden>
           →
         </span>
       </button>
 
-      <div className="welcome-intro__hint">or press any key</div>
+      <div className="welcome-intro__hint">{t("onboarding.intro.hint", "or press any key")}</div>
     </div>
   );
 }

@@ -1,7 +1,8 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { desktopBridge, isDesktopShell } from "@/lib/desktop-bridge";
 import { showBrowserError } from "@/components/browser/browser-errors";
 import { PROFILE_ID, type CookieMode } from "@/lib/browser-settings";
-import { activateFeatureTab } from "@/stores/feature-layout-store";
+import { revealOrActivateFeatureTab } from "@/lib/auto-layout/auto-layout-controller";
 
 /**
  * Single source of truth for where a clicked link opens. The terminal and the
@@ -105,7 +106,7 @@ async function openInDefaultBrowser(url: string): Promise<void> {
   try {
     await desktopBridge.openExternalLink(url);
   } catch (error) {
-    showBrowserError(error, "Could not open link");
+    showBrowserError(error, translateUi("shell.links.openError", "Could not open link"));
   }
 }
 
@@ -117,10 +118,14 @@ async function openInCadencrBrowser(url: string, options: OpenLinkOptions): Prom
   try {
     await desktopBridge.createBrowserTab(url, PROFILE_ID[options.cookieMode], options.scopeId);
     // Reveal the feature's Browser panel so the freshly-opened tab is visible
-    // rather than loading behind the terminal or agent chat.
-    activateFeatureTab(options.scopeId, "browser");
+    // rather than loading behind the terminal or agent chat. Auto layout splits
+    // it beside the agent; otherwise it's activated in place.
+    revealOrActivateFeatureTab(options.scopeId, "browser", "user-link");
   } catch (error) {
-    showBrowserError(error, "Could not open in Cadencr browser");
+    showBrowserError(
+      error,
+      translateUi("shell.links.openInBrowserError", "Could not open in Cadencr browser"),
+    );
   }
 }
 

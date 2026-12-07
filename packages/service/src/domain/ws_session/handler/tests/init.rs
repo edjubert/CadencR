@@ -4,6 +4,160 @@
 use super::support::*;
 
 #[tokio::test]
+async fn claude_reconnect_preserves_changed_controls_over_stale_runtime_overrides() {
+    assert_claude_controls_survive_stale_overrides(Some("low")).await;
+}
+
+#[tokio::test]
+async fn claude_reconnect_preserves_cleared_effort_over_stale_runtime_overrides() {
+    assert_claude_controls_survive_stale_overrides(None).await;
+}
+
+async fn assert_claude_controls_survive_stale_overrides(stored_effort: Option<&str>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let app_state = make_test_app_state().await;
+    sqlx::query(
+        "INSERT INTO agent_sessions
+         (feature_id, agent_type, status, runtime_provider, runtime_session_id,
+          model, profile, thinking_effort, runtime_overrides, permission_mode)
+         VALUES (1, 'session', 'paused', 'claude_code',
+          '11111111-1111-4111-8111-111111111111', 'opus', 'default', ?, ?, 'plan')",
+    )
+    .bind(stored_effort)
+    .bind(r#"{"model":"haiku","thinking_effort":"high","fast_mode":null}"#)
+    .execute(&app_state.write_pool)
+    .await
+    .unwrap();
+
+    let response = init_session_and_get_response(
+        &tx,
+        &mut rx,
+        &sdk_sessions,
+        &app_state,
+        SessionInitPayload {
+            provider: None,
+            model: None,
+            thinking_effort: None,
+            permission_mode: None,
+            system_prompt: None,
+            cwd: Some("/tmp/test".into()),
+            feature_id: Some(1),
+        },
+    )
+    .await;
+    assert_eq!(response.model.as_deref(), Some("opus"));
+    assert_eq!(response.thinking_effort.as_deref(), stored_effort);
+    assert_eq!(response.profile.as_deref(), Some("default"));
+    assert_eq!(response.permission_mode.as_deref(), Some("plan"));
+
+    let session_id = response.session_id.parse::<i64>().unwrap();
+    let sessions = sdk_sessions.lock().await;
+    let handle = sessions.get(&session_id).unwrap();
+    assert_eq!(handle.desired_model.as_deref(), Some("opus"));
+    assert_eq!(handle.desired_thinking_effort.as_deref(), stored_effort);
+    let QueryState::Pending(options) = &handle.state else {
+        panic!("expected pending session after reconnect");
+    };
+    assert_eq!(options.model.as_deref(), Some("opus"));
+    assert_eq!(options.thinking_effort.as_deref(), stored_effort);
+    assert_eq!(options.profile.as_deref(), Some("default"));
+    assert_eq!(options.permission_mode, Some(RuntimePermissionMode::Plan));
+}
+
+#[tokio::test]
+async fn test_init_persists_resolved_pair_before_reconnect() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let app_state = make_test_app_state().await;
+    sqlx::query(
+        "INSERT INTO agent_sessions (feature_id, agent_type, status, model) VALUES (1, 'session', 'paused', 'stale-provider-model')",
+    )
+    .execute(&app_state.write_pool)
+    .await
+    .unwrap();
+
+    let session_id = init_session(&tx, &mut rx, &sdk_sessions, &app_state, 1).await;
+    let db_id: i64 = session_id.parse().unwrap();
+    let selection = {
+        let sessions = sdk_sessions.lock().await;
+        let handle = sessions.get(&db_id).unwrap();
+        (
+            handle.runtime_provider.clone(),
+            handle.desired_model.clone(),
+        )
+    };
+    assert!(selection.1.is_some());
+    assert_ne!(selection.1.as_deref(), Some("stale-provider-model"));
+    let stored: (String, Option<String>) =
+        sqlx::query_as("SELECT runtime_provider, model FROM agent_sessions WHERE id = ?")
+            .bind(db_id)
+            .fetch_one(&app_state.read_pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, selection);
+
+    // A fresh connection must restore exactly the pair acknowledged at init,
+    // even though no prompt has run to persist an SDK model event yet.
+    let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel();
+    let reconnected: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let restored_id = init_session(
+        &reconnect_tx,
+        &mut reconnect_rx,
+        &reconnected,
+        &app_state,
+        1,
+    )
+    .await;
+    assert_eq!(restored_id, session_id);
+    let canonical = app_state.session_runtimes.get(db_id).await.unwrap();
+    assert!(Arc::ptr_eq(&canonical, &sdk_sessions));
+    assert!(reconnected.lock().await.is_empty());
+    let sessions = canonical.lock().await;
+    let handle = sessions.get(&db_id).unwrap();
+    assert_eq!(handle.runtime_provider, selection.0);
+    assert_eq!(handle.desired_model, selection.1);
+}
+
+#[tokio::test]
+async fn test_init_selection_write_failure_does_not_initialize_live_session() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let app_state = make_test_app_state().await;
+    sqlx::query(
+        "CREATE TRIGGER reject_runtime_selection BEFORE UPDATE OF runtime_provider ON agent_sessions BEGIN SELECT RAISE(FAIL, 'selection write rejected'); END",
+    )
+    .execute(&app_state.write_pool)
+    .await
+    .unwrap();
+    let envelope = make_envelope(
+        "session",
+        "init",
+        serde_json::json!({
+            "cwd": "/tmp/test",
+            "feature_id": 1,
+            "provider": "claude_code",
+            "model": "sonnet",
+        }),
+    );
+    dispatch_envelope(envelope, &tx, &sdk_sessions, &app_state).await;
+
+    let Message::Text(text) = rx.recv().await.unwrap() else {
+        panic!("expected error envelope");
+    };
+    let response: WsEnvelope = serde_json::from_str(&text).unwrap();
+    assert_eq!(response.action, "error");
+    assert_eq!(response.payload["code"], "DB_ERROR");
+    assert!(sdk_sessions.lock().await.is_empty());
+    let provider: Option<String> =
+        sqlx::query_scalar("SELECT runtime_provider FROM agent_sessions WHERE feature_id = 1")
+            .fetch_one(&app_state.read_pool)
+            .await
+            .unwrap();
+    assert!(provider.is_none());
+}
+
+#[tokio::test]
 async fn test_init_creates_session_with_no_resume_for_new_feature() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
@@ -29,7 +183,7 @@ async fn test_init_captures_resume_session_id_from_db() {
 
     // Pre-create a session row with a runtime_session_id (simulating previous app run)
     sqlx::query(
-        "INSERT INTO agent_sessions (feature_id, agent_type, status, runtime_session_id) VALUES (1, 'session', 'paused', ?)"
+        "INSERT INTO agent_sessions (feature_id, agent_type, status, runtime_provider, runtime_session_id) VALUES (1, 'session', 'paused', 'claude_code', ?)"
     )
     .bind(resume_sid)
     .execute(&app_state.write_pool)
@@ -260,7 +414,7 @@ async fn claude_init_downgrades_bypass_without_capability() {
     let sdk_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
     let app_state = make_test_app_state().await;
 
-    let session_id = init_session_with_payload(
+    let response = init_session_and_get_response(
         &tx,
         &mut rx,
         &sdk_sessions,
@@ -276,6 +430,12 @@ async fn claude_init_downgrades_bypass_without_capability() {
         },
     )
     .await;
+    assert_eq!(
+        response.permission_mode.as_deref(),
+        Some("auto"),
+        "initialized payload must report the downgraded mode"
+    );
+    let session_id = response.session_id;
 
     let sessions = sdk_sessions.lock().await;
     let handle = sessions.get(&session_id.parse::<i64>().unwrap()).unwrap();
@@ -285,9 +445,16 @@ async fn claude_init_downgrades_bypass_without_capability() {
     assert!(!options.allow_bypass_permissions);
     assert_eq!(
         options.permission_mode,
-        Some(RuntimePermissionMode::AcceptEdits),
+        Some(RuntimePermissionMode::Auto),
         "bypass without the capability must downgrade to the Claude default"
     );
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT permission_mode FROM agent_sessions WHERE id = ?")
+            .bind(session_id.parse::<i64>().unwrap())
+            .fetch_one(&app_state.read_pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("auto"));
 }
 
 #[tokio::test]
@@ -389,4 +556,91 @@ async fn test_init_no_resume_does_not_send_runtime_session_id_message() {
         rx.try_recv().is_err(),
         "expected no runtime_session_id message for new session"
     );
+}
+
+#[tokio::test]
+async fn reconnect_replays_current_transcript_warning_and_proven_recovery() {
+    let state = make_test_app_state().await;
+    let (owner, mut owner_rx) = mpsc::unbounded_channel();
+    let owner_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let session_id = init_session(&owner, &mut owner_rx, &owner_sessions, &state, 1).await;
+    assert!(
+        owner_rx.try_recv().is_err(),
+        "healthy initialization stays quiet"
+    );
+    let db_session_id = session_id.parse().unwrap();
+
+    for status in [
+        PersistenceStatusState::Degraded,
+        PersistenceStatusState::Recovered,
+    ] {
+        state
+            .persistence_health
+            .publish()
+            .session_id(db_session_id)
+            .feature_id(1)
+            .reader_id(42)
+            .payload(SessionPersistenceStatusPayload {
+                status,
+                message: "Transcript durability changed".into(),
+            })
+            .read_pool(&state.read_pool)
+            .senders(&state.ws_feature_senders)
+            .sender(&owner)
+            .call()
+            .await;
+        assert_next_persistence_status(&mut owner_rx, status).await;
+
+        // A fresh connection has no reader-local state. Initialization must
+        // replay the process-shared latest transition after initialized.
+        let (viewer, mut viewer_rx) = mpsc::unbounded_channel();
+        let viewer_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+        let restored = init_session(&viewer, &mut viewer_rx, &viewer_sessions, &state, 1).await;
+        assert_eq!(restored, session_id);
+        assert_next_persistence_status(&mut viewer_rx, status).await;
+    }
+}
+
+#[tokio::test]
+async fn init_does_not_overwrite_concurrent_active_or_spawning_runtime_with_pending() {
+    let state = make_test_app_state().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let session_id = init_session(&tx, &mut rx, &sessions, &state, 1).await;
+    let db_session_id: i64 = session_id.parse().unwrap();
+
+    // Simulate a runtime becoming Active on the canonical session cell.
+    let canonical = state.session_runtimes.get(db_session_id).await.unwrap();
+    {
+        let mut guard = canonical.lock().await;
+        let mut active = make_active_handle(1, Some("live-sid".to_string()));
+        active.desired_model = Some("opus".to_string());
+        guard.insert(db_session_id, active);
+    }
+
+    // A second connection sending `session.init` must receive the authoritative
+    // live state and leave `QueryState::Active` untouched.
+    let (viewer_tx, mut viewer_rx) = mpsc::unbounded_channel();
+    let viewer_sessions: SdkSessions = Arc::new(Mutex::new(HashMap::new()));
+    let payload = init_session_and_get_response(
+        &viewer_tx,
+        &mut viewer_rx,
+        &viewer_sessions,
+        &state,
+        SessionInitPayload {
+            provider: Some("claude_code".to_string()),
+            model: Some("haiku".to_string()),
+            thinking_effort: None,
+            permission_mode: None,
+            system_prompt: None,
+            cwd: Some("/tmp/test".to_string()),
+            feature_id: Some(1),
+        },
+    )
+    .await;
+    assert_eq!(payload.model.as_deref(), Some("opus"));
+    assert!(matches!(
+        canonical.lock().await[&db_session_id].state,
+        QueryState::Active { .. }
+    ));
 }

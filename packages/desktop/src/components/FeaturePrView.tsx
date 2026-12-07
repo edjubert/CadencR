@@ -1,3 +1,4 @@
+import { useUiTranslation, translateUi } from "@/lib/i18n/ui";
 import {
   memo,
   useCallback,
@@ -13,19 +14,18 @@ import { useGetPr, type CommentThread } from "@/api/generated";
 import { Button } from "@/components/ui/button";
 import { DEFAULT_PR_COMMENT_FILTER, type PrCommentFilter } from "@/components/PrCommentsFilter";
 import type { PrReviewThreads } from "@/hooks/usePrReviewThreads";
+import { useViewedPr, type ViewedPr } from "@/hooks/useViewedPr";
 import { apiErrorMessage } from "@/lib/api-errors";
 import { FORGE_SETTINGS_ANCHOR } from "@/lib/settings-anchors";
 import { hydratePrStatuses } from "@/stores/pr-status-hydration";
 import { selectPrStatus, usePrStatusStore } from "@/stores/usePrStatusStore";
 import { PrCommentThread } from "@/components/FeaturePrComments";
-import {
-  EmptyState,
-  PrEmptyIcon,
-  PrViewError,
-  PrViewLoading,
-} from "@/components/FeaturePrViewParts";
+import { EmptyState } from "@/components/EmptyState";
+import { PrEmptyIcon, PrViewError, PrViewLoading } from "@/components/FeaturePrViewParts";
 import { ForgeImageScope } from "@/components/ForgeImage";
 import { PrStatusBand } from "@/components/PrStatusBand";
+import { PrSwitcher } from "@/components/PrSwitcher";
+import { snapshotForPr } from "@/lib/thread-prs";
 import {
   TIMELINE_COMPONENTS,
   useTimelineContext,
@@ -61,19 +61,32 @@ export const FeaturePrView = memo(function FeaturePrView({
     { query: { enabled: cached === undefined, retry: false } },
   );
   const status = cached ?? summaryQuery.data;
+  const viewedPr = useViewedPr(featureId, status);
   const [filter, setFilter] = useState<PrCommentFilter>(DEFAULT_PR_COMMENT_FILTER);
 
   if (summaryQuery.isLoading && !status) return <PrViewLoading />;
   if (summaryQuery.isError && !status) {
     return (
       <PrViewError
-        message={apiErrorMessage(summaryQuery.error, "Could not load pull request status")}
+        message={apiErrorMessage(
+          summaryQuery.error,
+          translateUi(
+            "workspace.git.featurePrView.couldNotLoadPullRequestStatus",
+            "Could not load pull request status",
+          ),
+        )}
       />
     );
   }
   if (status?.setup_required) return <ForgeConnectEmptyState reason={status.error} />;
-  if (status?.error && !status.pr) return <PrViewError message={status.error} />;
-  if (!status?.pr) return <NoPrEmptyState />;
+  const { viewed } = viewedPr;
+  if (!status || !viewed) {
+    return (
+      <WithSwitcher viewedPr={viewedPr}>
+        {status?.error ? <PrViewError message={status.error} /> : <NoPrEmptyState />}
+      </WithSwitcher>
+    );
+  }
 
   // Everything below here — the description, every comment body, every author's
   // face — reaches its images through this feature's forge. Scoped once at the
@@ -81,27 +94,50 @@ export const FeaturePrView = memo(function FeaturePrView({
   // layers down inside Virtuoso and would otherwise have to carry the id.
   return (
     <ForgeImageScope featureId={featureId}>
-      <PrTimeline
-        status={status}
-        threads={filter === "unresolved" ? reviews.unresolved : reviews.threads}
-        unresolvedCount={reviews.unresolvedCount}
-        totalCount={reviews.threads.length}
-        filter={filter}
-        onFilterChange={setFilter}
-        commentsLoading={reviews.isLoading}
-        commentsRefreshing={reviews.isRefreshing}
-        commentsError={reviews.errorMessage}
-        onCommentsRetry={reviews.retry}
-        selectedThreadIds={selectedThreadIds}
-        onThreadSelectedChange={onThreadSelectedChange}
-        onAllThreadsSelectedChange={onAllThreadsSelectedChange}
-        onViewThread={onViewThread}
-        onSendThread={onSendThread}
-        registerNavigationAdapter={registerNavigationAdapter}
-      />
+      <WithSwitcher viewedPr={viewedPr}>
+        <PrTimeline
+          // A fresh timeline per proposal: scroll position, keyboard focus and
+          // the open check list all belong to the one being read.
+          key={viewed.pr.number}
+          status={snapshotForPr(status, viewed)}
+          threads={filter === "unresolved" ? reviews.unresolved : reviews.threads}
+          unresolvedCount={reviews.unresolvedCount}
+          totalCount={reviews.threads.length}
+          filter={filter}
+          onFilterChange={setFilter}
+          commentsLoading={reviews.isLoading}
+          commentsRefreshing={reviews.isRefreshing}
+          commentsError={reviews.errorMessage}
+          onCommentsRetry={reviews.retry}
+          selectedThreadIds={selectedThreadIds}
+          onThreadSelectedChange={onThreadSelectedChange}
+          onAllThreadsSelectedChange={onAllThreadsSelectedChange}
+          // Another branch's threads anchor to a diff this pane can't show.
+          onViewThread={viewed.isCurrent ? onViewThread : undefined}
+          onSendThread={onSendThread}
+          registerNavigationAdapter={registerNavigationAdapter}
+        />
+      </WithSwitcher>
     </ForgeImageScope>
   );
 });
+
+/** The pane's body under the proposal tabs, when there is more than one to pick. */
+function WithSwitcher({
+  viewedPr,
+  children,
+}: {
+  viewedPr: ViewedPr;
+  children: ReactElement;
+}): ReactElement {
+  if (viewedPr.tabs.length === 0) return children;
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <PrSwitcher tabs={viewedPr.tabs} selected={viewedPr.selected} onSelect={viewedPr.select} />
+      <div className="min-h-0 flex-1">{children}</div>
+    </div>
+  );
+}
 
 interface PrTimelineProps extends TimelineHeaderSource {
   onViewThread?: (thread: CommentThread) => void;
@@ -192,7 +228,10 @@ function PrTimeline(props: PrTimelineProps): ReactElement {
       />
       <Virtuoso
         ref={band.listRef}
-        className="min-h-0 flex-1"
+        // The well: one step below the pane colour the band and the send bar
+        // sit on, so the thread cards (`bg-card`) lift off it. On one shared
+        // surface the cards were separated by their hairlines alone.
+        className="min-h-0 flex-1 bg-background"
         data={threads}
         context={listContext}
         components={TIMELINE_COMPONENTS}
@@ -273,14 +312,18 @@ function usePinnedBandScroll(): {
  * always prose: a rejected call carries the forge's own body, which can be JSON.
  */
 function ForgeConnectEmptyState({ reason }: { reason?: string | null }): ReactElement {
+  const { t } = useUiTranslation();
   const navigate = useNavigate();
   return (
     <EmptyState
-      title="Connect this remote"
+      title={t("workspace.git.featurePrView.connectThisRemote", "Connect this remote")}
       // Deliberately not a second "…to load pull requests, checks, and comments":
       // the backend's reason already says that, and the two stacked read as a
       // stutter. This line states the situation, `detail` gives the specifics.
-      description="Cadencr can't reach the forge behind this remote yet."
+      description={t(
+        "workspace.git.featurePrView.cadencrCanTReachTheForgeBehindThis",
+        "Cadencr can't reach the forge behind this remote yet.",
+      )}
       detail={reason}
       icon={<PrEmptyIcon />}
       action={
@@ -291,7 +334,7 @@ function ForgeConnectEmptyState({ reason }: { reason?: string | null }): ReactEl
             void navigate({ to: "/settings", search: { section: FORGE_SETTINGS_ANCHOR } })
           }
         >
-          Connect a provider
+          {t("workspace.git.featurePrView.connectAProvider", "Connect a provider")}
         </Button>
       }
     />
@@ -299,10 +342,14 @@ function ForgeConnectEmptyState({ reason }: { reason?: string | null }): ReactEl
 }
 
 function NoPrEmptyState(): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <EmptyState
-      title="No open pull request"
-      description="Push this branch and open a pull request or merge request to see its summary here."
+      title={t("workspace.git.featurePrView.noOpenPullRequest", "No open pull request")}
+      description={t(
+        "workspace.git.featurePrView.pushThisBranchAndOpenAPull",
+        "Push this branch and open a pull request or merge request to see its summary here.",
+      )}
       icon={<PrEmptyIcon />}
     />
   );

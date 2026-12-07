@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 /**
  * Grouped checkbox list of uncommitted files for `CommitDialog`. Displays one
  * group per status bucket (Staged / Unstaged / Untracked) with a small
@@ -22,15 +23,20 @@ export const UncommittedFileList = memo(function UncommittedFileList({
   selected,
   onToggle,
 }: UncommittedFileListProps): ReactElement {
-  const groups = groupUncommittedFiles(files);
+  const { t } = useUiTranslation();
+  const groups = groupUncommittedFiles(files, t);
   if (groups.length === 0) {
-    return <p className="text-sm text-muted-foreground py-4 text-center">No uncommitted files.</p>;
+    return (
+      <p className="text-sm text-muted-foreground py-4 text-center">
+        {t("workspace.git.uncommittedFileList.noUncommittedFiles", "No uncommitted files.")}
+      </p>
+    );
   }
   return (
     // `pr-3` reserves a gutter for the overlay scrollbar so it doesn't
     // sit on top of the per-row `<NumStat>` badges. `pr-1` (the previous
     // value) was narrower than the macOS scrollbar in practice.
-    <div className="space-y-3 max-h-[40vh] overflow-y-auto pr-3">
+    <div className="space-y-3 max-h-[calc(var(--app-vh)*0.4)] overflow-y-auto pr-3">
       {groups.map((group) => (
         <div key={group.key}>
           <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground mb-1.5 uppercase tracking-wide">

@@ -1,14 +1,15 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyBlockContentBudget,
   BLOCK_CONTENT_MAX_CHARS,
   clampJsonText,
+  clampParsedJsonText,
   clampTailText,
   clampText,
   TRUNCATION_NOTICE,
 } from "./block-content-budget";
 import { promptImageSrc, resetPromptBlobCacheForTest } from "./prompt-image-cache";
-import type { AgentBlockData } from "@/components/AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
 import { buildUserMessageContent, parseUserMessageContent } from "@/types/agent-types";
 
 afterEach(() => resetPromptBlobCacheForTest());
@@ -36,16 +37,10 @@ describe("clampText", () => {
     expect(result.text.length).toBeLessThan(1000 + 100);
   });
 
-  it("reports the hidden character count on a first clamp", () => {
-    const result = clampText("x".repeat(10_000), 1000);
-    expect(result.text).toMatch(/characters hidden/);
-  });
-
-  it("omits a character count when re-clamping an already-clamped value", () => {
+  it("keeps a neutral marker when re-clamping an already-clamped value", () => {
     const once = clampText("x".repeat(10_000), 1000).text;
     const twice = clampText(once + "y".repeat(10_000), 1000);
-    expect(twice.text).toContain(TRUNCATION_NOTICE);
-    expect(twice.text).not.toMatch(/characters hidden/);
+    expect(twice.text.split(TRUNCATION_NOTICE)).toHaveLength(2);
   });
 
   it("never splits a surrogate pair", () => {
@@ -77,6 +72,19 @@ describe("clampJsonText", () => {
     const result = clampJsonText(payload, 4000);
     const parsed = JSON.parse(result.text) as { edits: Array<{ new_string: string }> };
     expect(parsed.edits[0].new_string).toContain(TRUNCATION_NOTICE);
+  });
+
+  it("reuses an already-parsed value when structurally clamping", () => {
+    const payload = JSON.stringify({ content: "x".repeat(50_000) });
+    const parsed: unknown = JSON.parse(payload);
+    const parse = vi.spyOn(JSON, "parse");
+    const result = clampParsedJsonText(payload, parsed, 4_000);
+    const parseCalls = parse.mock.calls.length;
+    parse.mockRestore();
+    expect(parseCalls).toBe(0);
+    expect(JSON.parse(result.text)).toEqual({
+      content: expect.stringContaining(TRUNCATION_NOTICE),
+    });
   });
 
   // Tool content accumulates as partial JSON fragments across a turn. A raw

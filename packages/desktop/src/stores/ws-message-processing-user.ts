@@ -1,17 +1,8 @@
 import type { BlockMutation, ParserSignals, StreamingState } from "./ws-message-processing-core";
 import { nextSyntheticBlockId } from "./ws-message-processing-utils";
-
-/**
- * Claude's harness may run a Task/Agent subagent asynchronously. Instead of the
- * subagent's output, the Agent tool_result then carries a fixed launch ack —
- * "Async agent launched successfully. … The agent is working in the background."
- * Detect it so we don't mistake the ack for completion. Matching two stable
- * phrases (rather than one) keeps a real subagent report that happens to mention
- * "background" from tripping this.
- */
-function isBackgroundAgentLaunchAck(content: string): boolean {
-  return content.includes("Async agent launched") && content.includes("in the background");
-}
+import { messageDbId } from "./ws-message-identity";
+import { isBackgroundLaunchAck } from "@/lib/subagents/subagent-report";
+import { isSubagentToolName } from "@/lib/tool-display-policy";
 
 export function processUserMessage(
   msg: Record<string, unknown>,
@@ -23,6 +14,7 @@ export function processUserMessage(
   if (!contentArr || !Array.isArray(contentArr)) return [];
 
   const parentToolUseId = (msg.parent_tool_use_id as string) ?? null;
+  const singleResult = contentArr.filter((item) => item.type === "tool_result").length === 1;
   const results: BlockMutation[] = [];
 
   for (const item of contentArr) {
@@ -45,7 +37,7 @@ export function processUserMessage(
     const toolUseId = item.tool_use_id as string;
     const matchingBlock = state.toolUseIdToBlock.get(toolUseId);
     const sourceToolName = matchingBlock?.toolName ?? "unknown";
-    const isSubagentResult = sourceToolName === "Agent" || sourceToolName === "Task";
+    const isSubagentResult = isSubagentToolName(sourceToolName);
     const rawContent =
       typeof item.content === "string" ? item.content : JSON.stringify(item.content ?? "");
 
@@ -59,7 +51,7 @@ export function processUserMessage(
       // the ack (it is internal metadata the model is told never to surface).
       // A foreground subagent, by contrast, returns its actual output here — the
       // authoritative "it finished" signal, so complete it now (feedback #2).
-      if (isBackgroundAgentLaunchAck(rawContent)) {
+      if (isBackgroundLaunchAck(rawContent)) {
         matchingBlock.taskBackground = true;
         continue;
       }
@@ -69,7 +61,7 @@ export function processUserMessage(
     results.push({
       action: "append",
       block: {
-        id: nextSyntheticBlockId(state),
+        id: resultBlockId(item, singleResult ? msg : undefined, state),
         type: "tool_result",
         content: rawContent,
         isError: item.is_error === true,
@@ -83,4 +75,13 @@ export function processUserMessage(
     });
   }
   return results;
+}
+
+function resultBlockId(
+  item: Record<string, unknown>,
+  envelope: Record<string, unknown> | undefined,
+  state: StreamingState,
+): string {
+  const id = messageDbId(item.agent_message_id) ?? messageDbId(envelope?.agent_message_id);
+  return id === undefined ? nextSyntheticBlockId(state) : `msg-${id}`;
 }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -18,6 +20,15 @@ pub struct ModelSettings {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetSettingRequest {
     pub value: String,
+    /// When provided, replace only this stored scalar. The response always contains the current value.
+    pub expected_value: Option<String>,
+}
+
+/// Several workspace keys written in one atomic pass. A `null` value removes the
+/// key, so its default applies again (the sidebar display options' reset).
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetSettingsBatchRequest {
+    pub values: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

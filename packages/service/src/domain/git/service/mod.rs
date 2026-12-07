@@ -2,33 +2,37 @@ use std::path::Path;
 
 use crate::app_state::AppState;
 use crate::domain::features::service::ensure_belongs_to_project as ensure_feature_belongs_to_project;
+use crate::domain::git::repository;
 use crate::domain::git::worktree_context::WorktreeContext;
-use crate::domain::git::{commands, repository};
 use crate::error::AppError;
 
 mod blame;
 mod branch;
 mod diff;
 mod feature_branch;
+mod git_dir;
 mod graph;
 mod image;
 mod stash;
 mod worktree;
+mod worktree_list;
 
 pub use blame::*;
 pub use branch::*;
 pub use diff::*;
 pub use feature_branch::*;
+pub use git_dir::*;
 pub use graph::*;
 pub use image::*;
 pub use stash::*;
 pub use worktree::*;
+pub use worktree_list::*;
 
 // ---------------------------------------------------------------------------
 // Feature-setting key constants
 // ---------------------------------------------------------------------------
 
-pub(super) const SETTING_WORKTREE_PATH: &str = "worktree_path";
+pub(crate) const SETTING_WORKTREE_PATH: &str = "worktree_path";
 pub(super) const SETTING_WORKTREE_BRANCH: &str = "worktree_branch";
 /// Branch created by the worktree-free "From branch" flow. Separate from
 /// `worktree_branch` because the UI reads that key as "this feature has a
@@ -55,7 +59,7 @@ async fn notify_provider_config_created(
         worktree_root,
     )
     .await
-    .map_err(|e| AppError::Internal(e.to_string()))
+    .map_err(|e| AppError::internal(e.to_string()))
 }
 
 /// Canonicalize a path for stable comparison (resolves symlinks, trims a
@@ -91,30 +95,16 @@ pub(super) fn is_dirty_worktree_remove_error(err: &AppError) -> bool {
         || message.contains("use --force")
 }
 
-/// Resolve the live git directory for a feature. A stale worktree setting can
-/// point at a deleted directory or at residual files left after Git detached
-/// the worktree; both cases fall back to the project path.
-pub async fn resolve_feature_git_path(
+/// Resolve the working directory, including for projects without Git. See
+/// [`crate::domain::git::feature_dir`] for the liveness and fallback rules.
+pub async fn resolve_feature_working_path(
     state: &AppState,
     feature_id: i64,
 ) -> Result<Option<String>, AppError> {
-    let Some((project_id, _)) =
-        repository::get_feature_type_and_project(&state.read_pool, feature_id).await?
-    else {
-        return Ok(None);
-    };
-    let project_path = match repository::get_project_path(&state.read_pool, project_id).await {
-        Ok(path) => path,
-        Err(_) => return Ok(None),
-    };
-    let wt = repository::get_feature_setting(&state.read_pool, feature_id, SETTING_WORKTREE_PATH)
-        .await?;
-    if let Some(path) = wt {
-        if commands::is_live_worktree(Path::new(&project_path), Path::new(&path)).await? {
-            return Ok(Some(path));
-        }
-    }
-    Ok(Some(project_path))
+    crate::domain::git::feature_dir::resolve_feature_dir(&state.read_pool, feature_id)
+        .await?
+        .map(|dir| dir.cwd().map(str::to_owned))
+        .transpose()
 }
 
 /// Helper to get project path + the feature's own branch for
@@ -165,6 +155,10 @@ pub(super) mod test_support {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query(crate::domain::git::linked_branches::repository::TEST_SCHEMA)
+            .execute(&pool)
+            .await
+            .unwrap();
         pool
     }
 }

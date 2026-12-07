@@ -1,53 +1,68 @@
+import {
+  handleRuntimeOverridesChanged,
+  handleRuntimeSessionId,
+  handleSessionConfigSnapshot,
+  handleAccessModeChanged,
+  handleModeChanged,
+  handleEffortSetOk,
+} from "./ws-envelope-runtime-handlers";
 import type { SlashCommand } from "@/lib/slash-command";
 import { promptCommandPolicyFromPayload } from "@/lib/prompt-command-policy";
 import { invalidateFeatureQueries } from "@/lib/featureUpdated";
-import { queryClient } from "@/lib/queryClient";
-import { getWorkspaceSettingsQueryKey } from "@/api/settings";
 import {
-  parseRuntimeSessionIdPayload,
   parseCommandsListPayload,
   parseFeatureAutoNamingPayload,
   parseFeatureRenamePayload,
   parseFeatureUpdatedPayload,
-  parseEffortPayload,
   parseFastModePayload,
   parseLifecyclePayload,
-  parseModePayload,
   parseModelPayload,
   parseProviderPayload,
   parseProfilePayload,
 } from "./ws-envelope-payload";
 import { normalizeContextWindow } from "@/types/agent";
 import { truncateBlocksAtMessage } from "./ws-session-branch";
+import {
+  handleCompactOk,
+  handleCompactStarted,
+  handleCompactStopped,
+} from "./ws-envelope-compact-handlers";
 import { handleWorktreeEvent } from "./ws-worktree-handler";
+import { clearGitCheckoutQueries } from "./git-status-health";
+import { queryClient } from "@/lib/queryClient";
 import { useGitStatusStore } from "./useGitStatusStore";
 import { isRecord } from "./ws-message-processing";
 import { parseAccessMode } from "@/types/access-mode";
-import { updateSession } from "./ws-session-types";
+import { createSessionConfigState, updateSession } from "./ws-session-types";
 import { transitionTurn } from "./ws-turn-lifecycle";
-import { findProviderMode } from "@/lib/provider-modes";
-import { OPENCODE_AGENT_MODE_PREFIX, parsePermissionMode } from "@/types/permission-mode";
 import type { StoreAccessors } from "./ws-envelope-types";
 import {
   handleCleared,
-  handleCompacting,
   handleGateClosed,
   handleInitialized,
   handleMcpServers,
-  handleMessage,
   handlePermissionRequest,
   handlePromptReceived,
+  handlePromptSteering,
   handleCanonicalUserMessage,
+  handleTranscriptBlock,
 } from "./ws-envelope-session-handlers";
 import { handleError } from "./ws-envelope-error-handler";
+import { settleCommandReply } from "./ws-session-commands";
+import { handleWarning } from "./ws-envelope-warning-handler";
+import { handlePersistenceStatus } from "./ws-persistence-status";
 import {
   handleStreamStatus,
   handleTurnComplete,
   handleUsageUpdate,
 } from "./ws-envelope-turn-handlers";
-import { SESSION_ACTION, type SessionActionName } from "./ws-session-action-names";
-import { discardStreamDeltas } from "./ws-delta-coalescer";
-
+import {
+  SESSION_ACTION,
+  LEGACY_SESSION_ACTION,
+  type SessionActionName,
+  type LegacySessionActionName,
+} from "./ws-session-action-names";
+import { handleSubagentUpdated, handleTurnEndWithSubagents } from "./ws-subagent-handlers";
 export type { StoreAccessors } from "./ws-envelope-types";
 
 // Main envelope handler
@@ -57,16 +72,30 @@ export function handleEnvelope(
   sessionId: string,
   envelope: { domain: string; action: string; ref?: string; payload: unknown },
 ): void {
+  // A warning may reference an accepted command, but never resolves its reply.
+  const isWarning = envelope.domain === "session" && envelope.action === SESSION_ACTION.warning;
   // Resolve pending request-response callbacks
-  if (envelope.ref) {
-    const session = ctx.get().sessions[sessionId];
-    const cb = session?.pendingWsRequests.get(envelope.ref);
+  if (envelope.ref && !isWarning) {
+    const transport = ctx.transport.get(sessionId);
+    const cb = transport?.pendingWsRequests.get(envelope.ref);
     if (cb) {
-      session.pendingWsRequests.delete(envelope.ref);
+      transport?.pendingWsRequests.delete(envelope.ref);
       cb(envelope.payload);
-      return;
+      // Most correlated replies contain request-only acknowledgements. Runtime
+      // override replies are different: the payload is also the canonical
+      // confirmed snapshot that drives the visible controls. Apply it after
+      // resolving the request rather than waiting for a separate broadcast.
+      if (
+        envelope.domain !== "session" ||
+        envelope.action !== SESSION_ACTION.runtime_overrideschanged
+      ) {
+        return;
+      }
     }
   }
+
+  // A tracked command's failure is presented by the command, not the stream.
+  if (!isWarning && settleCommandReply(ctx, sessionId, envelope)) return;
 
   if (envelope.domain === "commands") {
     handleCommandsDomain(ctx, sessionId, envelope);
@@ -91,6 +120,10 @@ export function handleEnvelope(
           ? envelope.payload.feature_id
           : null;
       if (featureId != null) {
+        if (envelope.action === "worktree.created") {
+          clearGitCheckoutQueries(queryClient, featureId);
+          useGitStatusStore.getState().discardSnapshot(featureId);
+        }
         useGitStatusStore.getState().bumpWatcherEpoch(featureId);
       }
     }
@@ -110,11 +143,14 @@ function handleCommandsDomain(
   sessionId: string,
   envelope: { action: string; ref?: string; payload: unknown },
 ): void {
-  if (envelope.action === "list") {
+  if (envelope.action === "list" || envelope.action === "updated") {
     const p = parseCommandsListPayload(envelope.payload);
     if (!p) return;
     const session = ctx.getSession(sessionId);
-    if (!envelope.ref || envelope.ref !== session.slashCommandsRequestRef) {
+    if (
+      envelope.action === "list" &&
+      (!envelope.ref || envelope.ref !== session.slashCommandsRequestRef)
+    ) {
       return;
     }
     const cmds: SlashCommand[] = (p.commands ?? []).map((c) => ({
@@ -127,9 +163,15 @@ function handleCommandsDomain(
         slashCommands: cmds,
         promptCommandPolicy: promptCommandPolicyFromPayload(p.prompt_command_policy),
         slashCommandsLoading: false,
+        slashCommandsError: p.error ?? null,
+        // Either reply settles the request: a live `updated` (the agent's
+        // own catalog) must not be overwritten by a `list` that lands after it.
+        slashCommandsRequestRef: null,
       }),
     );
+    return;
   }
+  console.warn("[ws-session] unknown commands action; dropping envelope", envelope.action);
 }
 
 type SessionActionHandler = (ctx: StoreAccessors, sessionId: string, payload: unknown) => void;
@@ -142,57 +184,78 @@ const ignoreSessionAction: SessionActionHandler = () => {};
  * Replaces the three hand-mirrored string switches this file used to chain.
  * Exhaustive over `SessionActionName`, so adding a backend action to the
  * contract fails the type-check until it is handled (or explicitly ignored).
+ * Two actions are excluded. The socket handler coalesces every `session.message`
+ * stream delta (`ws-session-socket-handler.ts`), so none reaches this table.
+ * `session.deleted` only ever answers a `session.delete` request, which the
+ * desktop never sends.
  */
-const SESSION_ACTION_HANDLERS: Record<SessionActionName, SessionActionHandler> = {
+type HandledSessionAction = Exclude<
+  SessionActionName | LegacySessionActionName,
+  typeof SESSION_ACTION.message | typeof SESSION_ACTION.deleted
+>;
+
+const SESSION_ACTION_HANDLERS: Record<HandledSessionAction, SessionActionHandler> = {
   [SESSION_ACTION.initialized]: handleInitialized,
-  [SESSION_ACTION.runtimeSessionId]: handleRuntimeSessionId,
-  [SESSION_ACTION.mcpServers]: handleMcpServers,
-  [SESSION_ACTION.message]: handleMessage,
-  [SESSION_ACTION.userMessage]: handleCanonicalUserMessage,
-  [SESSION_ACTION.permissionRequest]: handlePermissionRequest,
+  // Correlated command replies are consumed by pendingWsRequests above.
+  [SESSION_ACTION.acknowledged]: ignoreSessionAction,
+  [SESSION_ACTION.retry_worktree_setupok]: ignoreSessionAction,
+  [SESSION_ACTION.historyresult]: ignoreSessionAction,
+  [SESSION_ACTION.historyadded]: ignoreSessionAction,
+  [SESSION_ACTION.draftresult]: ignoreSessionAction,
+  [SESSION_ACTION.draftsaved]: ignoreSessionAction,
+  [SESSION_ACTION.branchneeds_confirm]: ignoreSessionAction,
+  [SESSION_ACTION.runtime_session_id]: handleRuntimeSessionId,
+  [SESSION_ACTION.prompt_steering]: handlePromptSteering,
+  [SESSION_ACTION.mcp_servers]: handleMcpServers,
+  [SESSION_ACTION.user_message]: handleCanonicalUserMessage,
+  [SESSION_ACTION.permissionrequest]: handlePermissionRequest,
   [SESSION_ACTION.error]: handleError,
-  [SESSION_ACTION.compacting]: handleCompacting,
-  [SESSION_ACTION.accessModeChanged]: handleAccessModeChanged,
-  [SESSION_ACTION.legacyCodexPermissionModeChanged]: handleAccessModeChanged,
-  [SESSION_ACTION.modeChanged]: handleModeChanged,
-  [SESSION_ACTION.providerSetOk]: handleProviderSetOk,
-  [SESSION_ACTION.modelSetOk]: handleModelSetOk,
-  [SESSION_ACTION.effortSetOk]: handleEffortSetOk,
-  [SESSION_ACTION.fastModeSetOk]: handleFastModeSetOk,
-  [SESSION_ACTION.profileChanged]: handleProfileChanged,
-  [SESSION_ACTION.compactStarted]: handleCompactStarted,
-  [SESSION_ACTION.compactOk]: handleCompactOk,
+  [SESSION_ACTION.warning]: handleWarning,
+  [SESSION_ACTION.transcript_block]: handleTranscriptBlock,
+  [SESSION_ACTION.access_modechanged]: handleAccessModeChanged,
+  [LEGACY_SESSION_ACTION.codexPermissionModeChanged]: handleAccessModeChanged,
+  [SESSION_ACTION.modechanged]: handleModeChanged,
+  [SESSION_ACTION.providersetok]: handleProviderSetOk,
+  [SESSION_ACTION.modelsetok]: handleModelSetOk,
+  [SESSION_ACTION.effortsetok]: handleEffortSetOk,
+  [SESSION_ACTION.fast_modesetok]: handleFastModeSetOk,
+  [SESSION_ACTION.profilechanged]: handleProfileChanged,
+  [SESSION_ACTION.runtime_overrideschanged]: handleRuntimeOverridesChanged,
+  [SESSION_ACTION.compactstarted]: handleCompactStarted,
+  [SESSION_ACTION.compactstopped]: handleCompactStopped,
+  [LEGACY_SESSION_ACTION.compactOk]: handleCompactOk,
   [SESSION_ACTION.cleared]: handleCleared,
-  [SESSION_ACTION.deleted]: handleDeleted,
-  [SESSION_ACTION.usageUpdate]: handleUsageUpdate,
-  [SESSION_ACTION.streamStatus]: handleStreamStatus,
-  [SESSION_ACTION.promptReceived]: handlePromptReceived,
+  [SESSION_ACTION.usage_update]: handleUsageUpdate,
+  [SESSION_ACTION.stream_status]: handleStreamStatus,
+  [SESSION_ACTION.persistence_status]: handlePersistenceStatus,
+  [SESSION_ACTION.prompt_received]: handlePromptReceived,
   [SESSION_ACTION.lifecycle]: handleLifecyclePayload,
-  [SESSION_ACTION.gateClosed]: handleGateClosed,
-  [SESSION_ACTION.featureRenamed]: handleFeatureRenamed,
-  [SESSION_ACTION.featureAutonaming]: handleFeatureAutoNaming,
+  [SESSION_ACTION.gateclosed]: handleGateClosed,
+  [SESSION_ACTION.featurerenamed]: handleFeatureRenamed,
+  [SESSION_ACTION.featureautonaming]: handleFeatureAutoNaming,
   // Broadcast from another device's rewind (the originator handled its own
   // reply via sendRequest). Mirror the conversation truncation locally.
-  [SESSION_ACTION.branchRewound]: handleBranchRewoundBroadcast,
+  [SESSION_ACTION.branchrewound]: handleBranchRewoundBroadcast,
   // A fork on another device creates a new feature; that device's sidebar
   // refreshes via the `feature.created` broadcast, so this ref-less
   // `branch.forked` broadcast needs no per-session handling here.
-  [SESSION_ACTION.branchForked]: ignoreSessionAction,
-  [SESSION_ACTION.ended]: handleTurnComplete,
-  [SESSION_ACTION.turnComplete]: handleTurnComplete,
+  [SESSION_ACTION.branchforked]: ignoreSessionAction,
+  [SESSION_ACTION.configsnapshot]: handleSessionConfigSnapshot,
+  [SESSION_ACTION.ended]: handleTurnEndWithSubagents(handleTurnComplete),
+  [LEGACY_SESSION_ACTION.turnComplete]: handleTurnEndWithSubagents(handleTurnComplete),
+  [SESSION_ACTION.subagent_updated]: handleSubagentUpdated,
 };
+
+function isHandledSessionAction(action: string): action is HandledSessionAction {
+  return Object.hasOwn(SESSION_ACTION_HANDLERS, action);
+}
 
 function handleSessionAction(
   ctx: StoreAccessors,
   sessionId: string,
   envelope: { action: string; payload: unknown },
 ): void {
-  // Typed `| undefined` (rather than leaning on the cast) so the guard below
-  // reads as the load-bearing runtime check it is: `envelope.action` is an
-  // arbitrary wire string, not necessarily a known `SessionActionName`.
-  const handler: SessionActionHandler | undefined =
-    SESSION_ACTION_HANDLERS[envelope.action as SessionActionName];
-  if (!handler) {
+  if (!isHandledSessionAction(envelope.action)) {
     // Never drop a session envelope silently: an unknown action means the FE
     // contract has drifted from the backend emit sites (or a typo shipped).
     // Surface it so the mismatch is diagnosable instead of a feature quietly
@@ -200,7 +263,7 @@ function handleSessionAction(
     console.warn("[ws-session] unknown session action; dropping envelope", envelope.action);
     return;
   }
-  handler(ctx, sessionId, envelope.payload);
+  SESSION_ACTION_HANDLERS[envelope.action](ctx, sessionId, envelope.payload);
 }
 
 function handleBranchRewoundBroadcast(
@@ -212,52 +275,33 @@ function handleBranchRewoundBroadcast(
   truncateBlocksAtMessage(ctx.get, ctx.set, sessionId, payload.messageId);
 }
 
-function handleRuntimeSessionId(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
-  const p = parseRuntimeSessionIdPayload(payload);
-  const sessionIdValue = p?.runtime_session_id;
-  if (sessionIdValue && sessionIdValue !== ctx.getSession(sessionId).runtimeSessionId) {
-    ctx.set(updateSession(ctx.get(), sessionId, { runtimeSessionId: sessionIdValue }));
-  }
-}
-
-function handleAccessModeChanged(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
-  const p = parseModePayload(payload);
-  if (p?.mode) {
-    ctx.set(
-      updateSession(ctx.get(), sessionId, {
-        accessMode: parseAccessMode(p.mode),
-      }),
-    );
-  }
-}
-
-function handleModeChanged(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
-  const p = parseModePayload(payload);
-  const session = p?.mode ? ctx.getSession(sessionId) : null;
-  const parsedMode = p?.mode ? parsePermissionMode(p.mode) : null;
-  if (!parsedMode || !session) return;
-  const providerId = session.currentProviderId || session.runtimeProvider;
-  const acceptsMode =
-    !!findProviderMode(providerId, parsedMode) || parsedMode.startsWith(OPENCODE_AGENT_MODE_PREFIX);
-  if (acceptsMode) {
-    ctx.set(updateSession(ctx.get(), sessionId, { permissionMode: parsedMode }));
-  }
-}
-
 function handleProviderSetOk(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
   const p = parseProviderPayload(payload);
-  if (!p?.provider) return;
+  // An empty model is deliberate — the backend says this provider exposes no
+  // usable model — and must not discard the provider change with it. Only a
+  // missing field means "no update to apply".
+  if (!p?.provider || p.model === undefined) return;
   const session = ctx.getSession(sessionId);
-  const providerChanged = p.provider !== session.currentProviderId;
+  const providerChanged = p.provider !== session.currentSelection?.providerId;
   const accessMode = p.access_mode ?? p.codex_permission_mode;
   ctx.set(
     updateSession(ctx.get(), sessionId, {
-      currentProviderId: p.provider,
-      runtimeProvider: p.provider,
-      ...(providerChanged ? { currentModelId: "" } : {}),
-      ...(providerChanged ? { fastMode: false } : {}),
+      currentSelection: { providerId: p.provider, modelId: p.model },
+      ...(p.profile !== undefined || providerChanged
+        ? { currentProfile: p.profile ?? undefined }
+        : {}),
+      ...(p.runtime_overrides !== undefined || providerChanged
+        ? { runtimeOverrides: p.runtime_overrides }
+        : {}),
+      ...(p.thinking_effort !== undefined || providerChanged
+        ? { currentThinkingEffort: p.thinking_effort ?? undefined }
+        : {}),
+      fastMode: p.fast_mode ?? (providerChanged ? false : session.fastMode),
       mcpServers: null,
+      mcpServersError: null,
+      ...createSessionConfigState(),
       supportsPromptReceipts: p.supports_prompt_receipts ?? false,
+      promptReceiptsAtSubmission: p.prompt_receipts_at_submission ?? false,
       ...(accessMode
         ? {
             accessMode: parseAccessMode(accessMode),
@@ -269,33 +313,26 @@ function handleProviderSetOk(ctx: StoreAccessors, sessionId: string, payload: un
 
 function handleModelSetOk(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
   const p = parseModelPayload(payload);
-  if (!p) return;
+  if (!p?.model || !p.provider) return;
   const session = ctx.getSession(sessionId);
+  const existing = session.contextUsage;
   // The window belongs to the model, so the outgoing one is never carried over.
   // The backend seeds the incoming model's window when its adapter can answer;
-  // otherwise the bar hides until the next `result`, which beats scaling by the
+  // otherwise the bar shows the window as unknown until the next `result`, which beats scaling by the
   // old model's window (1M → 200k reads 5x low, 200k → 1M reads 5x high).
   const nextContextWindow = normalizeContextWindow(p.context_window);
-  const nextUsage = session.contextUsage
-    ? { ...session.contextUsage, contextWindow: nextContextWindow }
+  const nextUsage = existing
+    ? { ...existing, contextWindow: nextContextWindow }
     : { inputTokens: 0, outputTokens: 0, contextWindow: nextContextWindow, wasCompacted: false };
   ctx.set(
     updateSession(ctx.get(), sessionId, {
-      currentProviderId: p.provider,
-      currentModelId: p.model,
-      runtimeProvider: p.provider,
+      currentSelection: { providerId: p.provider, modelId: p.model },
       contextUsage: nextUsage,
+      ...(session.runtimeSessionId && session.sessionConfigSupported === true
+        ? createSessionConfigState()
+        : {}),
     }),
   );
-}
-
-function handleEffortSetOk(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
-  const p = parseEffortPayload(payload);
-  const previous = ctx.get().sessions[sessionId]?.currentThinkingEffort;
-  ctx.set(updateSession(ctx.get(), sessionId, { currentThinkingEffort: p?.thinking_effort }));
-  if (p?.thinking_effort !== previous) {
-    void queryClient.invalidateQueries({ queryKey: getWorkspaceSettingsQueryKey() });
-  }
 }
 
 function handleFastModeSetOk(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
@@ -307,41 +344,22 @@ function handleFastModeSetOk(ctx: StoreAccessors, sessionId: string, payload: un
 function handleProfileChanged(ctx: StoreAccessors, sessionId: string, payload: unknown): void {
   const p = parseProfilePayload(payload);
   if (p?.profile) {
-    if (ctx.get().sessions[sessionId]?.currentProfile === p.profile) return;
-    ctx.set(updateSession(ctx.get(), sessionId, { currentProfile: p.profile }));
-  }
-}
-
-function handleCompactStarted(ctx: StoreAccessors, sessionId: string): void {
-  if (!ctx.getSession(sessionId).compactRequestPending) return;
-  ctx.set(
-    updateSession(ctx.get(), sessionId, {
-      compactRequestPending: false,
-      pendingManualCompact: true,
-    }),
-  );
-}
-
-function handleCompactOk(ctx: StoreAccessors, sessionId: string): void {
-  ctx.set(
-    updateSession(ctx.get(), sessionId, {
-      lifecycle: transitionTurn(ctx.getSession(sessionId).lifecycle, {
-        type: "turn_ended",
-        reason: "completed",
+    const current = ctx.get().sessions[sessionId]?.currentSelection;
+    ctx.set(
+      updateSession(ctx.get(), sessionId, {
+        currentProfile: p.profile,
+        ...(p.effective
+          ? {
+              currentSelection: current
+                ? { providerId: current.providerId, modelId: p.effective.model ?? "" }
+                : null,
+              currentThinkingEffort: p.effective.thinking_effort ?? undefined,
+              fastMode: p.effective.fast_mode,
+            }
+          : {}),
       }),
-      compactRequestPending: false,
-      pendingManualCompact: false,
-      runtimeCompacting: false,
-    }),
-  );
-}
-
-function handleDeleted(ctx: StoreAccessors, sessionId: string): void {
-  discardStreamDeltas(sessionId);
-  const del = ctx.get().sessions[sessionId];
-  if (del?.conn) del.conn.close();
-  const { [sessionId]: _, ...rest } = ctx.get().sessions;
-  ctx.set({ sessions: rest });
+    );
+  }
 }
 
 function handleLifecyclePayload(ctx: StoreAccessors, sessionId: string, payload: unknown): void {

@@ -97,7 +97,7 @@ a glass `--card` is judged as it is actually seen.
 
 #### Chrome tokens
 
-Four tokens are optional. They color the shapes a theme opts into through
+Four chrome tokens are optional. They color the shapes a theme opts into through
 `chrome`, and each has a fallback derived from the palette, so leave them out
 unless the derived one is wrong.
 
@@ -117,6 +117,13 @@ The two shadows the same chrome uses, `--tab-active-shadow` and `--page-shadow`,
 are *not* theme tokens: they hold `box-shadow` values rather than colors, and a
 theme's vocabulary is colors. They stay Cadencr's.
 
+#### Sixth chart color
+
+`--chart-6` is optional as well: the sixth categorical color, after
+`--chart-1`…`--chart-5` (the marketplace tints skills with it). Without it
+Cadencr mixes `--chart-2` and `--chart-4`. Set it to a hue the other five don't
+use, at the same lightness and chroma.
+
 ### `chrome`
 
 Optional. A theme that omits it is flat, with underlined tabs and nothing behind
@@ -126,7 +133,16 @@ the app — which is the right answer for most themes.
 "chrome": {
   "chassis": "rail",
   "tabs": "segmented",
-  "texture": { "base": "#131416", "halos": [], "image": null, "grain": null, "veil": false }
+  "texture": {
+    "base": "#131416",
+    "halos": [],
+    "motion": "circular",
+    "drift": 12,
+    "image": null,
+    "grain": null,
+    "veil": false,
+    "intensity": 1.0
+  }
 }
 ```
 
@@ -161,7 +177,17 @@ full-screen layer the compositor repaints, which is why the cap is low.
 | `y` | `-200 … 200` | Center, as a percentage of viewport height. |
 | `blur` | `0 … 400` | Blur radius in px. Large is the point — a halo should read as a field, not a circle. |
 | `opacity` | `0 … 1` | |
-| `drift` | `0 … 600` | Seconds for one drift cycle. `0` holds it still. |
+
+**`motion`** — optional animation mode shared by all halos. Omit it to let
+moving halos drift near their authored anchors. Set it to `circular` to make
+moving halos orbit the viewport center. `still` holds halos in place, `lava`
+morphs them organically, and `glow` pulses their opacity.
+
+**`drift`** — `0 … 600` seconds. Sets the animation duration for every halo.
+A smaller value makes the motion faster. `0` keeps all halos still and
+freezes the current positions in `lava` mode. The `still` mode ignores the
+duration. Omit the shared `drift` to keep the durations of an older theme.
+A legacy halo with a zero or omitted duration stays at its authored anchor.
 
 **`image`** — a file from this folder. Drop it in beside `theme.json` and name
 it; Cadencr reads and inlines it, so it travels with the theme.
@@ -186,6 +212,10 @@ color and strength, so it tints with the palette instead of being baked in.
 
 **`veil`** — `true` washes the finished field back down with `--background` so
 the UI above it stays legible. Worth turning on for anything lively.
+
+**`intensity`** — `0 … 2`, default `1.0`. Multiplier applied to every halo's
+opacity at render time. `0` hides all halos; `2` doubles them (capped at 1.0
+per halo).
 
 `blend` is one of `normal`, `multiply`, `screen`, `overlay`, `soft-light`,
 `hard-light`, `difference`, `luminosity`.

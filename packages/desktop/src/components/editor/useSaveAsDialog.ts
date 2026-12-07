@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 /**
  * Save-As flow for "untitled" scratch buffers (the CMD+N → type → CMD+S
  * path). Opens the native save dialog via the desktop bridge, computes a
@@ -10,6 +11,7 @@
  */
 import { useCallback } from "react";
 import { toast } from "sonner";
+import { relativeToProject } from "@/lib/relative-path";
 import { useWriteFile, useGetFeatureWorkingDir } from "@/api/generated";
 import { useEditorStore } from "@/stores/editor-store";
 import { desktopBridge } from "@/lib/desktop-bridge";
@@ -27,19 +29,6 @@ interface SaveAsDialogResult {
   saveAs: (untitledPath: string, suggestedName: string, content: string) => Promise<void>;
   /** Loading state for the write API call — surface in the status bar. */
   isSaving: boolean;
-}
-
-/** Strip the project root prefix from an absolute path, handling both
- *  POSIX (`/`) and Windows (`\\`) separators. Returns `null` when the
- *  absolute path doesn't live under the project root. */
-export function relativeToProject(absPath: string, projectRoot: string): string | null {
-  const normalizedRoot = projectRoot.replace(/[\\/]+$/, "");
-  if (absPath === normalizedRoot) return "";
-  const withSep = `${normalizedRoot}/`;
-  const withSepBack = `${normalizedRoot}\\`;
-  if (absPath.startsWith(withSep)) return absPath.slice(withSep.length);
-  if (absPath.startsWith(withSepBack)) return absPath.slice(withSepBack.length);
-  return null;
 }
 
 export function useSaveAsDialog({
@@ -60,24 +49,40 @@ export function useSaveAsDialog({
   const saveAs = useCallback(
     async (untitledPath: string, suggestedName: string, content: string): Promise<void> => {
       if (!projectRoot) {
-        toast.error("Project working directory not loaded yet — try again.");
+        toast.error(
+          translateUi(
+            "workspace.editor.useSaveAsDialog.directoryLoading",
+            "Project working directory not loaded yet — try again.",
+          ),
+        );
         return;
       }
       let chosenPath: string | null;
       try {
         chosenPath = await desktopBridge.showSaveDialog({
           defaultPath: `${projectRoot.replace(/[\\/]+$/, "")}/${suggestedName}`,
-          title: "Save File As",
+          title: translateUi("workspace.editor.useSaveAsDialog.title", "Save File As"),
         });
       } catch (err) {
-        toastError(err, "Failed to open save dialog");
+        toastError(
+          err,
+          translateUi(
+            "workspace.editor.useSaveAsDialog.dialogFailed",
+            "Failed to open save dialog",
+          ),
+        );
         return;
       }
       if (!chosenPath) return; // user canceled
 
       const relative = relativeToProject(chosenPath, projectRoot);
       if (relative === null || relative.length === 0) {
-        toast.error("File must be saved inside the project folder.");
+        toast.error(
+          translateUi(
+            "workspace.editor.useSaveAsDialog.outsideProject",
+            "File must be saved inside the project folder.",
+          ),
+        );
         return;
       }
 
@@ -91,7 +96,10 @@ export function useSaveAsDialog({
           },
         });
       } catch (err) {
-        toastError(err, "Failed to save file");
+        toastError(
+          err,
+          translateUi("workspace.editor.useSaveAsDialog.saveFailed", "Failed to save file"),
+        );
         return;
       }
 

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactElement, type RefObject } from "react";
-import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { useShortcut } from "@/hooks/useShortcut";
+import { UiTrans, useUiTranslation } from "@/lib/i18n/ui";
+import { memo, useEffect, useRef, useState, type ReactElement } from "react";
+import { Link } from "@tanstack/react-router";
 import { Settings, PanelLeftClose, Search, Maximize, Minimize, Share } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,13 +11,29 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { KbdShortcut } from "@/components/KbdShortcut";
-import { ProjectTree } from "@/components/ProjectTree";
-import { SidebarPinnedConversations } from "@/components/SidebarPinnedConversations";
+import { KeyboardOnlyShortcutHint, ResolvedShortcutHint } from "@/components/KbdShortcut";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { SidebarRowActionsProvider } from "@/components/SidebarRowActionsProvider";
+import { ShortcutHintsProvider } from "@/hooks/useNavShortcutHints";
+import { SidebarConfigProvider } from "@/components/SidebarConfigProvider";
+import { useSidebarOption } from "@/stores/sidebar-config-store";
+import { SidebarRenameDialog, useSidebarRowShortcuts } from "@/components/SidebarShortcuts";
+import {
+  ActiveAttentionShortcuts,
+  ActivePendingGateHost,
+  ActiveSidebarSections,
+  SidebarActiveFeatureProvider,
+  SidebarKeyboardNavigation,
+} from "@/components/SidebarActiveFeature";
+import { handleSidebarTypeToFilter, SidebarFilterInput } from "@/components/SidebarFilterInput";
 import { AppEnvironmentBadge } from "@/components/AppEnvironmentBadge";
 import { CadencrLogo } from "@/components/CadencrLogo";
+import { MarketplaceSidebarLink } from "@/components/MarketplaceSidebarLink";
 import { SchedulesSidebarLink } from "@/components/SchedulesSidebarLink";
-import { UnifiedAgentsSidebarLink } from "@/components/UnifiedAgentsSidebarLink";
+import {
+  PhoneInboxSidebarLink,
+  UnifiedAgentsSidebarLink,
+} from "@/components/UnifiedAgentsSidebarLink";
 import { ConnectionStatusIndicator } from "@/components/ConnectionStatusIndicator";
 import { InternetStatusIndicator } from "@/components/InternetStatusIndicator";
 import { SidebarUpdateButton } from "@/components/SidebarUpdateButton";
@@ -27,197 +43,149 @@ import { StorageMaintenanceProgress } from "@/components/StorageMaintenanceProgr
 import { APP_ENVIRONMENT } from "@/lib/app-environment";
 import { getActiveFocusZone } from "@/lib/focus-zones";
 import { APP_VERSION } from "@/lib/app-version";
+import { formatExactNumber } from "@/lib/format-number";
+import { formattingLocale } from "@/lib/i18n/formatting-locale";
 import { SIDEBAR_FOOTER_PILL_CLASS } from "@/lib/changelog";
 import { cn } from "@/lib/utils";
 import { useSidebarCollapsed } from "@/components/SidebarContext";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useFullscreen } from "@/hooks/useFullscreen";
-import { getFocusedTabForFeature } from "@/lib/feature-focus-handoff";
+import { useBrowserActivityBridge } from "@/hooks/useFeatureActivityCounts";
+import { useToastAnchor } from "@/hooks/useToastAnchor";
+import {
+  useSidebarDisplayAttributes,
+  useSidebarHighlightAttribute,
+} from "@/hooks/useSidebarDisplayAttributes";
+import { SidebarSampleBanner } from "@/components/SidebarSampleBanner";
+import { SidebarSampleProvider } from "@/components/SidebarSampleProvider";
+import { SidebarDisplayOptionsHost } from "@/components/SidebarDisplayOptionsPopover";
+import { useSidebarShowsSamples } from "@/stores/sidebar-preview-store";
 import { HAS_MAC_WINDOW_CONTROLS } from "@/lib/mac-window-controls";
+import { useShortcutLabel } from "@/hooks/useShortcutLabel";
 
-export function Sidebar({ onSearch }: { onSearch: () => void }) {
+/**
+ * Memoized: the app shell re-renders on every navigation (it holds the routed
+ * content), and the sidebar's props stay the same. What changes with the route
+ * is read below, as close as possible to where it shows.
+ */
+export const Sidebar = memo(function Sidebar({ onSearch }: { onSearch: () => void }) {
   const { collapsed, setCollapsed } = useSidebarCollapsed();
-  const navigate = useNavigate();
   const isMobile = useIsMobile();
   const sidebarRef = useRef<HTMLElement>(null);
-  const [selectedFeatureId, setSelectedFeatureId] = useState<number | null>(null);
-  const { activeProjectId, effectiveFeatureId } = useSidebarActiveIds(selectedFeatureId);
-  useSidebarKeyboardNavigation(sidebarRef, navigate, effectiveFeatureId);
+  useSidebarRowShortcuts();
+  useBrowserActivityBridge();
+  const displayAttributes = useSidebarDisplayAttributes();
+  useSidebarHighlightAttribute(sidebarRef);
+  const typeToFilter = useSidebarOption("typeToFilter");
+  const showsSamples = useSidebarShowsSamples();
 
   return (
-    <aside
-      data-app-sidebar
-      ref={sidebarRef}
-      aria-hidden={!isMobile && collapsed ? true : undefined}
-      inert={!isMobile && collapsed ? true : undefined}
-      // Safe-area insets pad the content here (not the mobile drawer wrapper) so
-      // `bg-sidebar` reaches the screen edges while the header/footer clear the
-      // notch and home indicator. The `env()` values are 0 on desktop, so this
-      // is a no-op outside fullscreen/standalone mobile.
-      className={cn(
-        "glass-surface flex h-full flex-col border-r border-border/60 bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]",
-        !isMobile && "transition-[opacity,transform] duration-[220ms] ease-[var(--ease-fluid)]",
-        !isMobile && collapsed && "pointer-events-none -translate-x-2 opacity-0",
-      )}
-    >
-      <SidebarHeader onCollapse={() => setCollapsed(true)} />
-      {/* Flex column so the tree gets the *remaining* height (not 100%, which
+    <SidebarConfigProvider>
+      <SidebarActiveFeatureProvider>
+        <ShortcutHintsProvider enabled={!collapsed}>
+          <SidebarKeyboardNavigation sidebarRef={sidebarRef} />
+          <aside
+            data-app-sidebar
+            {...displayAttributes}
+            ref={sidebarRef}
+            onKeyDown={typeToFilter ? handleSidebarTypeToFilter : undefined}
+            aria-hidden={!isMobile && collapsed ? true : undefined}
+            inert={!isMobile && collapsed ? true : undefined}
+            // Safe-area insets pad the content here (not the mobile drawer wrapper) so
+            // `bg-sidebar` reaches the screen edges while the header/footer clear the
+            // notch and home indicator. The `env()` values are 0 on desktop, so this
+            // is a no-op outside fullscreen/standalone mobile.
+            className={cn(
+              "glass-surface flex h-full flex-col border-r border-border/60 bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]",
+              !isMobile &&
+                "transition-[opacity,transform] duration-[220ms] ease-[var(--ease-fluid)]",
+              !isMobile && collapsed && "pointer-events-none -translate-x-2 opacity-0",
+            )}
+          >
+            <SidebarHeader onCollapse={() => setCollapsed(true)} />
+            {/* Flex column so the scroller gets the *remaining* height (not 100%, which
           overflows past the search bar and clips the scroll area's bottom). */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2">
-        <div className="mb-2 shrink-0 px-1">
-          <SidebarSearchButton onSearch={onSearch} />
-        </div>
-        {/* The unified agents grid is desktop-only — hide its entry on phones.
-            Schedules is a plain list, so it works everywhere. */}
-        <div className="mb-2 flex shrink-0 flex-col gap-0.5 px-1">
-          {!isMobile && <UnifiedAgentsSidebarLink />}
-          <SchedulesSidebarLink />
-        </div>
-        <SidebarPinnedConversations
-          activeFeatureId={effectiveFeatureId}
-          onSelectFeature={setSelectedFeatureId}
-        />
-        <div className="min-h-0 flex-1">
-          <ProjectTree
-            activeProjectId={activeProjectId}
-            activeFeatureId={effectiveFeatureId}
-            onSelectFeature={setSelectedFeatureId}
-          />
-        </div>
-      </div>
-      <SidebarFooter />
-    </aside>
+            <SidebarDisplayOptionsHost collapsed={!isMobile && collapsed}>
+              <SidebarSampleProvider enabled={showsSamples}>
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2">
+                  <div className="mb-2 shrink-0 px-1">
+                    <SidebarSearchButton onSearch={onSearch} />
+                  </div>
+                  {/* The unified agents grid is desktop-only: a phone's "Agents" is the
+            inbox on the home page, first. Schedules is a plain list, so it works everywhere. */}
+                  <div data-sidebar-nav-links className="mb-2 flex shrink-0 flex-col gap-0.5 px-1">
+                    {isMobile && <PhoneInboxSidebarLink />}
+                    <MarketplaceSidebarLink />
+                    {!isMobile && <UnifiedAgentsSidebarLink />}
+                    <SchedulesSidebarLink />
+                  </div>
+                  <SidebarSampleBanner />
+                  {!showsSamples && <SidebarFilterInput />}
+                  <ActiveAttentionShortcuts>
+                    <SidebarRowActionsProvider>
+                      {/* One scroller for the blocks and the projects, so every block stays
+                  reachable however many are open, on a phone as on desktop. */}
+                      <ScrollArea data-sidebar-scroll className="min-h-0 min-w-0 flex-1">
+                        <div className="flex min-w-0 flex-col pb-2">
+                          <ActiveSidebarSections showsSamples={showsSamples} />
+                        </div>
+                      </ScrollArea>
+                    </SidebarRowActionsProvider>
+                  </ActiveAttentionShortcuts>
+                </div>
+              </SidebarSampleProvider>
+            </SidebarDisplayOptionsHost>
+            <SidebarFooter anchorsToasts={!isMobile && !collapsed} />
+            <SidebarRenameDialog />
+            <ActivePendingGateHost />
+          </aside>
+        </ShortcutHintsProvider>
+      </SidebarActiveFeatureProvider>
+    </SidebarConfigProvider>
   );
-}
-
-function useSidebarActiveIds(selectedFeatureId: number | null): {
-  activeProjectId: number | null;
-  effectiveFeatureId: number | null;
-} {
-  const routerState = useRouterState();
-  const routeParams = (routerState.location.pathname.match(
-    /\/projects\/(\d+)(?:\/features\/(\d+))?/,
-  ) ?? []) as string[];
-  const activeProjectId = routeParams[1]
-    ? Number(routeParams[1])
-    : routerState.location.search?.projectId
-      ? Number(routerState.location.search.projectId)
-      : null;
-  const activeFeatureId = routeParams[2]
-    ? Number(routeParams[2])
-    : routerState.location.search?.featureId
-      ? Number(routerState.location.search.featureId)
-      : null;
-
-  return { activeProjectId, effectiveFeatureId: activeFeatureId ?? selectedFeatureId };
-}
-
-function useSidebarKeyboardNavigation(
-  sidebarRef: RefObject<HTMLElement | null>,
-  navigate: ReturnType<typeof useNavigate>,
-  activeFeatureId: number | null,
-): void {
-  const getNavItems = (): HTMLElement[] => {
-    if (!sidebarRef.current) return [];
-    return Array.from(sidebarRef.current.querySelectorAll("[data-nav-item]")) as HTMLElement[];
-  };
-
-  const moveFocus = (direction: "up" | "down"): void => {
-    const items = getNavItems();
-    if (items.length === 0) return;
-
-    const currentIndex = items.findIndex((el) => el === document.activeElement);
-    let nextIndex: number;
-    if (currentIndex === -1) {
-      nextIndex = direction === "down" ? 0 : items.length - 1;
-    } else if (direction === "down") {
-      nextIndex = currentIndex >= items.length - 1 ? 0 : currentIndex + 1;
-    } else {
-      nextIndex = currentIndex <= 0 ? items.length - 1 : currentIndex - 1;
-    }
-    items[nextIndex].focus({ focusVisible: true } as FocusOptions);
-  };
-
-  // CMD+OPT+DOWN: move focus down in the sidebar
-  useShortcut("sidebar-focus-down", (e) => {
-    if (getActiveFocusZone() !== "left-sidebar") return;
-    e.preventDefault();
-    moveFocus("down");
-  });
-
-  // CMD+OPT+UP: move focus up in the sidebar
-  useShortcut("sidebar-focus-up", (e) => {
-    if (getActiveFocusZone() !== "left-sidebar") return;
-    e.preventDefault();
-    moveFocus("up");
-  });
-
-  // Enter: navigate to the focused item. `enableOnFormTags: false` so
-  // hitting Enter inside the project rename input commits the rename
-  // instead of stealing the keystroke for navigation.
-  useShortcut(
-    "sidebar-activate",
-    (e) => {
-      if (getActiveFocusZone() !== "left-sidebar") return;
-      const focused = document.activeElement as HTMLElement | null;
-      if (!focused?.hasAttribute("data-nav-item")) return;
-      e.preventDefault();
-
-      const type = focused.getAttribute("data-nav-type");
-      const id = focused.getAttribute("data-nav-id");
-      const projectId = focused.getAttribute("data-nav-project-id");
-
-      if (type === "feature" && id && projectId) {
-        const focusTab = getFocusedTabForFeature(activeFeatureId);
-        void navigate({
-          to: "/projects/$projectId/features/$featureId",
-          params: { projectId, featureId: id },
-          search: focusTab ? { focusTab } : undefined,
-        });
-      } else if (type === "project" && id) {
-        // Toggle expand by clicking the project button
-        focused.click();
-      } else if (type === "agents") {
-        void navigate({ to: "/agents" });
-      } else if (type === "schedules") {
-        void navigate({ to: "/schedules" });
-      }
-    },
-    { enableOnFormTags: false, enableOnContentEditable: false },
-  );
-}
+});
 
 function SidebarSearchButton({ onSearch }: { onSearch: () => void }): ReactElement {
+  const { t } = useUiTranslation();
   const terminalFocused = useIsTerminalFocusActive();
-  const title = terminalFocused ? "Search unavailable while terminal is focused" : "Search (⌘K)";
+  const searchCombo = useShortcutLabel("command-palette");
+  const title = terminalFocused
+    ? t(
+        "sidebar.searchUnavailableWhileTerminalIsFocused",
+        "Search unavailable while terminal is focused",
+      )
+    : t("sidebar.searchWithShortcut", "Search ({{shortcut}})", { shortcut: searchCombo });
   return (
     <button
       type="button"
       onClick={onSearch}
       title={title}
       className={cn(
-        "flex w-full items-center gap-2 rounded-md border border-border/60 bg-background/40 px-2 py-1.5",
+        "flex w-full items-center gap-2 rounded-md border border-border/60 bg-background/40 px-2 py-1.5 phone:min-h-11",
         "text-sm text-muted-foreground outline-none transition-colors",
         "hover:bg-accent/50 hover:text-foreground focus-visible:bg-accent focus-visible:outline-none",
       )}
     >
       <Search className="size-3.5 shrink-0" />
-      <span className="min-w-0 flex-1 truncate text-left">Search</span>
+      <span className="min-w-0 flex-1 truncate text-left">
+        {t("sidebar.searchButton", "Search")}
+      </span>
       {terminalFocused ? (
-        <InactiveShortcutHint />
+        <KeyboardOnlyShortcutHint keys={[]} disabled />
       ) : (
-        <KbdShortcut keys={["cmd", "K"]} variant="hint" />
+        <ResolvedShortcutHint shortcutId="command-palette" />
       )}
     </button>
   );
 }
 
+/** A boolean, so focus moving between other zones (every conversation switch) renders nothing. */
 function useIsTerminalFocusActive(): boolean {
-  const [activeFocusZone, setActiveFocusZone] = useState<string | null>(() => getActiveFocusZone());
+  const [terminalFocused, setTerminalFocused] = useState(() => getActiveFocusZone() === "terminal");
 
   useEffect(() => {
     let timeoutId = 0;
-    const refresh = (): void => setActiveFocusZone(getActiveFocusZone());
+    const refresh = (): void => setTerminalFocused(getActiveFocusZone() === "terminal");
     const refreshAfterFocusSettles = (): void => {
       window.clearTimeout(timeoutId);
       timeoutId = window.setTimeout(refresh, 0);
@@ -232,24 +200,19 @@ function useIsTerminalFocusActive(): boolean {
     };
   }, []);
 
-  return activeFocusZone === "terminal";
-}
-
-function InactiveShortcutHint(): ReactElement {
-  return (
-    <kbd className="inline-flex items-center justify-center gap-px rounded border border-current/25 bg-transparent px-1 py-0.5 text-[10px] font-mono font-medium leading-none text-current opacity-50">
-      <span className="leading-none">--</span>
-    </kbd>
-  );
+  return terminalFocused;
 }
 
 function SidebarHeader({ onCollapse }: { onCollapse: () => void }): ReactElement {
+  const { t } = useUiTranslation();
+  const toggleSidebarCombo = useShortcutLabel("toggle-sidebar");
   // Reserve a dedicated strip for the macOS traffic-light buttons (they sit
   // at ~y=12 inside `titleBarStyle: "hiddenInset"`) so the lockup below can
   // never overlap them. Browsers and other platforms have no window controls
   // here, so they skip the strip.
   return (
     <div
+      data-sidebar-header
       className={cn("titlebar-drag group flex flex-col", HAS_MAC_WINDOW_CONTROLS ? "h-18" : "h-16")}
     >
       {HAS_MAC_WINDOW_CONTROLS && <div className="h-8 shrink-0" />}
@@ -263,12 +226,14 @@ function SidebarHeader({ onCollapse }: { onCollapse: () => void }): ReactElement
           <Button
             variant="ghost"
             size="icon"
-            className="size-7"
-            title="Collapse sidebar (⌘B)"
+            className="size-7 phone:size-11"
+            title={t("sidebar.collapseWithShortcut", "Collapse sidebar ({{shortcut}})", {
+              shortcut: toggleSidebarCombo,
+            })}
             onClick={onCollapse}
           >
             <PanelLeftClose className="size-4" />
-            <span className="sr-only">Collapse sidebar</span>
+            <span className="sr-only">{t("sidebar.collapseSidebar", "Collapse sidebar")}</span>
           </Button>
         </div>
       </div>
@@ -277,6 +242,7 @@ function SidebarHeader({ onCollapse }: { onCollapse: () => void }): ReactElement
 }
 
 function SidebarFullscreenButton(): ReactElement | null {
+  const { t } = useUiTranslation();
   const isMobile = useIsMobile();
   const { supported, isFullscreen, isStandalone, toggle } = useFullscreen();
   // Phones only, and not when already chromeless (installed / Add-to-Home-Screen).
@@ -289,7 +255,11 @@ function SidebarFullscreenButton(): ReactElement | null {
         data-nav-item
         onClick={toggle}
         className={cn(SIDEBAR_FOOTER_PILL_CLASS, "text-foreground/80")}
-        title={isFullscreen ? "Exit full screen" : "Full screen"}
+        title={
+          isFullscreen
+            ? t("sidebar.exitFullScreen", "Exit full screen")
+            : t("sidebar.fullScreen", "Full screen")
+        }
       >
         <span className="flex items-center gap-2">
           {isFullscreen ? (
@@ -297,7 +267,11 @@ function SidebarFullscreenButton(): ReactElement | null {
           ) : (
             <Maximize className="size-4 shrink-0" />
           )}
-          <span>{isFullscreen ? "Exit full screen" : "Full screen"}</span>
+          <span>
+            {isFullscreen
+              ? t("sidebar.exitFullScreen", "Exit full screen")
+              : t("sidebar.fullScreen", "Full screen")}
+          </span>
         </span>
       </button>
     );
@@ -310,6 +284,10 @@ function SidebarFullscreenButton(): ReactElement | null {
 }
 
 function AddToHomeScreenDialog(): ReactElement {
+  const { t, i18n } = useUiTranslation();
+  const locale = formattingLocale(i18n.language);
+  const stepNumber = (number: number) =>
+    t("sidebar.homeScreenStepNumber", "{{number}}.", { number: formatExactNumber(number, locale) });
   return (
     <Dialog>
       <DialogTrigger asChild>
@@ -317,72 +295,95 @@ function AddToHomeScreenDialog(): ReactElement {
           type="button"
           data-nav-item
           className={cn(SIDEBAR_FOOTER_PILL_CLASS, "text-foreground/80")}
-          title="Full screen"
+          title={t("sidebar.fullScreen", "Full screen")}
         >
           <span className="flex items-center gap-2">
             <Maximize className="size-4 shrink-0" />
-            <span>Full screen</span>
+            <span>{t("sidebar.fullScreen", "Full screen")}</span>
           </span>
         </button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Add to Home Screen</DialogTitle>
+          <DialogTitle>{t("sidebar.addToHomeScreen", "Add to Home Screen")}</DialogTitle>
           <DialogDescription>
-            iPhone browsers can’t go full screen from a web page. Add Cadencr to your Home Screen to
-            run it full screen, like an app.
+            {t(
+              "sidebar.iosFullscreenInstructions",
+              "iPhone browsers can’t go full screen from a web page. Add Cadencr to your Home Screen to run it full screen, like an app.",
+            )}
           </DialogDescription>
         </DialogHeader>
         <ol className="space-y-3 text-sm">
           <li className="flex items-center gap-2">
-            <span className="font-medium text-foreground">1.</span>
+            <span className="font-medium text-foreground">{stepNumber(1)}</span>
             <span>
-              Tap the <Share className="inline size-4 -translate-y-px" aria-label="Share" /> Share
-              button in your browser’s toolbar.
+              <UiTrans
+                i18nKey="sidebar.tapShare"
+                defaults="Tap the <icon/> Share button in your browser’s toolbar."
+                components={{
+                  icon: <Share className="inline size-4 -translate-y-px" aria-hidden />,
+                }}
+              />
             </span>
           </li>
           <li className="flex items-center gap-2">
-            <span className="font-medium text-foreground">2.</span>
+            <span className="font-medium text-foreground">{stepNumber(2)}</span>
             <span>
-              Scroll down and choose{" "}
-              <span className="font-medium text-foreground">Add to Home Screen</span>.
+              <UiTrans
+                i18nKey="sidebar.chooseAddToHomeScreen"
+                defaults="Scroll down and choose <action>Add to Home Screen</action>."
+                components={{ action: <span className="font-medium text-foreground" /> }}
+              />
             </span>
           </li>
           <li className="flex items-center gap-2">
-            <span className="font-medium text-foreground">3.</span>
+            <span className="font-medium text-foreground">{stepNumber(3)}</span>
             <span>
-              Open <span className="font-medium text-foreground">Cadencr</span> from the new icon —
-              it opens full screen.
+              <UiTrans
+                i18nKey="sidebar.openHomeScreenIcon"
+                defaults="Open <app>Cadencr</app> from the new icon — it opens full screen."
+                components={{ app: <span className="font-medium text-foreground" /> }}
+              />
             </span>
           </li>
         </ol>
         <p className="text-xs text-muted-foreground">
-          The first time you open it from the Home Screen, you’ll pair this device once more.
+          {t(
+            "sidebar.homeScreenPairing",
+            "The first time you open it from the Home Screen, you’ll pair this device once more.",
+          )}
         </p>
       </DialogContent>
     </Dialog>
   );
 }
 
-function SidebarFooter(): ReactElement {
+function SidebarFooter({ anchorsToasts }: { anchorsToasts: boolean }): ReactElement {
+  const { t } = useUiTranslation();
+  const settingsRowRef = useRef<HTMLDivElement>(null);
+  useToastAnchor(settingsRowRef, anchorsToasts);
   return (
-    <div className="flex flex-col items-center gap-1 py-2">
+    <div data-sidebar-footer className="flex flex-col items-center gap-1 py-2">
       <SidebarFullscreenButton />
       <SidebarPushButton />
       <SidebarUpdateButton />
       <StorageMaintenanceProgress />
-      <div className="flex w-[90%] items-center gap-1.5">
+      <div
+        ref={settingsRowRef}
+        data-sidebar-settings-row
+        className="flex w-[90%] items-center gap-1.5"
+      >
         <Link
           to="/settings"
           data-nav-item
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-pill)] border border-transparent px-3 py-1.5 text-xs text-foreground/80 transition-colors",
+            "flex min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-pill)] border border-transparent px-3 py-1.5 text-xs text-foreground/80 transition-colors phone:min-h-11",
             "hover:border-border hover:bg-accent hover:text-foreground",
             "focus-visible:border-border focus-visible:bg-accent focus-visible:outline-none focus-visible:text-foreground",
           )}
         >
           <Settings className="size-4 shrink-0" />
-          <span>Settings</span>
+          <span>{t("settings.nav.title", "Settings")}</span>
         </Link>
         <RemoteAccessButton />
         <span className="flex shrink-0 items-center gap-1.5 px-1 text-[10px] text-muted-foreground tabular-nums">
