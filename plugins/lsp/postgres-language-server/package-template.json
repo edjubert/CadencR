@@ -1,0 +1,71 @@
+{
+  "kind": "lsp",
+  "package": {
+    "host": {
+      "compatibility": {
+        "min_app_version": "0.16.1"
+      },
+      "publisher": "merkr-software"
+    },
+    "lsp": {
+      "args": [
+        "lsp-proxy"
+      ],
+      "description": "SQL completions, navigation, diagnostics, linting and type checking using the Supabase community Postgres language server (postgrestools) 0.28.2.",
+      "distribution": {
+        "binary": {
+          "darwin-aarch64": {
+            "archive": "https://github.com/merkr-software/CadencR/releases/download/lsp-postgres-language-server-v0.1.0/lsp-postgres-language-server-0.1.0-darwin-aarch64.tar.gz",
+            "entry": "postgres-language-server",
+            "entry_sha256": "8473b76548cdd1de9d611cb2fb2d16fb425ef94ebbb616e4759b98d16d1bcea3",
+            "entry_size": 26489680,
+            "macos_min_version": "11.0.0",
+            "runtime": "native",
+            "sha256": "ace9cd652bda327f533e02c1582c347405889156b0e9aa0a98ebe020a717c729",
+            "size": 8217993
+          },
+          "darwin-x86_64": {
+            "archive": "https://github.com/merkr-software/CadencR/releases/download/lsp-postgres-language-server-v0.1.0/lsp-postgres-language-server-0.1.0-darwin-x86_64.tar.gz",
+            "entry": "postgres-language-server",
+            "entry_sha256": "8fe2920f9e5b5bb5d6f2620939b1f874860b6c3475609917d45c0b1da51e20b0",
+            "entry_size": 27181760,
+            "macos_min_version": "10.12.0",
+            "runtime": "native",
+            "sha256": "5cc512445eed8d919f0f968aecf94c8f6621467806f160279a3c39300b65b683",
+            "size": 8498725
+          },
+          "linux-x86_64": {
+            "archive": "https://github.com/merkr-software/CadencR/releases/download/lsp-postgres-language-server-v0.1.0/lsp-postgres-language-server-0.1.0-linux-x86_64.tar.gz",
+            "entry": "postgres-language-server",
+            "entry_sha256": "82ff82e39be65824378afa5d02626a1b42e8d8e48f97cb4938e4d477c8a9be52",
+            "entry_size": 28907544,
+            "runtime": "native",
+            "sha256": "8303e495965191075d21b101661638122fd1aab628b5258e0137f6f2b319c13f",
+            "size": 8888939
+          }
+        }
+      },
+      "id": "postgres-language-server",
+      "initialization_options": {},
+      "languages": [
+        {
+          "extensions": [
+            "sql"
+          ],
+          "filenames": [],
+          "id": "sql"
+        }
+      ],
+      "license": "MIT",
+      "name": "Postgres language server",
+      "protocol_version": 1,
+      "repository": "https://github.com/merkr-software/CadencR",
+      "role": "type_checker",
+      "root_markers": [
+        "postgres-language-server.jsonc",
+        ".git"
+      ],
+      "version": "0.1.0"
+    }
+  }
+}

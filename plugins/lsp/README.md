@@ -1,6 +1,6 @@
 # Marketplace language servers
 
-The catalog preparation covers the 17 previously available servers and eight
+The catalog preparation covers the 17 previously available servers and nine
 additional servers. Package releases target Cadencr **0.16.1 or newer**.
 Recipes and qualification artifacts are candidates, not publication authority.
 
@@ -33,6 +33,7 @@ Recipes and qualification artifacts are candidates, not publication authority.
 | `terraform-ls` | Terraform | Native | Additional |
 | `taplo` | TOML | Native | Additional |
 | `marksman` | Markdown | Native | Additional |
+| `postgres-language-server` | SQL | Native | Additional |
 
 Exact language associations, root markers, arguments, versions, upstream hashes
 and required project configuration live in each recipe. Native recipes are in
@@ -76,6 +77,7 @@ outside that evidence.
 | `lua-language-server` | `11.0.0` | `10.12.0` |
 | `marksman` | `12.0.0` | `12.0.0` |
 | `oxlint` | `11.0.0` | `10.12.0` |
+| `postgres-language-server` | `11.0.0` | `10.12.0` |
 | `ruff` | `11.0.0` | `10.12.0` |
 | `rust-analyzer` | `15.0.0` | `15.0.0` |
 | `taplo` | `11.0.0` | `10.12.0` |

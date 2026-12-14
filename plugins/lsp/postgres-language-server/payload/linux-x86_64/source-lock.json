@@ -1,0 +1,43 @@
+{
+    "schema_version": 2,
+    "id": "postgres-language-server",
+    "package_version": "0.1.0",
+    "min_app_version": "0.16.1",
+    "runtime": "native",
+    "entry": "postgres-language-server",
+    "target": "linux-x86_64",
+    "sources": [
+        {
+            "name": "postgres-language-server",
+            "version": "0.28.2",
+            "url": "https://github.com/supabase-community/postgres-language-server/releases/download/0.28.2/postgrestools_x86_64-unknown-linux-gnu",
+            "sha256": "82ff82e39be65824378afa5d02626a1b42e8d8e48f97cb4938e4d477c8a9be52",
+            "destination": ".",
+            "expanded_size": 28907544,
+            "files": [
+                {
+                    "path": "postgres-language-server",
+                    "sha256": "82ff82e39be65824378afa5d02626a1b42e8d8e48f97cb4938e4d477c8a9be52",
+                    "size": 28907544,
+                    "mode": "100755"
+                }
+            ]
+        },
+        {
+            "name": "supabase-community/postgres-language-server-LICENSE",
+            "version": "0.28.2",
+            "url": "https://raw.githubusercontent.com/supabase-community/postgres-language-server/0.28.2/LICENSE",
+            "sha256": "fcd3687f0b40662b0abd423979f75484d54e0e4e2b8d0d74a6b2662efeeee375",
+            "destination": ".",
+            "expanded_size": 1077,
+            "files": [
+                {
+                    "path": "licenses/LICENSE",
+                    "sha256": "fcd3687f0b40662b0abd423979f75484d54e0e4e2b8d0d74a6b2662efeeee375",
+                    "size": 1077,
+                    "mode": "100644"
+                }
+            ]
+        }
+    ]
+}
