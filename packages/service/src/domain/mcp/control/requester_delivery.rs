@@ -43,7 +43,9 @@ pub(super) async fn deliver_gate(
     .await
 }
 
-async fn deliver(
+/// Record `envelope` in the requester's transcript as sent by the responder,
+/// then hand it to the requester's agent.
+pub(super) async fn deliver(
     state: &AppState,
     responder: &SessionScope,
     requester: &SessionScope,
@@ -61,9 +63,8 @@ async fn deliver(
         message_uuid,
     )
     .await?;
-    let message_uuid = uuid::Uuid::parse_str(&persisted.message_uuid).map_err(|_| {
-        AppError::Internal("persisted user message returned an invalid UUID".to_string())
-    })?;
+    let message_uuid = uuid::Uuid::parse_str(&persisted.message_uuid)
+        .map_err(|_| AppError::internal("persisted user message returned an invalid UUID"))?;
     dispatch_generated_prompt(
         state,
         requester.feature_id,

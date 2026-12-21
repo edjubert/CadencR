@@ -5,13 +5,14 @@ use rmcp::{
     handler::server::ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, ErrorData, ListToolsResult,
-        PaginatedRequestParams, ServerInfo, Tool,
+        PaginatedRequestParams, ServerConfig, Tool,
     },
     service::{RequestContext, RoleServer},
 };
 use serde_json::json;
 
 use crate::domain::mcp::context::McpContext;
+use crate::domain::mcp::settings_tool::SettingsTool;
 use crate::domain::mcp::tools::workspace::run_workspace_tool;
 
 use super::server_info;
@@ -26,13 +27,15 @@ impl WorkspaceServer {
     }
 }
 
-const WORKSPACE_TOOL_NAMES: [&str; 6] = [
+pub(super) const WORKSPACE_TOOL_NAMES: [&str; 8] = [
     "workspace_list_projects",
     "workspace_read_session",
     "workspace_read_sessions",
     "workspace_session_graph",
     "workspace_recent_activity",
     "workspace_send_session_message",
+    "workspace_get_settings",
+    "workspace_update_settings",
 ];
 
 fn make_tool(name: &'static str, description: &'static str, schema: serde_json::Value) -> Tool {
@@ -50,7 +53,7 @@ fn tools() -> Vec<Tool> {
 
 fn tool_description(name: &str) -> &'static str {
     match name {
-        "workspace_list_projects" => "List CadencR projects visible to workspace MCP search.",
+        "workspace_list_projects" => "List CadencR projects (ids and paths).",
         "workspace_read_session" => "Read a CadencR session by id with project metadata.",
         "workspace_read_sessions" => {
             "Search CadencR sessions and messages across projects with filters."
@@ -60,7 +63,13 @@ fn tool_description(name: &str) -> &'static str {
         }
         "workspace_recent_activity" => "Read recent CadencR activity across projects.",
         "workspace_send_session_message" => {
-            "Send a provenance-tracked message to a session in any CadencR project. Delivery steers the active target turn by default; request next_turn explicitly only when delayed handling is intentional."
+            "Send a provenance-tracked message to a session in any CadencR project. It steers the active target turn by default."
+        }
+        "workspace_get_settings" => {
+            super::settings_schema::get_description(SettingsTool::Workspace)
+        }
+        "workspace_update_settings" => {
+            super::settings_schema::update_description(SettingsTool::Workspace)
         }
         _ => "Search CadencR workspace history.",
     }
@@ -122,6 +131,10 @@ fn tool_schema(name: &str) -> serde_json::Value {
         "workspace_send_session_message" => super::send_message_schema::schema(
             "Target session id in any CadencR project, including a cross-project worker.",
         ),
+        "workspace_get_settings" => super::settings_schema::get_schema(SettingsTool::Workspace),
+        "workspace_update_settings" => {
+            super::settings_schema::update_schema(SettingsTool::Workspace)
+        }
         _ => json!({ "type": "object", "properties": {} }),
     };
     document_schema(name, schema)
@@ -142,41 +155,34 @@ fn document_schema(tool_name: &str, mut schema: serde_json::Value) -> serde_json
 
 fn property_description(tool_name: &str, property: &str) -> String {
     match property {
-        "session_id" => "Session id to read or use as the graph anchor.".into(),
-        "query" => "Full-text search query for matching session messages.".into(),
-        "roles" => "Optional message role filters such as user, assistant, or tool.".into(),
-        "message_types" => {
-            "Optional message_type filters such as text, tool_call, or tool_result.".into()
-        }
-        "after_message_id" => "Return messages after this message id.".into(),
-        "before_message_id" => "Return messages before this message id.".into(),
-        "include_metadata" => "Include project/session/message provenance metadata.".into(),
-        "limit" => {
-            "Maximum number of rows/messages to return; tools clamp oversized values.".into()
-        }
-        "project_ids" => "Restrict search to these project ids.".into(),
+        "session_id" => "Session id to read, or graph anchor.".into(),
+        "query" => "Full-text search query.".into(),
+        "roles" => "Message roles to keep, e.g. user, assistant, tool.".into(),
+        "message_types" => "message_type values to keep, e.g. text, tool_call, tool_result.".into(),
+        "after_message_id" => "Messages after this id.".into(),
+        "before_message_id" => "Messages before this id.".into(),
+        "include_metadata" => "Include provenance metadata.".into(),
+        "limit" => "Maximum rows/messages (clamped).".into(),
+        "project_ids" => "Only these project ids.".into(),
         "providers" => {
-            "Restrict sessions by canonical provider id, e.g. claude_code, codex_cli, cursor, opencode."
-                .into()
+            "Only these provider ids, e.g. claude_code, codex_cli, cursor, opencode.".into()
         }
-        "models" => "Restrict sessions by persisted model id.".into(),
-        "statuses" => "Restrict sessions by status, e.g. running, paused, completed.".into(),
-        "tool_names" => "Restrict results to messages using these tool names.".into(),
-        "created_after" => "Only include messages created at or after this timestamp.".into(),
-        "created_before" => "Only include messages created before this timestamp.".into(),
-        "cursor" => "Cursor object returned by the previous page.".into(),
-        "snippet_chars" => "Maximum characters to include in each result snippet.".into(),
+        "models" => "Only these model ids.".into(),
+        "statuses" => "Only these session statuses, e.g. running, paused, completed.".into(),
+        "tool_names" => "Only messages using these tools.".into(),
+        "created_after" => "Messages created at or after this timestamp.".into(),
+        "created_before" => "Messages created before this timestamp.".into(),
+        "cursor" => "The previous page's next_cursor, unchanged.".into(),
+        "snippet_chars" => "Maximum characters per result snippet.".into(),
         _ => format!("Input parameter `{property}` for {tool_name}."),
     }
 }
 
 impl ServerHandler for WorkspaceServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         server_info("cadencr-workspace")
     }
 
-    /// Restrict negotiation to the shared Cadencr version list, which
-    /// excludes `2026-07-28` (issue #208).
     fn supported_protocol_versions(
         &self,
     ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
@@ -188,26 +194,20 @@ impl ServerHandler for WorkspaceServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools())))
+        std::future::ready(Ok(super::tool_list_result(&self.ctx, tools())))
     }
 
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        async move {
-            let args = request
-                .arguments
-                .as_ref()
-                .map(|m| serde_json::Value::Object(m.clone()))
-                .unwrap_or(serde_json::Value::Null);
-            Ok(
-                run_workspace_tool(request.name.as_ref(), args, self.ctx.clone())
-                    .await
-                    .into(),
-            )
-        }
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = super::normalize_tool_args(request.arguments);
+        Ok(
+            run_workspace_tool(request.name.as_ref(), args, self.ctx.clone())
+                .await
+                .into(),
+        )
     }
 }
 

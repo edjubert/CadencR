@@ -1,4 +1,4 @@
-import { QueryClient, type Query } from "@tanstack/react-query";
+import { QueryClient, type InvalidateOptions, type Query } from "@tanstack/react-query";
 import { createSyncStoragePersister } from "@tanstack/query-sync-storage-persister";
 import { CACHE_VERSION } from "./persistedQueries";
 
@@ -53,14 +53,30 @@ export function invalidateByUrlPrefix(
 export function invalidateByExactUrl(
   client: QueryClient,
   url: string | readonly string[],
+  options?: InvalidateOptions,
 ): Promise<void> {
   const urls = typeof url === "string" ? new Set([url]) : new Set(url);
-  return client.invalidateQueries({
-    predicate: (query) => {
-      const head = query.queryKey[0];
-      return typeof head === "string" && urls.has(head);
+  return client.invalidateQueries(
+    {
+      predicate: (query) => {
+        const head = query.queryKey[0];
+        return typeof head === "string" && urls.has(head);
+      },
     },
-  });
+    options,
+  );
+}
+
+/**
+ * Run once the persisted cache is restored. Restored entries are placeholders
+ * from a past run: push events emitted while the app was closed never reached
+ * them, and a `staleTime: Infinity` query would otherwise keep them forever
+ * (the persister re-stamps its 24 h max age on every write, so age is no
+ * guard). Invalidating keeps them on screen while each one refetches as soon
+ * as it is observed.
+ */
+export function revalidateRestoredQueries(): Promise<void> {
+  return queryClient.invalidateQueries();
 }
 
 /**

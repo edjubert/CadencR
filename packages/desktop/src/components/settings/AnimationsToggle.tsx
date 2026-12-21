@@ -1,4 +1,4 @@
-import { Sparkles } from "lucide-react";
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { SettingsSwitchRow } from "./SettingsSwitchRow";
 import { useAnimationsEnabled } from "@/lib/animations/animations-setting";
 
@@ -9,21 +9,27 @@ import { useAnimationsEnabled } from "@/lib/animations/animations-setting";
  * explicit override into the `animations_enabled` workspace setting.
  */
 export function AnimationsToggle({ divided }: { divided?: boolean }): React.JSX.Element {
-  const { enabled, systemReducedMotion, setEnabled, isLoading } = useAnimationsEnabled();
+  const { t } = useUiTranslation();
+  const { enabled, systemReducedMotion, setEnabled, isLoading, isSaving } = useAnimationsEnabled();
 
   const description = systemReducedMotion
-    ? "Smooth fades and slides across menus, dialogs, and panels. Your system requests reduced motion, so animations are off by default."
-    : "Smooth fades and slides across menus, dialogs, and panels. Disable for an instant, motion-free UI.";
+    ? t(
+        "appearance.animations.reducedMotionDescription",
+        "Smooth fades and slides across menus, dialogs, and panels. Your system requests reduced motion, so animations are off by default.",
+      )
+    : t(
+        "appearance.animations.description",
+        "Smooth fades and slides across menus, dialogs, and panels. Disable for an instant, motion-free UI.",
+      );
 
   return (
     <SettingsSwitchRow
-      icon={<Sparkles className="size-4" />}
-      iconTint="purple"
-      label="Fluid animations"
+      label={t("appearance.animations.label", "Fluid animations")}
       description={description}
       checked={enabled}
       onCheckedChange={setEnabled}
       disabled={isLoading}
+      saving={isSaving}
       divided={divided}
     />
   );

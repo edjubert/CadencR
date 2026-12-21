@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AgentBlockData } from "./AgentBlock";
-import { collapseTurnsToSummary } from "./agentStreamSummary";
+import type { AgentBlockData } from "@/types/agent-block";
+import { collapseTurnsToSummary } from "@/lib/agent-stream-summary";
 import { buildToolChips } from "./agentStreamToolChips";
 import { upsertCanonicalUserMessage } from "@/stores/ws-user-message-reconciliation";
 
@@ -26,6 +26,33 @@ function summaryOf(blocks: AgentBlockData[]): Record<string, number> {
 }
 
 describe("collapseTurnsToSummary", () => {
+  it.each(["", " \n\t"])("ignores trailing empty text %j before compaction", (empty) => {
+    const divider: AgentBlockData = { id: "compact", type: "compact_divider", content: "" };
+    const blocks = [user("u"), tool("tool", "Read"), text("answer"), text("empty", empty), divider];
+    const result = collapseTurnsToSummary(blocks);
+    expect(result.map((block) => block.id)).toEqual([
+      "u",
+      "tool-summary-tool",
+      "answer",
+      "compact",
+    ]);
+    expect(result[1].childBlocks?.map((block) => block.id)).toEqual(["tool", "empty"]);
+    expect(
+      collapseTurnsToSummary([user("u"), text("answer"), text("empty", empty)]).map(
+        (block) => block.id,
+      ),
+    ).toEqual(["u", "answer"]);
+  });
+
+  it("preserves active placeholders and removes empty-only final messages when idle", () => {
+    const blocks = [user("u"), tool("tool", "Read"), text("empty", "")];
+    expect(collapseTurnsToSummary(blocks, { activeStreaming: true })).toEqual(blocks);
+    expect(collapseTurnsToSummary(blocks).map((block) => block.type)).toEqual([
+      "user_message",
+      "tool_summary",
+    ]);
+  });
+
   it("folds a turn's tool calls into one recap before the final text", () => {
     const result = collapseTurnsToSummary([
       user("u1"),
@@ -38,6 +65,98 @@ describe("collapseTurnsToSummary", () => {
     expect(result.map((b) => b.type)).toEqual(["user_message", "tool_summary", "text"]);
     expect(summaryOf(result)).toEqual({ Read: 2, Bash: 1 });
     expect(result[2].content).toBe("all done");
+  });
+
+  it("keeps the sub-agents a turn launched as their own rows around the recap", () => {
+    const result = collapseTurnsToSummary([
+      user("u"),
+      tool("explore", "Agent"),
+      tool("read", "Read"),
+      tool("review", "Task"),
+      text("answer"),
+    ]);
+    expect(result.map((block) => block.id)).toEqual([
+      "u",
+      "explore",
+      "tool-summary-read",
+      "review",
+      "answer",
+    ]);
+    expect(summaryOf(result)).toEqual({ Read: 1 });
+    expect(result[2].childBlocks?.map((block) => block.id)).toEqual(["read"]);
+  });
+
+  it("keeps a spawned conversation as its own row around the recap", () => {
+    const spawn = tool("spawn", "mcp__cadencr-project__project_spawn_session");
+    const result = collapseTurnsToSummary([user("u"), spawn, tool("read", "Read"), text("answer")]);
+    expect(result.map((block) => block.id)).toEqual(["u", "spawn", "tool-summary-read", "answer"]);
+    expect(summaryOf(result)).toEqual({ Read: 1 });
+  });
+
+  it("keeps a visual call as its own row around the recap", () => {
+    const visual = tool("visual", "mcp__cadencr-project__project_visual_edit");
+    const result = collapseTurnsToSummary([
+      user("u"),
+      tool("read", "Read"),
+      visual,
+      text("answer"),
+    ]);
+    expect(result.map((block) => block.id)).toEqual(["u", "tool-summary-read", "visual", "answer"]);
+    expect(summaryOf(result)).toEqual({ Read: 1 });
+    expect(result[1].childBlocks?.map((block) => block.id)).toEqual(["read"]);
+  });
+
+  it("counts a visual call that made no version in the recap; running and superseded ones stay", () => {
+    const old = {
+      ...tool("old", "mcp__cadencr-project__project_visual_create"),
+      toolUseId: "tu-old",
+    };
+    const failed = {
+      ...tool("failed", "mcp__cadencr-project__project_visual_edit"),
+      toolUseId: "tu-failed",
+    };
+    const running = {
+      ...tool("running", "mcp__cadencr-project__project_visual_edit"),
+      toolUseId: "tu-running",
+    };
+    const visuals = new Map([
+      ["tu-old", "superseded" as const],
+      ["tu-failed", "no-visual" as const],
+    ]);
+    const result = collapseTurnsToSummary(
+      [user("u"), old, tool("read", "Read"), failed, running, text("answer")],
+      { visuals },
+    );
+    expect(result.map((block) => block.id)).toEqual([
+      "u",
+      "old",
+      "tool-summary-read",
+      "running",
+      "answer",
+    ]);
+    expect(summaryOf(result)).toEqual({ Read: 1, "Editing visual": 1 });
+    expect(result[2].childBlocks?.map((block) => block.id)).toEqual(["read", "failed"]);
+  });
+
+  it("recaps a turn whose only visual call made no version", () => {
+    const failed = {
+      ...tool("failed", "mcp__cadencr-project__project_visual_edit"),
+      toolUseId: "tu-failed",
+    };
+    const visuals = new Map([["tu-failed", "no-visual" as const]]);
+    const result = collapseTurnsToSummary([user("u"), failed, text("answer")], { visuals });
+    expect(result.map((block) => block.id)).toEqual(["u", "tool-summary-failed", "answer"]);
+  });
+
+  it("keeps a turn's only visual without an empty recap", () => {
+    const visual = tool("visual", "mcp__cadencr-project__project_visual_create");
+    const result = collapseTurnsToSummary([user("u"), visual, text("answer")]);
+    expect(result.map((block) => block.id)).toEqual(["u", "visual", "answer"]);
+  });
+
+  it("keeps a turn's only sub-agent without an empty recap", () => {
+    const result = collapseTurnsToSummary([user("u"), tool("explore", "Agent"), text("answer")]);
+    expect(result.map((block) => block.id)).toEqual(["u", "explore", "answer"]);
   });
 
   it("keeps only the final text of a turn, dropping preamble text", () => {

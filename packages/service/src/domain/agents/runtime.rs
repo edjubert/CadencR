@@ -14,6 +14,17 @@ pub enum ProviderStatus {
     ComingSoon,
 }
 
+/// How a provider became available to this Cadencr process.
+///
+/// This is host-owned metadata rather than an ACP capability: installed agents
+/// cannot claim to be built-ins in their descriptor or handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderOrigin {
+    BuiltIn,
+    InstalledLocal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ModelCatalogEntry {
     pub id: String,
@@ -59,9 +70,17 @@ impl ModelCatalogEntry {
 pub struct ProviderCatalogEntry {
     pub id: String,
     pub label: String,
+    /// Connector-owned icon bytes, inlined as a bounded `data:image/...` URL.
+    /// Built-ins omit this and keep using their bundled renderer assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_data: Option<String>,
     pub status: ProviderStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    /// Set when `models` is the last catalog known because refreshing it
+    /// failed; carries why. `None` for a fresh catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
     pub models: Vec<ModelCatalogEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<ProviderModeCatalogEntry>,
@@ -79,8 +98,10 @@ impl ProviderCatalogEntry {
         Self {
             id: id.into(),
             label: label.into(),
+            icon_data: None,
             status: ProviderStatus::Unavailable,
             status_message: Some(message.into()),
+            refresh_error: None,
             models: Vec::new(),
             modes: Vec::new(),
             access_modes: Vec::new(),
@@ -95,12 +116,111 @@ pub struct ProviderModeCatalogEntry {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<ProviderModeAccent>,
+}
+
+/// A theme accent for a provider-declared permission mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderModeAccent {
+    Blue,
+    Green,
+    Yellow,
+    Violet,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AgentCatalogResponse {
     pub default_provider: String,
-    pub providers: Vec<ProviderCatalogEntry>,
+    pub providers: Vec<ProviderCatalogResponseEntry>,
+}
+
+/// A runtime catalog entry plus the host-owned source of its registration.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProviderCatalogResponseEntry {
+    #[serde(flatten)]
+    pub provider: ProviderCatalogEntry,
+    pub origin: ProviderOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_capability: Option<ProviderProfileCapability>,
+    /// A prompt sent while the agent works is delivered into the running turn
+    /// and acknowledged (steering). When false the composer queues it for
+    /// after the turn instead of promising a steer it can't confirm.
+    #[serde(default)]
+    pub steering_acknowledged: bool,
+    /// `/compact` is a session action Cadencr performs (manual compaction
+    /// through the live runtime) rather than text the runtime understands.
+    #[serde(default)]
+    pub compact_action: bool,
+    /// Terminal command that resumes a session outside Cadencr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<ProviderResumeCommand>,
+    /// Prompt content the provider accepts, as last negotiated over ACP
+    /// `initialize`. Absent until a runtime has been observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_capabilities: Option<ProviderPromptCapabilities>,
+}
+
+/// A program and argument vector; `{session_id}` is the only placeholder.
+/// Never a shell string: the desktop quotes every element itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProviderResumeCommand {
+    /// Host-managed owner binding; never supplied by a contributor command template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_owner: Option<String>,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ProviderResumeCommand {
+    pub fn new(program: &str, args: &[&str]) -> Self {
+        Self {
+            session_owner: None,
+            program: program.to_string(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    }
+}
+
+/// ACP `promptCapabilities`: which non-text content blocks a prompt may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+pub struct ProviderPromptCapabilities {
+    pub image: bool,
+    pub audio: bool,
+    pub embedded_context: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProviderProfileCapability {
+    pub active_profile: String,
+    pub default_profile: String,
+    pub supports_config_inheritance: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProviderProfileEntry {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProviderProfilesResponse {
+    pub provider: String,
+    pub active_profile: String,
+    pub default_profile: String,
+    pub profiles: Vec<ProviderProfileEntry>,
+}
+
+impl std::ops::Deref for ProviderCatalogResponseEntry {
+    type Target = ProviderCatalogEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.provider
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -135,6 +255,10 @@ pub fn reject_workspace_only(agent_type: &str, scope: &str) -> Result<(), crate:
 
 pub fn runtime_setting_key(agent_type: &str) -> String {
     format!("agent_runtime_{agent_type}")
+}
+
+pub fn model_setting_key(agent_type: &str) -> String {
+    format!("model_{agent_type}")
 }
 
 pub fn default_provider_settings() -> ProviderSettings {

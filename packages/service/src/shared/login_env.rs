@@ -1,8 +1,9 @@
 //! Hydrate the service process env from the user's login shell so GUI launches
 //! get the same `PATH`, signing, and SSH variables the user sees in Terminal.
 //! All later service-spawned Git and agent subprocesses inherit this env.
-//! Scope: macOS-only by default, best-effort, and bounded by a timeout.
+//! Scope: macOS/Linux by default, best-effort, and bounded by a timeout.
 
+use crate::shared::discard::cleanup;
 use std::collections::HashSet;
 use std::process::Stdio;
 use std::time::Duration;
@@ -19,6 +20,7 @@ const LOGIN_ENV_SENTINEL: &str = "__CADENCR_LOGIN_ENV_START__";
 /// hands us `/usr/bin:/bin:/usr/sbin:/sbin`, the login shell hands us the
 /// user's real path including Homebrew, asdf, mise, etc.
 const ALWAYS_OVERRIDE: &[&str] = &[
+    "SHELL",
     "PATH",
     "MANPATH",
     "INFOPATH",
@@ -83,54 +85,89 @@ fn is_valid_env_name(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Run the user's login shell, parse its env, and merge into our process.
-/// Logs at info on success, warns on failure — never panics. Returns the
-/// number of vars actually written (for tests / diagnostics).
-pub async fn hydrate_from_login_shell() -> usize {
+/// What the user's login shell reported, read but not yet merged into the
+/// process env (see [`capture_login_shell`] and [`apply_login_shell`]).
+#[derive(Debug)]
+pub enum LoginShellCapture {
+    /// Hydration is off (`CADENCR_SKIP_LOGIN_ENV=1`) or unsupported here.
+    Skipped,
+    Failed(String),
+    Captured {
+        shell: String,
+        raw: String,
+    },
+}
+
+/// Run the user's login shell and read its env, without touching ours. A heavy
+/// rc file takes hundreds of milliseconds here, so startup runs this beside
+/// work that spawns no subprocess and reads no variable the shell can set.
+pub async fn capture_login_shell() -> LoginShellCapture {
     if std::env::var("CADENCR_SKIP_LOGIN_ENV").is_ok_and(|v| v == "1") {
         tracing::info!("login-shell env hydration skipped (CADENCR_SKIP_LOGIN_ENV=1)");
-        return 0;
+        return LoginShellCapture::Skipped;
     }
 
-    // Linux/Windows GUI launchers don't reproduce the macOS launchd vs
-    // login-shell split nearly as often. Restrict to macOS for now; if we
-    // ever ship a Linux desktop build with a similar bug we can lift this.
-    if !cfg!(target_os = "macos") {
-        return 0;
+    // macOS launchd and Linux desktop launchers often omit the user's
+    // interactive shell PATH, which hides agent CLIs installed in user dirs.
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return LoginShellCapture::Skipped;
     }
 
-    let shell = match std::env::var("SHELL") {
-        Ok(s) if !s.is_empty() => s,
-        _ => {
-            tracing::warn!("$SHELL not set; falling back to /bin/zsh for env hydration");
-            "/bin/zsh".to_string()
+    let shell = crate::shared::login_shell::resolve_login_shell().await;
+    match capture_login_shell_env(&shell).await {
+        Ok(raw) => LoginShellCapture::Captured { shell, raw },
+        Err(error) => LoginShellCapture::Failed(error),
+    }
+}
+
+/// Merge a capture into the process env. Call it before anything spawns a
+/// subprocess or reads a variable the user's shell may set: every child
+/// inherits the env as it is at spawn time. Logs at info on success, warns on
+/// failure — never panics. Returns the number of vars actually written.
+pub async fn apply_login_shell(capture: LoginShellCapture) -> usize {
+    let (shell, raw) = match capture {
+        LoginShellCapture::Skipped => return 0,
+        LoginShellCapture::Failed(e) => {
+            tracing::warn!(
+                "login-shell env hydration failed: {e}; continuing with the inherited env"
+            );
+            return crate::shared::ssh_env::hydrate_ssh_auth_sock().await;
         }
+        LoginShellCapture::Captured { shell, raw } => (shell, raw),
     };
 
-    let raw = match capture_login_shell_env(&shell).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("login-shell env hydration failed: {e}; continuing with launchd env");
-            return crate::shared::ssh_env::hydrate_macos_ssh_auth_sock().await;
-        }
-    };
+    let mut parsed = parse_env_null_separated(&raw);
+    // `$SHELL` is inherited, never recomputed: `env -0` inside `shell -ilc`
+    // reports back whatever SHELL the process already had (launchd's, often
+    // `/bin/bash`), not the shell we just resolved and launched. Overwrite it
+    // explicitly so PTYs spawned via `CommandBuilder::new_default_prog()`
+    // actually get the user's configured login shell.
+    parsed.retain(|(key, _)| key != "SHELL");
+    parsed.push(("SHELL".to_string(), shell));
 
-    let parsed = parse_env_null_separated(&raw);
     let written = apply_env(parsed);
-    written + crate::shared::ssh_env::hydrate_macos_ssh_auth_sock().await
+    written + crate::shared::ssh_env::hydrate_ssh_auth_sock().await
 }
 
 /// Spawn `$SHELL -ilc '<sentinel>; env -0'`: `-0` preserves multiline values,
 /// `-i` sources rc files like `.zshrc`, and `-l` covers login profiles.
+/// Detached from any terminal, an rc-file prompt reads end-of-file instead of
+/// stalling hydration (or reading from the terminal `pnpm dev` runs in).
 async fn capture_login_shell_env(shell: &str) -> Result<String, String> {
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .arg("-ilc")
         .arg(login_env_capture_script())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn {shell}: {e}"))?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    crate::shared::terminal_shell::detach_from_terminal(&mut command);
+    let mut child = command.spawn().map_err(|e| format!("spawn {shell}: {e}"))?;
+    // Startup drops this capture when the database fails to open: the shell
+    // (a session leader, see `detach_from_terminal`) and whatever its rc files
+    // started go with it. Once the read is over, the shell is handled below.
+    let mut group = crate::shared::process_group::KillGroupOnDrop::new(child.id());
 
     let mut stdout = child
         .stdout
@@ -149,12 +186,20 @@ async fn capture_login_shell_env(shell: &str) -> Result<String, String> {
         Ok::<_, String>(String::from_utf8_lossy(&buf).into_owned())
     };
 
-    let raw_with_noise = match timeout(LOGIN_ENV_TIMEOUT, read).await {
-        Ok(Ok(raw)) => raw,
-        Ok(Err(e)) => return Err(e),
+    let outcome = timeout(LOGIN_ENV_TIMEOUT, read).await;
+    let raw_with_noise = match outcome {
+        Ok(Ok(raw)) => {
+            group.disarm();
+            raw
+        }
+        Ok(Err(e)) => {
+            group.kill();
+            cleanup(child.wait().await, "reap the failed login shell");
+            return Err(e);
+        }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            group.kill();
+            cleanup(child.wait().await, "reap the timed-out login shell");
             return Err(format!(
                 "shell hydration timed out after {}s",
                 LOGIN_ENV_TIMEOUT.as_secs()
@@ -166,7 +211,10 @@ async fn capture_login_shell_env(shell: &str) -> Result<String, String> {
     // Reap the child so it doesn't show up as a zombie. Ignore the status:
     // an interactive shell can legitimately exit non-zero from rc-file
     // glitches and still have produced a valid env dump.
-    let _ = timeout(Duration::from_millis(500), child.wait()).await;
+    cleanup(
+        timeout(Duration::from_millis(500), child.wait()).await,
+        "reap the login shell",
+    );
 
     Ok(raw)
 }
@@ -176,6 +224,8 @@ fn login_env_capture_script() -> String {
 }
 
 fn strip_shell_startup_noise(mut raw: String) -> Result<String, String> {
+    // Match the first sentinel: shells like dash set `$_` to printf's last
+    // argument when `_` is already exported, so `env -0` can echo it again.
     let index = raw
         .find(LOGIN_ENV_SENTINEL)
         .ok_or_else(|| "shell env sentinel missing".to_string())?;
@@ -211,8 +261,9 @@ fn apply_env(pairs: Vec<(String, String)>) -> usize {
             continue;
         }
         // SAFETY: `set_var` is unsafe in edition 2024 because it races with
-        // concurrent reads. We only call this from `main` before any
-        // worker tasks read env vars, so the race window doesn't open.
+        // concurrent reads. Startup applies the capture before any task that
+        // reads env vars or spawns a process is started, so the race window
+        // doesn't open.
         std::env::set_var(&key, &value);
         written += 1;
     }
@@ -266,6 +317,7 @@ mod tests {
         assert!(is_blocked("_"));
         assert!(is_blocked("CADENCR_DB_PATH"));
         assert!(is_blocked("CADENCR_AUTH_TOKEN"));
+        assert!(!is_blocked("SHELL"));
         assert!(!is_blocked("PATH"));
         assert!(!is_blocked("GPG_TTY"));
         assert!(!is_blocked("HOME"));
@@ -315,11 +367,17 @@ mod tests {
 
     #[test]
     fn strips_shell_startup_noise_before_env_payload() {
-        let raw = format!("hello from rc\n{LOGIN_ENV_SENTINEL}PATH=/real/bin\0NEXT=ok\0");
+        // Shells like dash leave `_=LOGIN_ENV_SENTINEL` in the `env -0` dump
+        // when `_` is exported; splitting on the first occurrence keeps every
+        // variable before `_`, and `is_blocked("_")` skips it on apply.
+        let raw = format!(
+            "hello from rc\n{LOGIN_ENV_SENTINEL}PATH=/real/bin\0_={LOGIN_ENV_SENTINEL}\0NEXT=ok\0"
+        );
         let clean = strip_shell_startup_noise(raw).expect("sentinel");
         let parsed = parse_env_null_separated(&clean);
         assert_eq!(parsed[0], ("PATH".to_string(), "/real/bin".to_string()));
-        assert_eq!(parsed[1], ("NEXT".to_string(), "ok".to_string()));
+        assert_eq!(parsed[1], ("_".to_string(), LOGIN_ENV_SENTINEL.to_string()));
+        assert_eq!(parsed[2], ("NEXT".to_string(), "ok".to_string()));
     }
 
     #[test]
@@ -329,10 +387,65 @@ mod tests {
         assert!(script.ends_with("; env -0"));
     }
 
-    /// Single test mutating real env vars — kept serial via the unique key.
-    /// Verifies the override / fill-if-missing / blocked policy on one go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_keeps_the_shell_env_after_its_startup_noise() {
+        // `/bin/sh -ilc` (and `/bin/dash` where available, matching Ubuntu's
+        // `/bin/sh`) stands in for the user's shell: the capture holds the env
+        // printed after the sentinel, ready to be applied.
+        let shells = ["/bin/sh", "/bin/dash"];
+        for shell in shells {
+            if shell != "/bin/sh" && !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let raw = capture_login_shell_env(shell).await.expect("capture");
+            let parsed = parse_env_null_separated(&raw);
+            assert!(
+                parsed.iter().any(|(key, _)| key == "PATH"),
+                "{shell} capture omitted PATH"
+            );
+            assert!(
+                !raw.starts_with(LOGIN_ENV_SENTINEL),
+                "{shell} capture left sentinel prefix in raw output"
+            );
+            assert!(
+                !parsed
+                    .iter()
+                    .any(|(key, _)| key.contains(LOGIN_ENV_SENTINEL)),
+                "{shell} capture glued sentinel onto an env key"
+            );
+            assert!(
+                !parsed
+                    .iter()
+                    .any(|(key, value)| !is_blocked(key) && value == LOGIN_ENV_SENTINEL),
+                "{shell} capture leaked sentinel into an unblocked env entry"
+            );
+        }
+    }
+
+    /// Run real environment mutations in a child so parallel Git/process tests
+    /// never observe the fake PATH, even briefly.
     #[test]
     fn apply_env_respects_override_and_blocklist() {
+        const CHILD_MARKER: &str = "CADENCR_LOGIN_ENV_TEST_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shared::login_env::tests::apply_env_respects_override_and_blocklist",
+                    "--nocapture",
+                ])
+                .env(CHILD_MARKER, "1")
+                .output()
+                .expect("spawn isolated environment test");
+            assert!(
+                output.status.success(),
+                "isolated environment test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         let _guard = env_lock().lock().unwrap();
         // Use unique-suffix keys so we can't collide with anything the
         // host environment or other tests might have set.
@@ -341,18 +454,24 @@ mod tests {
         let blocked = "CADENCR_LOGIN_ENV_TEST_BLOCKED_42";
 
         let prev_path = std::env::var(always).ok();
-        std::env::set_var(always, "/launchd/only");
+        let launch_path = prev_path
+            .clone()
+            .unwrap_or_else(|| "/usr/bin:/bin".to_string());
+        let login_path = format!("/bin:{launch_path}");
+        // PATH is process-global, so keep both fixture values executable-safe
+        // for unrelated tests that may spawn a child concurrently.
+        std::env::set_var(always, &launch_path);
         std::env::set_var(fill_only, "preexisting");
         std::env::remove_var(blocked);
 
         let pairs = vec![
-            (always.into(), "/from/login".into()),
+            (always.into(), login_path.clone()),
             (fill_only.into(), "from-login".into()),
             (blocked.into(), "should-not-appear".into()),
         ];
         apply_env(pairs);
 
-        assert_eq!(std::env::var(always).unwrap(), "/from/login");
+        assert_eq!(std::env::var(always).unwrap(), login_path);
         // Pre-existing non-override key keeps its value.
         assert_eq!(std::env::var(fill_only).unwrap(), "preexisting");
         // Blocked key never written.

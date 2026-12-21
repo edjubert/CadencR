@@ -1,15 +1,37 @@
+import type { ReactNode } from "react";
 import { DndContext } from "@dnd-kit/core";
-import { BotIcon, CodeIcon, GitCompareArrowsIcon, GlobeIcon, TerminalIcon } from "lucide-react";
+import {
+  CodeIcon,
+  GitCompareArrowsIcon,
+  FileTextIcon,
+  GlobeIcon,
+  TerminalIcon,
+} from "lucide-react";
+import { AgentIcon } from "@/components/AgentIcon";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 
-import { ROOT_LEAF_ID, type LayoutLeaf } from "@/stores/feature-layout-schema";
-import { useFeatureLayoutStore } from "@/stores/feature-layout-store";
+import { noteUserLayoutChange } from "@/lib/auto-layout/auto-layout-controller";
+import {
+  BUILTIN_TAB_KINDS,
+  ROOT_LEAF_ID,
+  flatLayoutState,
+  type LayoutLeaf,
+  type TabKind,
+} from "@/stores/feature-layout-schema";
+import {
+  findLeafById,
+  getFocusedTab,
+  useFeatureLayoutStore,
+  useFocusedPaneId,
+} from "@/stores/feature-layout-store";
 import { makeTabHostKey, useTabHostRegistry } from "@/stores/tab-host-registry";
 
 import { TabPane } from "./TabPane";
 import type { FeatureTabs } from "./types";
 
+vi.mock("@/lib/auto-layout/auto-layout-controller", () => ({ noteUserLayoutChange: vi.fn() }));
+vi.mock("./AutoLayoutToggle", () => ({ AutoLayoutToggle: (): null => null }));
 vi.mock("./LayoutMenu", () => ({
   LayoutMenu: (): null => null,
 }));
@@ -25,14 +47,16 @@ const leaf: LayoutLeaf = {
 };
 
 const tabs: FeatureTabs = {
-  agent: { label: "Agent", Icon: BotIcon, content: null },
+  agent: { label: "Agent", Icon: AgentIcon, content: null },
   terminal: { label: "Terminal", Icon: TerminalIcon, content: null },
   git: { label: "Git", Icon: GitCompareArrowsIcon, content: null },
   editor: { label: "Editor", Icon: CodeIcon, content: null },
   browser: { label: "Browser", Icon: GlobeIcon, content: null },
+  preview: { label: "Preview", Icon: FileTextIcon, content: null },
 };
 
 function resetStores(): void {
+  vi.mocked(noteUserLayoutChange).mockClear();
   useFeatureLayoutStore.setState({ features: {} });
   useTabHostRegistry.setState({ hosts: {} });
 }
@@ -52,6 +76,71 @@ describe("TabPane", () => {
     view.unmount();
 
     expect(useTabHostRegistry.getState().hosts[ROOT_HOST_KEY]).toBeUndefined();
+  });
+
+  it("puts the root pane's tabs in the phone tab bar, driving the same pane state", () => {
+    const onTerminalActivate = vi.fn();
+    const { container } = render(
+      <DndContext>
+        <TabPane
+          featureId={FEATURE_ID}
+          leaf={leaf}
+          tabs={tabs}
+          splitsEnabled={false}
+          tabPlacement="bottom"
+          onTerminalActivate={onTerminalActivate}
+        />
+      </DndContext>,
+    );
+
+    expect(container.querySelector("[data-pane-tab-strip]")).toBeNull();
+    expect(container.querySelector("[data-phone-tab-bar-host]")).not.toBeNull();
+    const bar = screen.getByRole("tablist", { name: "Conversation tabs" });
+    expect(bar.closest("[data-pane-id]")?.lastElementChild).toBe(bar);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(onTerminalActivate).toHaveBeenCalledOnce();
+    const stored = useFeatureLayoutStore.getState().features[FEATURE_ID];
+    expect(stored && findLeafById(stored.splitRoot, ROOT_LEAF_ID)?.activeTabId).toBe("terminal");
+  });
+
+  // The phone renders a flat view of the stored layout, which may still hold
+  // the desktop's panes (a preloaded conversation hydrates its saved layout).
+  // Tapping Terminal used to target the stored root pane, which does not hold
+  // it: nothing happened, and any tap in the pane refocused that root.
+  it("phone bar opens a tab that the stored layout keeps in another pane", () => {
+    const store = useFeatureLayoutStore.getState();
+    store.ensureInitialized(FEATURE_ID);
+    store.splitTabAt(FEATURE_ID, "terminal", ROOT_LEAF_ID, "right");
+    store.setFocusedPane(FEATURE_ID, ROOT_LEAF_ID);
+    const onTerminalActivate = vi.fn();
+    const { container } = render(
+      <DndContext>
+        <TabPane
+          featureId={FEATURE_ID}
+          leaf={leaf}
+          tabs={tabs}
+          splitsEnabled={false}
+          tabPlacement="bottom"
+          onTerminalActivate={onTerminalActivate}
+        />
+      </DndContext>,
+    );
+    const focusedTab = (): TabKind | null =>
+      getFocusedTab(useFeatureLayoutStore.getState().features[FEATURE_ID] ?? flatLayoutState());
+
+    fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    expect(focusedTab()).toBe("terminal");
+    expect(onTerminalActivate).toHaveBeenCalledOnce();
+
+    const pane = container.querySelector<HTMLElement>("[data-pane-id]");
+    if (!pane) throw new Error("pane not rendered");
+    // Stored focus now sits on the terminal's pane; the one pane on screen
+    // still reads as focused.
+    expect(pane.getAttribute("data-pane-focused")).toBe("true");
+    fireEvent.pointerDown(pane);
+    fireEvent.focus(pane);
+    expect(focusedTab()).toBe("terminal");
   });
 
   it("calls activation handlers when terminal or editor tabs become active", () => {
@@ -141,6 +230,54 @@ describe("TabPane", () => {
     const terminalTab = screen.getByText("Terminal").closest("button");
     if (!(terminalTab instanceof HTMLElement)) throw new Error("Terminal tab was not rendered");
     expect(terminalTab).toHaveClass("data-[state=active]:after:bg-transparent");
+  });
+
+  it("lets the focused pane's tab strip hold season-mode snow", () => {
+    const view = render(
+      <DndContext>
+        <TabPane featureId={FEATURE_ID} leaf={leaf} tabs={tabs} />
+      </DndContext>,
+    );
+
+    const strip = view.container.querySelector("[data-slot='tabs-list']");
+    expect(strip).toHaveAttribute("data-season-surface", `pane-tabs-${ROOT_LEAF_ID}`);
+    expect(strip).not.toHaveAttribute("data-season-inert");
+  });
+
+  it("keeps an unfocused pane's tab strip bare for season-mode snow", () => {
+    useFeatureLayoutStore.getState().setState(FEATURE_ID, {
+      version: 1,
+      splitRoot: {
+        type: "split",
+        orientation: "horizontal",
+        children: [leaf, { type: "leaf", id: "other", tabIds: ["git"], activeTabId: "git" }],
+      },
+      focusedPaneId: "other",
+      appliedLayoutId: null,
+    });
+    const view = render(
+      <DndContext>
+        <TabPane featureId={FEATURE_ID} leaf={leaf} tabs={tabs} />
+      </DndContext>,
+    );
+
+    expect(view.container.querySelector("[data-slot='tabs-list']")).toHaveAttribute(
+      "data-season-inert",
+    );
+  });
+
+  it("only counts switching to another tab as a manual layout change", () => {
+    render(
+      <DndContext>
+        <TabPane featureId={FEATURE_ID} leaf={leaf} tabs={tabs} />
+      </DndContext>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /agent/i }));
+    expect(noteUserLayoutChange).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /terminal/i }));
+    expect(noteUserLayoutChange).toHaveBeenCalledWith(FEATURE_ID);
   });
 
   it("marks the pane focused when clicking an already-active tab", () => {
@@ -250,5 +387,234 @@ describe("TabPane", () => {
     fireEvent.focusIn(contentChild);
 
     expect(useFeatureLayoutStore.getState().features[FEATURE_ID]?.focusedPaneId).toBe(ROOT_LEAF_ID);
+  });
+
+  describe("closable (plugin) tabs", () => {
+    const GRAPH = "plugin:graph" as const;
+    const pluginTabs: FeatureTabs = {
+      ...tabs,
+      [GRAPH]: {
+        label: "Graph",
+        iconNode: <svg data-testid="graph-icon" />,
+        content: null,
+        closable: true,
+      },
+    };
+    const rootWithGraph: LayoutLeaf = { ...leaf, tabIds: [...leaf.tabIds, GRAPH] };
+
+    it("shows a close button in the root pane that removes the tab", () => {
+      useFeatureLayoutStore.getState().addTab(FEATURE_ID, GRAPH, { activate: false });
+      render(
+        <DndContext>
+          <TabPane featureId={FEATURE_ID} leaf={rootWithGraph} tabs={pluginTabs} />
+        </DndContext>,
+      );
+
+      expect(screen.getByTestId("graph-icon")).toBeInTheDocument();
+      // Built-ins in the root strip still have no X.
+      expect(screen.queryByRole("button", { name: /Return .* to the root tab strip/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Close Agent" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Close Graph" }));
+
+      expect(noteUserLayoutChange).toHaveBeenCalledWith(FEATURE_ID, { structural: true });
+      const stored = useFeatureLayoutStore.getState().features[FEATURE_ID];
+      expect(stored?.splitRoot).toMatchObject({ tabIds: [...BUILTIN_TAB_KINDS] });
+    });
+
+    it("closes rather than docks from a floating pane", () => {
+      const floating: LayoutLeaf = { type: "leaf", id: "p", tabIds: [GRAPH], activeTabId: GRAPH };
+      render(
+        <DndContext>
+          <TabPane featureId={FEATURE_ID} leaf={floating} tabs={pluginTabs} />
+        </DndContext>,
+      );
+      expect(screen.getByRole("button", { name: "Close Graph" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Return Graph/ })).toBeNull();
+    });
+
+    it("skips tabs that have no definition", () => {
+      render(
+        <DndContext>
+          <TabPane featureId={FEATURE_ID} leaf={rootWithGraph} tabs={tabs} />
+        </DndContext>,
+      );
+      expect(screen.queryByText("Graph")).toBeNull();
+      expect(screen.getByText("Agent")).toBeInTheDocument();
+    });
+
+    it("renders root strip actions, even with splits off", () => {
+      render(
+        <DndContext>
+          <TabPane
+            featureId={FEATURE_ID}
+            leaf={leaf}
+            tabs={tabs}
+            splitsEnabled={false}
+            rootStripActions={<button type="button">Add tab</button>}
+          />
+        </DndContext>,
+      );
+      expect(screen.getByRole("button", { name: "Add tab" })).toBeInTheDocument();
+    });
+  });
+
+  it("marks a floating frame that runs along the grid's top edge", () => {
+    const pane: LayoutLeaf = { type: "leaf", id: "side", tabIds: ["git"], activeTabId: "git" };
+    const isMarked = (gridTop: boolean): boolean | undefined => {
+      const view = render(
+        <DndContext>
+          <TabPane
+            featureId={FEATURE_ID}
+            leaf={pane}
+            tabs={tabs}
+            slot={{
+              orientation: "horizontal",
+              index: 1,
+              pops: false,
+              popCollapsed: false,
+              slidingPx: null,
+              onFoldedSize: vi.fn(),
+              gridTop,
+            }}
+          />
+        </DndContext>,
+      );
+      const el = view.container.querySelector('[data-pane-frame="floating"]');
+      const marked = el?.hasAttribute("data-grid-top");
+      view.unmount();
+      return marked;
+    };
+    expect(isMarked(true)).toBe(true);
+    expect(isMarked(false)).toBe(false);
+  });
+
+  describe("pop pane", () => {
+    const popLeaf: LayoutLeaf = {
+      type: "leaf",
+      id: "term",
+      tabIds: ["terminal"],
+      activeTabId: "terminal",
+      pop: true,
+    };
+    const slot = { orientation: "vertical", index: 1, gridTop: false } as const;
+
+    it("folds to its own tab strip, whose tab opens the pane", () => {
+      const onTerminalActivate = vi.fn();
+      const onFoldedSize = vi.fn();
+      render(
+        <DndContext>
+          <TabPane
+            featureId={FEATURE_ID}
+            leaf={popLeaf}
+            tabs={tabs}
+            slot={{ ...slot, pops: true, popCollapsed: true, slidingPx: null, onFoldedSize }}
+            onTerminalActivate={onTerminalActivate}
+          />
+        </DndContext>,
+      );
+
+      // The content host stays registered (tab state survives) but hidden.
+      const host = useTabHostRegistry.getState().hosts[makeTabHostKey(FEATURE_ID, "term")];
+      expect(host?.parentElement).toHaveClass("hidden");
+      expect(onFoldedSize).toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+      expect(useFeatureLayoutStore.getState().features[FEATURE_ID]?.focusedPaneId).toBe("term");
+      expect(onTerminalActivate).toHaveBeenCalledOnce();
+    });
+
+    it("folds to a rail of tab icons on a side edge, opened by a click on one", () => {
+      const sideLeaf: LayoutLeaf = { ...popLeaf, tabIds: ["git", "editor"], activeTabId: "git" };
+      useFeatureLayoutStore.getState().setState(FEATURE_ID, {
+        version: 1,
+        splitRoot: {
+          type: "split",
+          orientation: "horizontal",
+          children: [{ ...leaf, tabIds: ["agent"] }, sideLeaf],
+        },
+        focusedPaneId: ROOT_LEAF_ID,
+        appliedLayoutId: null,
+      });
+      // Folded while unfocused, as `SplitTreeRenderer` slots it: opening it
+      // swaps the rail for the pane's strip.
+      function SidePane(): ReactNode {
+        const focused = useFocusedPaneId(FEATURE_ID) === "term";
+        const pane = useFeatureLayoutStore((s) =>
+          findLeafById(s.features[FEATURE_ID]!.splitRoot, "term"),
+        );
+        return (
+          <TabPane
+            featureId={FEATURE_ID}
+            leaf={pane!}
+            tabs={tabs}
+            slot={{
+              orientation: "horizontal",
+              index: 1,
+              pops: true,
+              popCollapsed: !focused,
+              slidingPx: null,
+              onFoldedSize: vi.fn(),
+              gridTop: true,
+            }}
+          />
+        );
+      }
+      render(
+        <DndContext>
+          <SidePane />
+        </DndContext>,
+      );
+
+      // The press alone keeps the rail in place, so the click lands on its button.
+      const showEditor = screen.getByRole("button", { name: "Show Editor" });
+      fireEvent.pointerDown(showEditor);
+      fireEvent.focus(showEditor);
+      expect(useFeatureLayoutStore.getState().features[FEATURE_ID]?.focusedPaneId).toBe(
+        ROOT_LEAF_ID,
+      );
+      fireEvent.click(showEditor);
+
+      const state = useFeatureLayoutStore.getState().features[FEATURE_ID]!;
+      expect(state.focusedPaneId).toBe("term");
+      expect(findLeafById(state.splitRoot, "term")?.activeTabId).toBe("editor");
+      expect(screen.queryByRole("button", { name: "Show Editor" })).toBeNull();
+    });
+
+    it("toggles the pane's pop flag from its strip", () => {
+      useFeatureLayoutStore.getState().setState(FEATURE_ID, {
+        version: 1,
+        splitRoot: {
+          type: "split",
+          orientation: "vertical",
+          children: [{ ...leaf, tabIds: ["agent"] }, popLeaf],
+        },
+        focusedPaneId: "term",
+        appliedLayoutId: null,
+      });
+      render(
+        <DndContext>
+          <TabPane
+            featureId={FEATURE_ID}
+            leaf={popLeaf}
+            tabs={tabs}
+            slot={{
+              ...slot,
+              pops: true,
+              popCollapsed: false,
+              slidingPx: null,
+              onFoldedSize: vi.fn(),
+            }}
+          />
+        </DndContext>,
+      );
+
+      const toggle = screen.getByRole("button", { name: "Pop pane" });
+      expect(toggle).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(toggle);
+
+      const root = useFeatureLayoutStore.getState().features[FEATURE_ID]?.splitRoot;
+      expect(root?.type === "split" ? root.children[1] : null).not.toHaveProperty("pop");
+    });
   });
 });

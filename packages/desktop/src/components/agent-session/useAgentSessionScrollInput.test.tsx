@@ -1,8 +1,9 @@
 import { act, render } from "@/test-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useAgentSessionScrollInput } from "./useAgentSessionScrollInput";
 import { popResize, pushResize } from "@/lib/resize-coordinator";
 import type { ScrollRef } from "./agent-session-scroll-utils";
+import { StreamScrollWriter } from "./stream-scroll-writer";
 
 // `observeListGrowth` opts out on iOS entirely; drive that branch explicitly.
 const isIosMock = vi.fn(() => false);
@@ -19,16 +20,24 @@ const noop = (): void => {};
 
 // Stable ref params (identity must not change across re-renders, or the
 // callback ref would detach/reattach the observer).
+const stickRef = { current: true };
 const params = {
   scrollerElRef: { current: null as HTMLElement | null },
-  stickRef: { current: true },
-  historyLoadArmedRef: { current: false },
+  stickRef,
+  writer: new StreamScrollWriter({
+    isFollowing: () => stickRef.current,
+    isLiveOutput: () => false,
+    prepareJump: noop,
+  }),
+  // The guard is unit-tested on its own (stream-scroll-anchor.test.ts).
+  anchorGuard: { attach: vi.fn(), detach: vi.fn() },
   lastScrollTopRef: { current: 0 },
   userScrollIntentRef: { current: false },
   suppressScrollIntentRef: { current: false },
-  armUserScrollIntent: noop,
   setAutoScrollEnabled: noop,
-  requestOlderHistory: noop,
+  onScrollActivity: noop,
+  onUserInput: noop,
+  pinToEnd: noop,
 };
 
 let scrollRef: ScrollRef;
@@ -262,5 +271,260 @@ describe("useAgentSessionScrollInput — streaming bottom-pin", () => {
     await flushMutations();
 
     expect(scroller.scrollTop).toBe(0);
+  });
+
+  // The working cursor appears in Virtuoso's footer, beside the list: that
+  // growth is pinned too, in the same frame, but never glided — sliding the
+  // rows down over the cursor would clip the message it appeared under.
+  it("pins footer growth without gliding the rows", async () => {
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
+    onTestFinished(() => raf.mockRestore());
+    render(<Harness />);
+    const { scroller, list } = buildScroller();
+    const row = list.appendChild(document.createElement("div"));
+    const footer = document.createElement("div");
+    let footerHeight = 40;
+    Object.defineProperty(footer, "offsetHeight", { configurable: true, get: () => footerHeight });
+    scroller.appendChild(footer);
+    let height = 1000;
+    let top = 600;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => height });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (next: number) => {
+        top = Math.min(Math.max(0, next), height - 400);
+      },
+    });
+    act(() => scrollRef(scroller));
+
+    act(() => {
+      footerHeight = 72;
+      height = 1032;
+      footer.appendChild(document.createElement("div"));
+    });
+    await flushMutations();
+
+    expect(scroller.scrollTop).toBe(632);
+    expect(row.style.transform).toBe("");
+    act(() => scrollRef(null));
+  });
+
+  // The composer growing a line shrinks the viewport without any list
+  // mutation; Virtuoso no longer follows that off iOS, so the hook re-pins.
+  it("re-pins when the viewport shrinks while stuck, not when it grows", () => {
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resizeCallbacks.push(callback);
+        }
+        observe(): void {}
+        disconnect(): void {}
+      },
+    );
+    try {
+      render(<Harness />);
+      const scroller = document.createElement("div");
+      const list = document.createElement("div");
+      list.setAttribute("data-testid", "virtuoso-item-list");
+      scroller.appendChild(list);
+      let viewport = 400;
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1000 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => viewport });
+      scroller.scrollTop = 600;
+      act(() => scrollRef(scroller));
+      const resized = (): void =>
+        resizeCallbacks.forEach((callback) => callback([], {} as ResizeObserver));
+
+      viewport = 360;
+      resized();
+      expect(scroller.scrollTop).toBe(640);
+
+      viewport = 420;
+      scroller.scrollTop = 580;
+      resized();
+      expect(scroller.scrollTop).toBe(580);
+
+      // A shrink while a split-pane drag owns scroll stays pending: the next
+      // resize after the drag still pins, even though it is not a shrink.
+      pushResize();
+      try {
+        viewport = 380;
+        resized();
+        expect(scroller.scrollTop).toBe(580);
+      } finally {
+        popResize();
+      }
+      resized();
+      expect(scroller.scrollTop).toBe(620);
+      act(() => scrollRef(null));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // A wheel inside an HTML visual's frame reaches the transcript as a scroll
+  // with no input: bottom-stick must let go there too, or the visuals
+  // remounting on a theme switch grow the list and pin the reader back down.
+  it("stops pinning growth once the reader scrolled up from inside a frame", async () => {
+    const setAutoScrollEnabled = vi.fn((enabled: boolean) => {
+      params.stickRef.current = enabled;
+    });
+    function FrameHarness(): null {
+      scrollRef = useAgentSessionScrollInput({ ...params, setAutoScrollEnabled });
+      return null;
+    }
+    render(<FrameHarness />);
+    const { scroller, appendRow } = buildScroller();
+    act(() => scrollRef(scroller));
+    const scrolled = (): void =>
+      act(() => {
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+    appendRow();
+    await flushMutations();
+    // The pin's own scroll event: the writer wrote it, stick holds.
+    scrolled();
+    expect(scroller.scrollTop).toBe(700);
+    expect(setAutoScrollEnabled).not.toHaveBeenCalled();
+
+    scroller.scrollTop = 500;
+    scrolled();
+    expect(setAutoScrollEnabled).toHaveBeenCalledExactlyOnceWith(false);
+
+    appendRow(300);
+    await flushMutations();
+    expect(scroller.scrollTop).toBe(500);
+    act(() => scrollRef(null));
+  });
+
+  // The browser clamps a view at the end of a shorter transcript and sends a
+  // `scroll` event with no input; when content grows back before that event
+  // (a visual reporting a smaller height, then its own again), the view sits
+  // above the end. That is still the stream's doing, not the reader's.
+  describe("a clamp the content grew back from", () => {
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    afterEach(() => {
+      resizeCallbacks.length = 0;
+      vi.unstubAllGlobals();
+    });
+
+    /** A 400 px viewport at the end of `height` px; reading geometry lays it out, clamping like a browser. */
+    function clampingScroller(height: number) {
+      const scroller = document.createElement("div");
+      const list = scroller.appendChild(document.createElement("div"));
+      list.setAttribute("data-testid", "virtuoso-item-list");
+      const row = list.appendChild(document.createElement("div"));
+      let content = height;
+      let top = height - 400;
+      const layout = (): void => {
+        top = Math.min(top, Math.max(0, content - 400));
+      };
+      Object.defineProperty(scroller, "scrollHeight", {
+        configurable: true,
+        get: () => {
+          layout();
+          return content;
+        },
+      });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 400 });
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get: () => {
+          layout();
+          return top;
+        },
+        set: (next: number) => {
+          top = Math.min(Math.max(0, next), Math.max(0, content - 400));
+        },
+      });
+      const scrolled = (): void =>
+        act(() => {
+          scroller.dispatchEvent(new Event("scroll"));
+        });
+      const setHeight = (next: number): void => {
+        content = next;
+      };
+      return { scroller, row, scrolled, setHeight, layout };
+    }
+
+    function renderReleasing() {
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: ResizeObserverCallback) {
+            resizeCallbacks.push(callback);
+          }
+          observe(): void {}
+          disconnect(): void {}
+        },
+      );
+      const setAutoScrollEnabled = vi.fn((enabled: boolean) => {
+        params.stickRef.current = enabled;
+      });
+      function ReleaseHarness(): null {
+        scrollRef = useAgentSessionScrollInput({ ...params, setAutoScrollEnabled });
+        return null;
+      }
+      render(<ReleaseHarness />);
+      /** A rendering's `ResizeObserver` callbacks, once its layout ran. */
+      const laidOut = (): void =>
+        resizeCallbacks.forEach((callback) => callback([], {} as ResizeObserver));
+      return { setAutoScrollEnabled, laidOut };
+    }
+
+    it("keeps following when the clamp was laid out in a frame before", () => {
+      const { setAutoScrollEnabled, laidOut } = renderReleasing();
+      const { scroller, scrolled, setHeight, layout } = clampingScroller(1000);
+      act(() => scrollRef(scroller));
+
+      // A rendering lays the shorter transcript out, clamping the offset.
+      setHeight(800);
+      layout();
+      laidOut();
+      setHeight(1000);
+      scrolled();
+      expect(setAutoScrollEnabled).not.toHaveBeenCalled();
+
+      // The reader's own scroll up afterwards still lets go.
+      scroller.scrollTop = 300;
+      scrolled();
+      expect(setAutoScrollEnabled).toHaveBeenCalledExactlyOnceWith(false);
+      act(() => scrollRef(null));
+    });
+
+    it("keeps following when the growth pin's own layout read clamped it", async () => {
+      const { setAutoScrollEnabled } = renderReleasing();
+      const { scroller, row, scrolled, setHeight } = clampingScroller(1000);
+      act(() => scrollRef(scroller));
+
+      act(() => {
+        setHeight(800);
+        row.remove();
+      });
+      await flushMutations();
+      setHeight(1000);
+      scrolled();
+
+      expect(setAutoScrollEnabled).not.toHaveBeenCalled();
+      act(() => scrollRef(null));
+    });
+  });
+
+  it("attaches the scroll anchor guard with the scroller and detaches it after", () => {
+    const { attach, detach } = params.anchorGuard;
+    attach.mockClear();
+    render(<Harness />);
+    const { scroller } = buildScroller();
+
+    act(() => scrollRef(scroller));
+    expect(attach).toHaveBeenCalledExactlyOnceWith(scroller, params.writer);
+
+    detach.mockClear();
+    act(() => scrollRef(null));
+    expect(detach).toHaveBeenCalledOnce();
+    expect(attach).toHaveBeenCalledOnce();
   });
 });

@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@/test-utils";
 import { renderFileChangeBlocks } from "./file-change-block";
 
@@ -48,6 +48,18 @@ function ControlledFileChangeHarness(): ReactElement | null {
 }
 
 describe("renderFileChangeBlocks", () => {
+  // `CollapsibleSection` keeps a collapsing body mounted for its 200ms close
+  // animation once the expand rAFs have fired, so "collapsed" assertions only
+  // held when the runner was fast enough to click again before those frames.
+  // The kill-switch makes mount/unmount synchronous; animation timing has its
+  // own coverage in `collapsible-section.test.tsx`.
+  beforeEach(() => {
+    document.documentElement.dataset.animations = "off";
+  });
+  afterEach(() => {
+    delete document.documentElement.dataset.animations;
+  });
+
   it("expands only the clicked inline diff in a multi-file patch", async () => {
     const { user } = render(<ControlledFileChangeHarness />);
 
@@ -56,7 +68,7 @@ describe("renderFileChangeBlocks", () => {
     const headers = screen.getAllByTestId("inline-diff-header");
     await user.click(headers[0]);
 
-    const openDiffs = screen.getAllByTestId("diff-view");
+    const openDiffs = await screen.findAllByTestId("diff-view");
     expect(openDiffs).toHaveLength(1);
     expect(openDiffs[0]).toHaveAttribute("data-patch", expect.stringContaining("src/a.ts"));
 
@@ -64,12 +76,12 @@ describe("renderFileChangeBlocks", () => {
     expect(screen.queryAllByTestId("diff-view")).toHaveLength(0);
 
     await user.click(headers[1]);
-    const secondOpenDiffs = screen.getAllByTestId("diff-view");
+    const secondOpenDiffs = await screen.findAllByTestId("diff-view");
     expect(secondOpenDiffs).toHaveLength(1);
     expect(secondOpenDiffs[0]).toHaveAttribute("data-patch", expect.stringContaining("src/b.ts"));
 
     await user.click(headers[0]);
-    const bothOpenDiffs = screen.getAllByTestId("diff-view");
+    const bothOpenDiffs = await screen.findAllByTestId("diff-view");
     expect(bothOpenDiffs).toHaveLength(2);
     expect(bothOpenDiffs[0]).toHaveAttribute("data-patch", expect.stringContaining("src/a.ts"));
     expect(bothOpenDiffs[1]).toHaveAttribute("data-patch", expect.stringContaining("src/b.ts"));

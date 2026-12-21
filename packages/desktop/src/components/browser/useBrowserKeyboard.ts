@@ -1,15 +1,19 @@
-import { useCallback } from "react";
+import { translateUi } from "@/lib/i18n/ui";
+import { useCallback, useEffect } from "react";
 
-import { type BrowserShortcut } from "@/lib/desktop-bridge";
+import { desktopBridge, type BrowserShortcut } from "@/lib/desktop-bridge";
 import { useBrowserShortcutRelay } from "@/hooks/useBrowserShortcutRelay";
 import { useScopedGlobalShortcutById } from "@/hooks/useShortcut";
+import { useResolvedShortcut } from "@/lib/shortcuts/overrides";
 
+import { showBrowserError } from "./browser-errors";
 import type { BrowserWorkspaceModel } from "./useBrowserWorkspaceModel";
 
 function useBrowserNavigationShortcuts(
   model: BrowserWorkspaceModel,
   hasTab: boolean,
   switchTab: (delta: number) => void,
+  toggleDownloads: () => void,
 ): void {
   useScopedGlobalShortcutById(
     "browser-new-tab",
@@ -29,6 +33,14 @@ function useBrowserNavigationShortcuts(
     "browser",
   );
   useScopedGlobalShortcutById(
+    "browser-reopen-tab",
+    (event) => {
+      event.preventDefault();
+      model.reopenLastClosedTab();
+    },
+    "browser",
+  );
+  useScopedGlobalShortcutById(
     "browser-prev-tab",
     (event) => {
       event.preventDefault();
@@ -41,6 +53,14 @@ function useBrowserNavigationShortcuts(
     (event) => {
       event.preventDefault();
       switchTab(1);
+    },
+    "browser",
+  );
+  useScopedGlobalShortcutById(
+    "browser-downloads",
+    (event) => {
+      event.preventDefault();
+      toggleDownloads();
     },
     "browser",
   );
@@ -70,6 +90,15 @@ function useBrowserPageShortcuts(
     actionOptions,
   );
   useScopedGlobalShortcutById(
+    "browser-find",
+    (event) => {
+      event.preventDefault();
+      model.find.openFind();
+    },
+    "browser",
+    actionOptions,
+  );
+  useScopedGlobalShortcutById(
     "zoom-in",
     (event) => {
       event.preventDefault();
@@ -85,6 +114,16 @@ function useBrowserPageShortcuts(
       event.preventDefault();
       event.stopPropagation();
       model.zoomOut();
+    },
+    "browser",
+    actionOptions,
+  );
+  useScopedGlobalShortcutById(
+    "zoom-reset",
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      model.zoomReset();
     },
     "browser",
     actionOptions,
@@ -107,6 +146,15 @@ function useBrowserPageShortcuts(
     "browser",
     actionOptions,
   );
+  useScopedGlobalShortcutById(
+    "browser-responsive",
+    (event) => {
+      event.preventDefault();
+      model.responsive.toggle();
+    },
+    "browser",
+    actionOptions,
+  );
 }
 
 function useBrowserGuestShortcutRelay(
@@ -114,19 +162,29 @@ function useBrowserGuestShortcutRelay(
   hasTab: boolean,
   switchTab: (delta: number) => void,
   addComment: () => void,
+  toggleDownloads: () => void,
 ): void {
   useBrowserShortcutRelay((shortcut: BrowserShortcut) => {
     const actions: Partial<Record<BrowserShortcut, () => void>> = {
       "new-tab": () => void model.newTab(),
       "close-tab": () => model.closeActiveTab(),
+      "reopen-tab": () => model.reopenLastClosedTab(),
       "prev-tab": () => switchTab(-1),
       "next-tab": () => switchTab(1),
       "focus-url": () => model.focusUrlBar(),
+      find: () => {
+        if (hasTab) model.find.openFind();
+      },
       reload: () => model.reload(),
       "zoom-in": () => model.zoomIn(),
       "zoom-out": () => model.zoomOut(),
+      "zoom-reset": () => model.zoomReset(),
       "add-comment": () => {
         if (hasTab) addComment();
+      },
+      downloads: toggleDownloads,
+      responsive: () => {
+        if (hasTab) model.responsive.toggle();
       },
       devtools: () => {
         if (hasTab) model.devTools();
@@ -134,6 +192,37 @@ function useBrowserGuestShortcutRelay(
     };
     actions[shortcut]?.();
   });
+}
+
+function useBrowserGuestShortcutPublication(): void {
+  const find = useResolvedShortcut("browser-find");
+  const downloads = useResolvedShortcut("browser-downloads");
+  const responsive = useResolvedShortcut("browser-responsive");
+  const devtools = useResolvedShortcut("browser-devtools");
+  const zoomReset = useResolvedShortcut("zoom-reset");
+  const navigateBack = useResolvedShortcut("navigate-back");
+  const navigateForward = useResolvedShortcut("navigate-forward");
+  useEffect(() => {
+    void desktopBridge
+      .setBrowserGuestShortcuts({
+        find: { keys: find.keys, altKeys: find.altKeys },
+        downloads: { keys: downloads.keys, altKeys: downloads.altKeys },
+        responsive: { keys: responsive.keys, altKeys: responsive.altKeys },
+        devtools: { keys: devtools.keys, altKeys: devtools.altKeys },
+        zoomReset: { keys: zoomReset.keys, altKeys: zoomReset.altKeys },
+        navigateBack: { keys: navigateBack.keys, altKeys: navigateBack.altKeys },
+        navigateForward: { keys: navigateForward.keys, altKeys: navigateForward.altKeys },
+      })
+      .catch((error: unknown) => {
+        showBrowserError(
+          error,
+          translateUi(
+            "workspace.tools.useBrowserKeyboard.couldNotConfigureBrowserShortcuts",
+            "Could not configure Browser shortcuts",
+          ),
+        );
+      });
+  }, [devtools, downloads, find, navigateBack, navigateForward, responsive, zoomReset]);
 }
 
 /**
@@ -144,8 +233,13 @@ function useBrowserGuestShortcutRelay(
  * `browser-tab-events.ts`). Both paths map to the same actions so a shortcut
  * works regardless of where focus currently sits.
  */
-export function useBrowserKeyboard(model: BrowserWorkspaceModel, addComment: () => void): void {
+export function useBrowserKeyboard(
+  model: BrowserWorkspaceModel,
+  addComment: () => void,
+  toggleDownloads: () => void,
+): void {
   const hasTab = model.activeTab !== null;
+  useBrowserGuestShortcutPublication();
 
   const switchTab = useCallback(
     (delta: number): void => {
@@ -159,7 +253,7 @@ export function useBrowserKeyboard(model: BrowserWorkspaceModel, addComment: () 
     [model],
   );
 
-  useBrowserNavigationShortcuts(model, hasTab, switchTab);
+  useBrowserNavigationShortcuts(model, hasTab, switchTab, toggleDownloads);
   useBrowserPageShortcuts(model, hasTab, addComment);
-  useBrowserGuestShortcutRelay(model, hasTab, switchTab, addComment);
+  useBrowserGuestShortcutRelay(model, hasTab, switchTab, addComment, toggleDownloads);
 }

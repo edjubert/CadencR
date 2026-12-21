@@ -13,11 +13,11 @@ import {
 describe("ws-envelope", () => {
   describe("createEnvelope", () => {
     it("produces valid envelope with id, domain, action, payload", () => {
-      const env = createEnvelope("session", "init", { model: "opus" });
+      const env = createEnvelope("app", "subscribe.session_status", {});
       expect(env.id).toBeDefined();
-      expect(env.domain).toBe("session");
-      expect(env.action).toBe("init");
-      expect(env.payload).toEqual({ model: "opus" });
+      expect(env.domain).toBe("app");
+      expect(env.action).toBe("subscribe.session_status");
+      expect(env.payload).toEqual({});
     });
   });
 
@@ -39,14 +39,65 @@ describe("ws-envelope", () => {
       expect(() => parseEnvelope("not json")).toThrow();
     });
 
+    it("accepts a null reply reference as an uncorrelated envelope", () => {
+      const value = {
+        id: "a",
+        domain: "session",
+        action: "compact.started",
+        ref: null,
+        payload: null,
+      };
+      expect(parseEnvelope(JSON.stringify(value))).toEqual({ ...value, ref: undefined });
+    });
+
+    it.each([
+      null,
+      [],
+      {},
+      { domain: "session", action: "message", payload: {} },
+      { id: "a", action: "message", payload: {} },
+      { id: "a", domain: "session", payload: {} },
+      { id: "", domain: "session", action: "message", payload: {} },
+      { id: 1, domain: "session", action: "message", payload: {} },
+      { id: "a", domain: true, action: "message", payload: {} },
+      { id: "a", domain: "session", action: 1, payload: {} },
+      { id: "a", domain: "session", action: "message", ref: 12, payload: {} },
+      { id: "a", domain: "session", action: "message", ref: {}, payload: {} },
+      { id: "a", domain: "session", action: "message", ref: [], payload: {} },
+      { id: "a", domain: "session", action: "message" },
+    ])("rejects malformed envelope %j", (value) => {
+      expect(() => parseEnvelope(JSON.stringify(value))).toThrow();
+    });
+
+    it.each([
+      null,
+      [],
+      ["opaque", { provider: true }],
+      "raw provider event",
+      17,
+      false,
+      {
+        nested: { provider_extension: [null, { future: "value" }] },
+      },
+    ])("preserves opaque payload %j and future domain/action strings", (payload) => {
+      const value = {
+        id: "future-id",
+        domain: "future.domain",
+        action: "future.action",
+        ref: "request",
+        payload,
+      };
+      expect(parseEnvelope(JSON.stringify(value))).toEqual(value);
+    });
+
     it("throws on missing domain", () => {
       const raw = JSON.stringify({ id: "a", domain: "", action: "init", payload: {} });
-      expect(() => parseEnvelope(raw)).toThrow("missing domain or action");
+      expect(() => parseEnvelope(raw)).toThrow();
     });
 
     it("throws on missing action", () => {
       const raw = JSON.stringify({ id: "a", domain: "session", action: "", payload: {} });
-      expect(() => parseEnvelope(raw)).toThrow("missing domain or action");
+      expect(() => parseEnvelope(raw)).toThrow();
     });
   });
 
@@ -95,6 +146,23 @@ describe("ws-envelope", () => {
       });
     });
 
+    it("createPromptSend carries a new worktree choice for the service to record", () => {
+      const env = createPromptSend("s1", "hello", {
+        branchSetup: { kind: "new_worktree", baseBranch: "develop" },
+      });
+      expect(env.payload).toEqual({
+        session_id: "s1",
+        text: "hello",
+        message_uuid: expect.any(String),
+        use_worktree: true,
+        new_worktree: { base_branch: "develop" },
+      });
+      const fromHead = createPromptSend("s1", "hello", {
+        branchSetup: { kind: "new_worktree", baseBranch: null },
+      });
+      expect(fromHead.payload).toMatchObject({ new_worktree: { base_branch: null } });
+    });
+
     it("createPromptSend maps a project_branch branchSetup to new_project_branch", () => {
       const withBase = createPromptSend("s1", "hello", {
         branchSetup: { kind: "project_branch", base: "develop" },
@@ -122,6 +190,11 @@ describe("ws-envelope", () => {
       expect(env.domain).toBe("commands");
       expect(env.action).toBe("get");
       expect(env.payload).toEqual({ cwd: "/repo", provider: "codex_cli" });
+    });
+
+    it("createCommandsGet scopes discovery to the selected profile", () => {
+      const env = createCommandsGet("/repo", "codex_cli", "work-id");
+      expect(env.payload).toEqual({ cwd: "/repo", provider: "codex_cli", profile: "work-id" });
     });
 
     it("createPermissionRespond", () => {

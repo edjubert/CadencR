@@ -1,4 +1,5 @@
 use crate::app_state::AppState;
+use crate::domain::mcp::settings_tool::SettingsTool;
 use crate::error::AppError;
 use axum::{
     extract::{Query, State},
@@ -7,26 +8,50 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-mod audit;
+mod agent_providers;
+mod archive_session;
+mod ask_ui;
+pub(crate) mod audit;
+mod create_schedule;
+pub(crate) mod gate_answer;
 mod gate_envelope;
 pub(crate) mod gate_notify;
 pub(crate) mod gate_policy;
 pub(crate) mod gate_respond;
 mod generated_message;
+mod link_sessions;
+mod manage_schedule;
+pub(crate) mod merge_follow;
+mod merge_session;
 pub mod message_queue;
+mod read_audit;
 mod reply_audit;
 mod reply_envelope;
 pub(crate) mod reply_wait;
 mod reply_wait_delivery;
 mod requester_delivery;
+mod schedule_scope;
 mod scope;
 mod send_message;
 mod send_message_modes;
+mod settings;
+mod settings_policy;
+pub mod side_question;
 mod spawn_follow;
+mod spawn_permissions;
 mod spawn_persist;
+mod spawn_placement;
 mod spawn_resolve;
 mod spawn_session;
 mod spawn_thinking;
+mod visuals;
+
+pub(crate) use scope::is_active_db_state;
+pub(crate) use visuals::{VISUAL_CREATE_ENDPOINT, VISUAL_EDIT_ENDPOINT, VISUAL_READ_ENDPOINT};
+
+/// Where the service answers `project_ask_ui`; the request stays open until
+/// the user answers.
+pub(crate) const ASK_UI_ENDPOINT: &str = "/internal/mcp/project/ask-ui";
 
 /// Trim a borrowed optional string, treating whitespace-only values as absent.
 /// Shared by the spawn submodules (`spawn_session`, `spawn_resolve`, `spawn_persist`).
@@ -99,7 +124,52 @@ pub fn control_router() -> Router<AppState> {
             "/internal/mcp/project/spawn-session",
             post(spawn_session::spawn_session_handler),
         )
+        .route(
+            "/internal/mcp/project/create-schedule",
+            post(create_schedule::create_schedule_handler),
+        )
+        .route(
+            "/internal/mcp/project/update-schedule",
+            post(manage_schedule::update_schedule_handler),
+        )
+        .route(
+            "/internal/mcp/project/delete-schedule",
+            post(manage_schedule::delete_schedule_handler),
+        )
+        .route(
+            "/internal/mcp/project/agent-providers",
+            post(agent_providers::agent_providers_handler),
+        )
+        .route(
+            "/internal/mcp/project/archive-session",
+            post(archive_session::archive_session_handler),
+        )
+        .route(
+            "/internal/mcp/project/merge-session",
+            post(merge_session::merge_session_handler),
+        )
+        .route(
+            "/internal/mcp/project/link-sessions",
+            post(link_sessions::link_sessions_handler),
+        )
+        .route(ASK_UI_ENDPOINT, post(ask_ui::ask_ui_handler))
+        .merge(read_audit::routes())
+        .merge(visuals::routes())
+        .merge(settings_routes(SettingsTool::Project))
+        .merge(settings_routes(SettingsTool::Workspace))
         .merge(gate_respond::routes())
+}
+
+fn settings_routes(tool: SettingsTool) -> Router<AppState> {
+    Router::new()
+        .route(
+            tool.read_endpoint(),
+            post(move |state, body| settings::read_handler(state, body, tool)),
+        )
+        .route(
+            tool.update_endpoint(),
+            post(move |state, body| settings::update_handler(state, body, tool)),
+        )
 }
 
 async fn project_context_handler(

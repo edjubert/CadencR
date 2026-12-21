@@ -1,12 +1,14 @@
 use super::events_stream_blocks::EventIndexer;
 use super::events_tool_call::{other_event, MappedUpdate};
+use super::events_tool_call_background::{observe_background_launch, update_detached};
 use super::events_tool_call_input::synthesize_input_delta_event;
 use super::events_tool_call_name::{recover_tool_name_from_update, resolve_tool_name};
 use super::events_tool_call_parent::parent_tool_use_id;
+use super::events_tool_call_subagent::{carrier_input_update, settle_carrier, TerminalToolCall};
 use super::events_tool_call_update_result::push_tool_result;
 use super::provider_hooks::AcpProviderHooks;
 use super::stream_events::stream_stop_event;
-use crate::domain::agents::adapter::RuntimeEventMetadata;
+use crate::domain::agents::adapter::{RuntimeEvent, RuntimeEventMetadata};
 use serde_json::Value;
 pub fn map_tool_call_update(
     body: &Value,
@@ -27,6 +29,12 @@ pub fn map_tool_call_update(
     if indexer.is_tool_call_suppressed(tool_call_id) {
         return MappedUpdate { events: vec![] };
     }
+    if let Some(event) = update_detached(tool_call_id, body, indexer, &metadata) {
+        return MappedUpdate {
+            events: vec![event],
+        };
+    }
+    observe_background_launch(tool_call_id, body, indexer);
     // OpenCode can first surface Task as kind=think (empty input), then fill
     // rawInput with subagent_type. Re-resolve so pairing/suppression catch up.
     recover_tool_name_from_update(tool_call_id, body, indexer, hooks);
@@ -41,14 +49,9 @@ pub fn map_tool_call_update(
     let index = indexer.index_for_tool(tool_call_id);
     let parent = parent_tool_use_id(body);
     if tool_name == "AskUserQuestion" {
-        if let Some(event) = hooks.tool_call_update_override(
-            tool_call_id,
-            body,
-            status,
-            &metadata,
-            parent.as_deref(),
-            indexer,
-        ) {
+        if let Some(event) =
+            hooks.tool_call_update_override(tool_call_id, body, status, &metadata, parent, indexer)
+        {
             return MappedUpdate {
                 events: vec![event],
             };
@@ -58,49 +61,68 @@ pub fn map_tool_call_update(
         tool_call_id,
         index,
         body,
-        parent.clone(),
+        parent.map(str::to_owned),
         indexer,
         metadata.clone(),
         hooks,
     ) {
-        events.push(delta_event);
+        // The input changed: a carrier's launch configuration may just have landed.
+        let updates = carrier_input_update(tool_call_id, &tool_name, body, hooks);
+        events.push(delta_event.with_subagent_updates(updates.into_iter().collect()));
     }
-    push_tool_result(
-        body,
-        tool_call_id,
-        status,
-        parent.clone(),
-        metadata.clone(),
-        hooks,
-        indexer,
-        &mut events,
-    );
+    push_tool_result()
+        .body(body)
+        .tool_call_id(tool_call_id)
+        .status(status)
+        .maybe_parent(parent.map(str::to_owned))
+        .metadata(metadata.clone())
+        .hooks(hooks)
+        .indexer(indexer)
+        .events(&mut events)
+        .call();
     if matches!(status, "completed" | "failed") {
-        let event = stream_stop_event(
-            metadata.session_id.as_deref().unwrap_or(""),
-            index,
-            parent.as_deref(),
-        );
-        events.push(event);
+        let call = TerminalToolCall {
+            tool_call_id,
+            tool_name: &tool_name,
+            body,
+            status,
+        };
+        push_terminal_events(&call, index, parent, &metadata, hooks, indexer, &mut events);
     } else if events.is_empty() {
         events.push(other_event(metadata.clone()));
     }
-    if status == "completed" {
-        let tool_name = indexer
-            .tool_name_for(tool_call_id)
-            .map(ToOwned::to_owned)
-            .unwrap_or_default();
-        let extra = hooks.synthesize_tool_call_completion(
-            tool_call_id,
-            &tool_name,
-            body,
-            status,
-            &metadata,
-            indexer,
-        );
-        events.extend(extra);
-    }
     MappedUpdate { events }
+}
+
+/// Close the tool block, then let the provider add its completion events and
+/// settle a sub-agent carrier.
+fn push_terminal_events(
+    call: &TerminalToolCall<'_>,
+    index: u64,
+    parent: Option<&str>,
+    metadata: &RuntimeEventMetadata,
+    hooks: &dyn AcpProviderHooks,
+    indexer: &mut EventIndexer,
+    events: &mut Vec<RuntimeEvent>,
+) {
+    events.push(stream_stop_event(
+        metadata.session_id.as_deref().unwrap_or(""),
+        index,
+        parent,
+    ));
+    let recorded_name = indexer
+        .tool_name_for(call.tool_call_id)
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
+    let extra = hooks.synthesize_tool_call_completion(
+        call.tool_call_id,
+        &recorded_name,
+        call.body,
+        call.status,
+        metadata,
+        indexer,
+    );
+    settle_carrier(call, hooks, indexer, extra, events);
 }
 #[cfg(test)]
 mod tests {
@@ -257,6 +279,102 @@ mod tests {
         }
     }
     #[test]
+    fn terminal_metadata_accumulates_into_completed_bash_result() {
+        let mut idx = EventIndexer::default();
+        idx.record_tool_name("terminal-1", "Bash");
+        let _ = idx.index_for_tool("terminal-1");
+
+        let partial = map_tool_call_update(
+            &json!({
+                "toolCallId": "terminal-1",
+                "status": "in_progress",
+                "_meta": {
+                    "terminal_output": { "terminal_id": "terminal-1", "data": "first " }
+                }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        assert!(partial
+            .events
+            .iter()
+            .all(|event| event.user_message().is_none()));
+
+        let completed = map_tool_call_update(
+            &json!({
+                "toolCallId": "terminal-1",
+                "status": "completed",
+                "_meta": {
+                    "terminal_output": { "terminal_id": "terminal-1", "data": "second" },
+                    "terminal_exit": { "terminal_id": "terminal-1", "exit_code": 0, "signal": null }
+                }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        let user = completed.events[0].user_message().expect("terminal result");
+        match &user.content[0] {
+            RuntimeUserContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert_eq!(content, "first second");
+                assert!(!is_error);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+    #[test]
+    fn terminal_result_flushes_on_final_status_without_repeated_metadata() {
+        let mut idx = EventIndexer::default();
+        idx.record_tool_name("terminal-2", "Bash");
+        let _ = idx.index_for_tool("terminal-2");
+        let _ = map_tool_call_update(
+            &json!({
+                "toolCallId": "terminal-2",
+                "status": "in_progress",
+                "_meta": { "terminal_output": { "data": "complete output" } }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+
+        let completed = map_tool_call_update(
+            &json!({ "toolCallId": "terminal-2", "status": "completed" }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        let user = completed.events[0].user_message().expect("terminal result");
+        let RuntimeUserContentBlock::ToolResult { content, .. } = &user.content[0] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(content, "complete output");
+    }
+    #[test]
+    fn signalled_terminal_exit_is_an_error_result() {
+        let mut idx = EventIndexer::default();
+        idx.record_tool_name("terminal-3", "Bash");
+        let _ = idx.index_for_tool("terminal-3");
+        let completed = map_tool_call_update(
+            &json!({
+                "toolCallId": "terminal-3",
+                "status": "completed",
+                "_meta": { "terminal_exit": { "signal": 9 } }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        let user = completed.events[0].user_message().expect("terminal result");
+        let RuntimeUserContentBlock::ToolResult { is_error, .. } = &user.content[0] else {
+            panic!("expected tool result");
+        };
+        assert!(*is_error);
+    }
+    #[test]
     fn generic_tool_update_with_late_raw_input_emits_input_delta() {
         let mut idx = EventIndexer::default();
         idx.record_tool_name("t-read", "Read");
@@ -402,6 +520,104 @@ mod tests {
         for event in &result.events {
             assert_eq!(event.parent_tool_use_id(), Some("task-parent"));
         }
+    }
+
+    #[test]
+    fn carrier_updates_configure_then_settle_the_sub_agent() {
+        use crate::domain::agents::adapter::RuntimeSubagentStatus;
+        let mut idx = EventIndexer::default();
+        idx.record_tool_name("agent-1", "Agent");
+        let _ = idx.index_for_tool("agent-1");
+        let running = map_tool_call_update(
+            &json!({
+                "toolCallId": "agent-1",
+                "status": "in_progress",
+                "rawInput": { "description": "Explore", "prompt": "Map auth", "subagent_type": "explore" }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        let configured = running
+            .events
+            .iter()
+            .flat_map(|event| event.subagent_updates())
+            .next()
+            .expect("launch configuration");
+        assert_eq!(configured.patch.agent_type.as_deref(), Some("explore"));
+        assert_eq!(configured.patch.status, None);
+
+        // Standard ACP: a completed update with neither content nor rawOutput.
+        let done = map_tool_call_update(
+            &json!({ "toolCallId": "agent-1", "status": "completed" }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        let stop = done.events.last().expect("stop event");
+        assert!(matches!(
+            stop.stream_event(),
+            Some(RuntimeStreamEvent::ContentBlockStop { .. })
+        ));
+        assert_eq!(
+            stop.subagent_updates()[0].patch.status,
+            Some(RuntimeSubagentStatus::Completed)
+        );
+    }
+
+    /// Some agents only reveal a background launch on the completing update
+    /// itself: the meta must be read before that status ends the sub-agent,
+    /// and a later meta status update finishes it without a second block.
+    #[test]
+    fn background_meta_on_the_completed_update_keeps_the_carrier_running() {
+        use crate::domain::agents::adapter::RuntimeSubagentStatus;
+        let mut idx = EventIndexer::default();
+        idx.record_tool_name("agent-bg", "Agent");
+        let _ = idx.index_for_tool("agent-bg");
+        let done = map_tool_call_update(
+            &json!({
+                "toolCallId": "agent-bg",
+                "status": "completed",
+                "rawOutput": { "isBackground": true },
+                "_meta": { "cadencr": { "subagent": { "background": true } } }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        let patch = done
+            .events
+            .iter()
+            .flat_map(|event| event.subagent_updates())
+            .next_back()
+            .map(|update| update.patch.clone())
+            .expect("sub-agent patches");
+        let merged_status = done
+            .events
+            .iter()
+            .flat_map(|event| event.subagent_updates())
+            .filter_map(|update| update.patch.status)
+            .next_back();
+        assert_eq!(merged_status, Some(RuntimeSubagentStatus::Running));
+        assert_eq!(patch.background, Some(true));
+
+        let finished = map_tool_call_update(
+            &json!({
+                "toolCallId": "agent-bg",
+                "status": "completed",
+                "_meta": { "cadencr": { "subagent": { "status": "completed", "summary": "done" } } }
+            }),
+            &mut idx,
+            metadata(),
+            &PlainHooks,
+        );
+        assert_eq!(finished.events.len(), 1, "no second tool block");
+        let event = &finished.events[0];
+        assert!(event.is_subagent_signal_only());
+        assert_eq!(
+            event.subagent_updates()[0].patch.status,
+            Some(RuntimeSubagentStatus::Completed)
+        );
     }
 
     #[test]

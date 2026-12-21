@@ -1,8 +1,18 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
-import { agentQuestionOptionValue, type AgentQuestion, type AgentQuestionAnswers } from "./types";
+import { useQuestionFormState } from "./useQuestionFormState";
+import type {
+  QuestionAnswerDraft as SavedAnswer,
+  QuestionDraftIdentity,
+} from "@/stores/question-drafts";
+import {
+  agentQuestionOptionValue,
+  type AgentQuestion,
+  type AgentQuestionAnswers,
+} from "@/types/agent-question";
 
 interface UseAgentQuestionFormParams {
   questions: AgentQuestion[];
+  draftIdentity?: QuestionDraftIdentity;
   onSubmit: (response: AgentQuestionAnswers) => void;
 }
 
@@ -13,6 +23,7 @@ export interface AgentQuestionForm {
   freeText: string;
   setFreeText: (value: string) => void;
   showOther: boolean;
+  showFreeText: boolean;
   freeTextFocused: boolean;
   setFreeTextFocused: (value: boolean) => void;
   highlightedIndex: number | null;
@@ -22,8 +33,10 @@ export interface AgentQuestionForm {
   handleBack: () => void;
   handleForward: () => void;
   handleOptionToggle: (option: string) => void;
-  handleOtherToggle: () => void;
+  handleOtherToggle?: () => void;
   handleNext: () => void;
+  /** Answers the current question with exactly this option, and moves on or submits. */
+  handleChoose: (option: string) => void;
   handleFreeTextSubmit: () => void;
   flashHighlight: (index: number) => void;
   hasAnswer: boolean;
@@ -32,120 +45,48 @@ export interface AgentQuestionForm {
   selectedPreview: string | undefined;
 }
 
-interface SavedAnswer {
-  text: string;
-  selectedOptions: Set<string>;
-  freeText: string;
-  showOther: boolean;
+function showsFreeText(question: AgentQuestion, otherSelected: boolean): boolean {
+  return question.allowCustomAnswer !== false && (otherSelected || !question.options?.length);
 }
 
-const EMPTY_ANSWER = (): SavedAnswer => ({
-  text: "",
-  selectedOptions: new Set<string>(),
-  freeText: "",
-  showOther: false,
-});
-
-function answerText(question: AgentQuestion | undefined, state: SavedAnswer): string {
-  if (!question?.options?.length) return state.freeText.trim();
-  const parts = Array.from(state.selectedOptions);
-  if (state.showOther && state.freeText.trim()) parts.push(state.freeText.trim());
-  return parts.join("; ");
-}
-
-function answerValues(question: AgentQuestion | undefined, state: SavedAnswer): string[] {
-  if (!question) return [];
-  if (!question.options?.length) return state.freeText.trim() ? [state.freeText.trim()] : [];
-  const values = Array.from(state.selectedOptions);
-  if (state.showOther && state.freeText.trim()) values.push(state.freeText.trim());
+function answerValues(
+  question: AgentQuestion | undefined,
+  state: SavedAnswer | undefined,
+): string[] {
+  if (!question || !state) return [];
+  // A restored draft can contain IDs the provider no longer offers.
+  if (question.allowCustomAnswer === false) {
+    const allowed = new Set(question.options?.map(agentQuestionOptionValue));
+    const selected = Array.from(state.selectedOptions).filter((id) => allowed.has(id));
+    return !question.multiSelect && selected.length > 1 ? [] : selected;
+  }
+  const values = question.options?.length ? Array.from(state.selectedOptions) : [];
+  const text = state.freeText.trim();
+  if (showsFreeText(question, state.showOther) && text) values.push(text);
   return values;
-}
-
-function useQuestionFormState() {
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState<SavedAnswer[]>([]);
-  const [selectedOptions, setSelectedOptions] = useState<Set<string>>(new Set());
-  const [freeText, setFreeText] = useState("");
-  const [showOther, setShowOther] = useState(false);
-  const [freeTextFocused, setFreeTextFocused] = useState(false);
-  const resetState = useCallback(() => {
-    setSelectedOptions(new Set());
-    setFreeText("");
-    setShowOther(false);
-    setFreeTextFocused(false);
-  }, []);
-  const restoreState = useCallback((saved: SavedAnswer) => {
-    setSelectedOptions(new Set(saved.selectedOptions));
-    setFreeText(saved.freeText);
-    setShowOther(saved.showOther);
-    setFreeTextFocused(false);
-  }, []);
-  return useMemo(
-    () => ({
-      answers,
-      currentIndex,
-      freeText,
-      freeTextFocused,
-      resetState,
-      restoreState,
-      selectedOptions,
-      setAnswers,
-      setCurrentIndex,
-      setFreeText,
-      setFreeTextFocused,
-      setSelectedOptions,
-      setShowOther,
-      showOther,
-    }),
-    [
-      answers,
-      currentIndex,
-      freeText,
-      freeTextFocused,
-      resetState,
-      restoreState,
-      selectedOptions,
-      showOther,
-    ],
-  );
 }
 
 type QuestionFormState = ReturnType<typeof useQuestionFormState>;
 
-function currentSavedAnswer(
-  question: AgentQuestion | undefined,
-  state: QuestionFormState,
-): SavedAnswer {
-  const snapshot = {
-    text: "",
-    selectedOptions: new Set(state.selectedOptions),
-    freeText: state.freeText,
-    showOther: state.showOther,
-  };
-  return { ...snapshot, text: answerText(question, snapshot) };
+function currentSavedAnswer({
+  selectedOptions,
+  freeText,
+  showOther,
+}: QuestionFormState): SavedAnswer {
+  return { selectedOptions, freeText, showOther };
 }
 
-function useQuestionNavigation(questions: AgentQuestion[], state: QuestionFormState) {
+function useQuestionNavigation(state: QuestionFormState) {
   const canGoBack = state.currentIndex > 0;
   const canGoForward =
     state.currentIndex < state.answers.length - 1 && state.answers[state.currentIndex + 1] != null;
-  const saveCurrentState = useCallback(() => {
-    const saved = currentSavedAnswer(questions[state.currentIndex], state);
-    state.setAnswers((previous) => {
-      const next = [...previous];
-      next[state.currentIndex] = saved;
-      return next;
-    });
-  }, [questions, state]);
   const move = useCallback(
     (nextIndex: number): void => {
-      saveCurrentState();
-      state.setCurrentIndex(nextIndex);
-      const saved = state.answers[nextIndex];
-      if (saved) state.restoreState(saved);
-      else state.resetState();
+      const answers = [...state.answers];
+      answers[state.currentIndex] = currentSavedAnswer(state);
+      state.moveTo(nextIndex, answers);
     },
-    [saveCurrentState, state],
+    [state],
   );
   const handleBack = useCallback(() => {
     if (canGoBack) move(state.currentIndex - 1);
@@ -164,32 +105,40 @@ function useQuestionSubmission(
   onSubmit: (response: AgentQuestionAnswers) => void,
   state: QuestionFormState,
 ) {
-  const handleNext = useCallback(() => {
-    const current = currentSavedAnswer(questions[state.currentIndex], state);
-    if (!current.text) return;
-    const newAnswers = [...state.answers];
-    newAnswers[state.currentIndex] = current;
-    if (state.currentIndex < questions.length - 1) {
-      state.setAnswers(newAnswers);
-      state.setCurrentIndex((previous) => previous + 1);
-      const nextSaved = newAnswers[state.currentIndex + 1];
-      if (nextSaved) state.restoreState(nextSaved);
-      else state.resetState();
-      return;
-    }
-    onSubmit(
-      questions.map((question, index) =>
-        answerValues(question, newAnswers[index] ?? EMPTY_ANSWER()),
-      ),
-    );
-    state.setCurrentIndex(0);
-    state.setAnswers([]);
-    state.resetState();
-  }, [onSubmit, questions, state]);
+  const advance = useCallback(
+    (current: SavedAnswer) => {
+      const newAnswers = [...state.answers];
+      newAnswers[state.currentIndex] = current;
+      if (state.currentIndex < questions.length - 1) {
+        if (!answerValues(questions[state.currentIndex], current).length) return;
+        state.moveTo(state.currentIndex + 1, newAnswers);
+        return;
+      }
+      const values = questions.map((question, index) => answerValues(question, newAnswers[index]));
+      const missing = values.findIndex((answer) => !answer.length);
+      if (missing === -1) onSubmit(values);
+      else if (missing !== state.currentIndex) state.moveTo(missing, newAnswers);
+    },
+    [onSubmit, questions, state],
+  );
+  const handleNext = useCallback(() => advance(currentSavedAnswer(state)), [advance, state]);
+  const handleChoose = useCallback(
+    (option: string) => {
+      advance({
+        selectedOptions: new Set([option]),
+        freeText: "",
+        showOther: false,
+      });
+    },
+    [advance],
+  );
   const handleFreeTextSubmit = useCallback(() => {
     if (state.freeText.trim()) handleNext();
   }, [handleNext, state.freeText]);
-  return useMemo(() => ({ handleFreeTextSubmit, handleNext }), [handleFreeTextSubmit, handleNext]);
+  return useMemo(
+    () => ({ handleChoose, handleFreeTextSubmit, handleNext }),
+    [handleChoose, handleFreeTextSubmit, handleNext],
+  );
 }
 
 function useQuestionOptions(question: AgentQuestion | undefined, state: QuestionFormState) {
@@ -216,8 +165,11 @@ function useQuestionOptions(question: AgentQuestion | undefined, state: Question
     if (!state.showOther && !question?.multiSelect) state.setSelectedOptions(new Set());
   }, [question?.multiSelect, state]);
   return useMemo(
-    () => ({ handleOptionToggle, handleOtherToggle }),
-    [handleOptionToggle, handleOtherToggle],
+    () => ({
+      handleOptionToggle,
+      handleOtherToggle: question?.allowCustomAnswer === false ? undefined : handleOtherToggle,
+    }),
+    [question?.allowCustomAnswer, handleOptionToggle, handleOtherToggle],
   );
 }
 
@@ -241,32 +193,31 @@ function useQuestionHighlight() {
 export function useAgentQuestionForm({
   questions,
   onSubmit,
+  draftIdentity,
 }: UseAgentQuestionFormParams): AgentQuestionForm {
-  const state = useQuestionFormState();
+  const state = useQuestionFormState(draftIdentity);
   const currentQuestion = questions[state.currentIndex];
-  const navigation = useQuestionNavigation(questions, state);
+  const navigation = useQuestionNavigation(state);
   const submission = useQuestionSubmission(questions, onSubmit, state);
   const options = useQuestionOptions(currentQuestion, state);
   const highlight = useQuestionHighlight();
   const hasOptions = !!currentQuestion?.options?.length;
-  const hasAnswer =
-    state.selectedOptions.size > 0 ||
-    (state.showOther && state.freeText.trim().length > 0) ||
-    (!hasOptions && state.freeText.trim().length > 0);
-  const selectedPreview = hasOptions
-    ? currentQuestion.options
-        ?.filter(
-          (option) => state.selectedOptions.has(agentQuestionOptionValue(option)) && option.preview,
-        )
-        .at(-1)?.preview
-    : undefined;
+  const showFreeText = !!currentQuestion && showsFreeText(currentQuestion, state.showOther);
+  const hasAnswer = useMemo(
+    () => answerValues(currentQuestion, state).length > 0,
+    [currentQuestion, state],
+  );
+  const selectedPreview = currentQuestion?.options?.findLast(
+    (option) => option.preview && state.selectedOptions.has(agentQuestionOptionValue(option)),
+  )?.preview;
   return {
     currentIndex: state.currentIndex,
     currentQuestion,
     selectedOptions: state.selectedOptions,
     freeText: state.freeText,
     setFreeText: state.setFreeText,
-    showOther: state.showOther,
+    showOther: showFreeText && state.showOther,
+    showFreeText,
     freeTextFocused: state.freeTextFocused,
     setFreeTextFocused: state.setFreeTextFocused,
     highlightedIndex: highlight.highlightedIndex,

@@ -1,190 +1,186 @@
-import { createWsConnection, type WsConnection } from "@/lib/ws-connection";
+import { createSessionInit } from "@/lib/ws-envelope";
+import { translateUi } from "@/lib/i18n/ui";
+import type { WsConnection } from "@/lib/ws-connection";
 import { getWsProtocols, getWsUrl } from "@/lib/ws-url";
 import {
-  isRateLimited,
-  notifyRateLimited,
-  registerReconnector,
-  resetReconnectState,
-  scheduleReconnect,
-  WS_RATE_LIMIT_RETRY_MS,
-} from "@/lib/ws-reconnect";
-import {
-  reportManualReconnectRequired,
-  useConnectionStatusStore,
-} from "@/stores/connection-status-store";
+  openLifecycleSocket,
+  registerSocketRetry,
+  WS_CLOSE_NORMAL,
+  type SocketDrop,
+} from "@/lib/ws-lifecycle";
 import { flushStreamDeltas } from "./ws-delta-coalescer";
-import type { StoreAccessors } from "./ws-envelope-handler";
+import type { StoreAccessors } from "./ws-envelope-types";
 import { appendErrorBlockPatch } from "./ws-session-store-helpers";
-import { createSessionEntry, type SessionEntry, updateSession } from "./ws-session-types";
+import {
+  createSessionEntry,
+  type SessionEntry,
+  updateSession,
+  WS_RECONNECTING_CODE,
+} from "./ws-session-types";
 import { isTurnActive, transitionTurn } from "./ws-turn-lifecycle";
+import { abandonInFlight, expireQueuedCommands, queuedCommandHooks } from "./ws-session-commands";
 import { resyncMessagesOnReconnect } from "./ws-session-resync";
-import { handleSocketMessage, type SocketHandlerDeps } from "./ws-session-socket-handler";
+import { handleSocketMessage } from "./ws-session-socket-handler";
 
-interface ConnectSessionDeps {
-  ctx: StoreAccessors;
-  socketDeps: SocketHandlerDeps;
-  sourceKey: (sessionId: string) => string;
-  rejectPendingRequests: (session: SessionEntry) => void;
-  forceReconnectSession: (sessionId: string) => void;
-  reinitOnReconnect: (sessionId: string) => void;
-  flushOutboundQueue: (sessionId: string) => void;
+function forceReconnectSession(ctx: StoreAccessors, sessionId: string): void {
+  const { set, get, transport } = ctx;
+  const resources = transport.get(sessionId);
+  if (resources?.conn) {
+    flushStreamDeltas(ctx, sessionId);
+    const session = get().sessions[sessionId];
+    abandonInFlight(ctx, sessionId);
+    const conn = resources.conn;
+    resources.conn = null;
+    conn.close(1000, "force-reconnect");
+    // The close handler ignores this intentional close, so drop a sent init here.
+    set(
+      updateSession(get(), sessionId, {
+        isConnected: false,
+        isConnecting: false,
+        runtimeConfigReady: false,
+        initRequestId: initRequestIdAfterDrop(session, resources.outboundQueue),
+      }),
+    );
+  }
+  get().connect(sessionId);
 }
 
-interface SessionConnectionContext {
-  deps: ConnectSessionDeps;
-  sessionId: string;
-  reconnectKey: string;
-  connection: WsConnection | null;
+function reinitOnReconnect(ctx: StoreAccessors, sessionId: string): void {
+  const { get } = ctx;
+  const session = get().sessions[sessionId];
+  if (!session?.featureId || !session.serverSessionId || !session.cwd) return;
+  ctx.transport.send(
+    sessionId,
+    createSessionInit({
+      cwd: session.cwd,
+      featureId: session.featureId,
+      provider: session.currentSelection?.providerId || undefined,
+      model: session.currentSelection?.modelId || undefined,
+      thinkingEffort: session.currentThinkingEffort,
+      permissionMode: session.permissionMode,
+    }),
+  );
 }
 
-function isCurrentConnection(context: SessionConnectionContext): boolean {
-  const { get } = context.deps.ctx;
-  return get().sessions[context.sessionId]?.conn === context.connection;
+/**
+ * An init already on the wire is lost with the socket: dropping its id lets a
+ * still-queued prompt re-run it once the transport is back. One still parked
+ * in the outbound queue is replayed on reconnect, so it stays in flight.
+ */
+function initRequestIdAfterDrop(
+  session: SessionEntry | undefined,
+  outboundQueue: readonly { id: string }[],
+): string | null {
+  const id = session?.initRequestId ?? null;
+  return id !== null && outboundQueue.some((envelope) => envelope.id === id) ? id : null;
 }
 
-function handleConnectionOpen(context: SessionConnectionContext): void {
-  if (!isCurrentConnection(context)) return;
-  const { ctx, reinitOnReconnect, flushOutboundQueue } = context.deps;
-  const { get, set } = ctx;
-  resetReconnectState(context.reconnectKey);
-  set(updateSession(get(), context.sessionId, { isConnected: true }));
-  useConnectionStatusStore.getState().reportSource(context.reconnectKey, "connected");
-  // The backend's session map is per-connection, so replay init before
-  // delivering prompts and responses queued while the socket was down.
-  reinitOnReconnect(context.sessionId);
-  flushOutboundQueue(context.sessionId);
-  // Catch up on agent output streamed while the client was disconnected.
-  void resyncMessagesOnReconnect(ctx, context.sessionId);
-}
-
-function handleConnectionClose(
-  context: SessionConnectionContext,
-  intentional: boolean,
-  event: CloseEvent,
-): void {
-  if (!isCurrentConnection(context) || intentional) return;
-  const { ctx, rejectPendingRequests } = context.deps;
+/**
+ * The socket dropped (the lifecycle reports the first error or close only,
+ * and schedules the retry after this). A browser reports a service that went
+ * away as an error then a 1006 close: either way this is a lost connection,
+ * never a turn error — the turn goes on server-side and the reconnect resyncs it.
+ */
+function handleConnectionDrop(ctx: StoreAccessors, sessionId: string, drop: SocketDrop): void {
   const { get, set } = ctx;
   // Apply buffered tokens before the connection error so transcript order is stable.
-  flushStreamDeltas(ctx, context.sessionId);
-  const session = get().sessions[context.sessionId];
-  if (session) rejectPendingRequests(session);
+  flushStreamDeltas(ctx, sessionId);
+  const session = get().sessions[sessionId];
+  abandonInFlight(ctx, sessionId);
+  const transport = ctx.transport.ensure(sessionId);
+  transport.conn = null;
   const wasRunning = session != null && isTurnActive(session.lifecycle);
-  const alreadyReportedReconnect = session?.blocks.at(-1)?.errorCode === "WS_RECONNECTING";
+  const alreadyReportedReconnect = session?.blocks.at(-1)?.errorCode === WS_RECONNECTING_CODE;
   const closedDerived =
     wasRunning && !alreadyReportedReconnect
-      ? appendErrorBlockPatch(session, "Connection lost while streaming. Reconnecting…", {
-          code: "WS_RECONNECTING",
-          idPrefix: "ws-err-close",
-        })
+      ? appendErrorBlockPatch(
+          session,
+          translateUi(
+            "conversation.connection.interrupted",
+            "Connection lost while streaming. Reconnecting…",
+          ),
+          {
+            code: WS_RECONNECTING_CODE,
+            idPrefix: "ws-err-close",
+          },
+        )
       : { blocks: session?.blocks ?? [] };
-  const retryAfterMs = event.code === 1013 ? WS_RATE_LIMIT_RETRY_MS : null;
-  if (retryAfterMs != null && !isRateLimited()) notifyRateLimited(retryAfterMs);
   set(
-    updateSession(get(), context.sessionId, {
-      conn: null,
+    updateSession(get(), sessionId, {
       isConnected: false,
-      // Session IDs are stable across transport hiccups; onOpen replays init.
+      isConnecting: false,
+      runtimeConfigReady: false,
+      initRequestId: initRequestIdAfterDrop(session, transport.outboundQueue),
+      // Session IDs are stable across transport hiccups; the reopen replays init.
       lifecycle: transitionTurn(session?.lifecycle ?? createSessionEntry().lifecycle, {
         type: "connection_lost",
       }),
       ...closedDerived,
     }),
   );
-  useConnectionStatusStore
-    .getState()
-    .reportSource(
-      context.reconnectKey,
-      "reconnecting",
-      retryAfterMs == null
-        ? `Session WebSocket closed (${event.code})`
-        : `Session WebSocket rate limited; retrying in ${Math.ceil(retryAfterMs / 1000)}s`,
-    );
-  if (event.code && event.code !== 1000) {
-    console.warn("Session WebSocket closed unexpectedly", {
-      code: event.code,
-      reason: event.reason || "no reason",
-      sessionId: context.sessionId,
+  if (drop.code !== WS_CLOSE_NORMAL) {
+    console.warn("Session WebSocket dropped unexpectedly", {
+      cause: drop.cause,
+      code: drop.code,
+      sessionId,
     });
   }
-  scheduleReconnect(context.reconnectKey, () => get().connect(context.sessionId), {
-    minimumDelayMs: event.code === 1006 ? WS_RATE_LIMIT_RETRY_MS : (retryAfterMs ?? undefined),
-  });
 }
 
-function handleConnectionError(context: SessionConnectionContext, intentional: boolean): void {
-  if (!isCurrentConnection(context) || intentional) return;
-  const { ctx, rejectPendingRequests } = context.deps;
-  const { get, set } = ctx;
-  flushStreamDeltas(ctx, context.sessionId);
-  const session = get().sessions[context.sessionId];
-  if (session) rejectPendingRequests(session);
-  set(
-    updateSession(get(), context.sessionId, {
-      conn: null,
-      isConnected: false,
-      // Session IDs are stable across transport hiccups; onOpen replays init.
-      lifecycle: transitionTurn(session?.lifecycle ?? createSessionEntry().lifecycle, {
-        type: "turn_errored",
-      }),
-    }),
-  );
-  useConnectionStatusStore
-    .getState()
-    .reportSource(context.reconnectKey, "reconnecting", "Session WebSocket error");
-  // A blocked transport can prevent the backend's 1013 frame from reaching
-  // the browser, which then reports only an error/1006. Preserve the same
-  // bounded retry floor instead of immediately feeding another connection.
-  scheduleReconnect(context.reconnectKey, () => get().connect(context.sessionId), {
-    minimumDelayMs: WS_RATE_LIMIT_RETRY_MS,
-  });
-}
-
-function createSessionConnection(context: SessionConnectionContext): WsConnection {
-  return createWsConnection({
+function createSessionConnection(
+  ctx: StoreAccessors,
+  sessionId: string,
+  reconnectKey: string,
+): WsConnection {
+  return openLifecycleSocket({
+    key: reconnectKey,
     url: getWsUrl(),
     protocols: getWsProtocols(),
-    onOpen: () => handleConnectionOpen(context),
-    onClose: (intentional, event) => handleConnectionClose(context, intentional, event),
-    onError: (intentional) => handleConnectionError(context, intentional),
-    onMessage: (data) => {
-      if (!isCurrentConnection(context)) return;
-      handleSocketMessage(context.deps.socketDeps, context.sessionId, data);
+    statusChannel: "session",
+    // A replaced mobile socket can remain registered while its close is in
+    // flight, so every callback verifies it still owns the shared store entry.
+    isCurrent: (connection) => ctx.transport.get(sessionId)?.conn === connection,
+    onConnected: () =>
+      ctx.set(updateSession(ctx.get(), sessionId, { isConnected: true, isConnecting: false })),
+    // Rebind this viewer to the service-owned session before delivering
+    // prompts and responses queued while the socket was down.
+    replay: () => {
+      reinitOnReconnect(ctx, sessionId);
+      ctx.transport.flush(sessionId, queuedCommandHooks(ctx, sessionId));
     },
+    // Catch up on agent output streamed while the client was disconnected.
+    resync: () => void resyncMessagesOnReconnect(ctx, sessionId),
+    onMessage: (data) => handleSocketMessage(ctx, sessionId, data),
+    onDrop: (drop) => handleConnectionDrop(ctx, sessionId, drop),
+    reconnect: () => ctx.get().connect(sessionId),
+    onRetriesExhausted: () => expireQueuedCommands(ctx, sessionId),
   });
 }
 
-export function connectSession(deps: ConnectSessionDeps, sessionId: string): void {
-  const { ctx, sourceKey, forceReconnectSession } = deps;
+export function connectSession(ctx: StoreAccessors, sessionId: string, reconnectKey: string): void {
   const { get, set } = ctx;
   const existing = get().sessions[sessionId];
-  if (existing?.conn && (existing.conn.isOpen() || existing.conn.isConnecting())) {
+  const transport = ctx.transport.ensure(sessionId);
+  if (transport.conn && (transport.conn.isOpen() || transport.conn.isConnecting())) {
     return;
   }
 
   const entry = existing ?? createSessionEntry();
-  const reconnectKey = sourceKey(sessionId);
-  registerReconnector(reconnectKey, () => forceReconnectSession(sessionId), {
-    onManualRequired: reportManualReconnectRequired,
-  });
-  // A replaced mobile socket can remain registered while its close is in
-  // flight, so every callback verifies it still owns the shared store entry.
-  const context: SessionConnectionContext = {
-    deps,
-    sessionId,
+  transport.reconnectKey = reconnectKey;
+  registerSocketRetry(
     reconnectKey,
-    connection: null,
-  };
-  const conn = createSessionConnection(context);
-  context.connection = conn;
+    () => forceReconnectSession(ctx, sessionId),
+    () => expireQueuedCommands(ctx, sessionId),
+  );
+  transport.conn = createSessionConnection(ctx, sessionId, reconnectKey);
 
   set({
     sessions: {
       ...get().sessions,
       [sessionId]: {
         ...entry,
-        conn,
-        streamingState: existing?.streamingState ?? entry.streamingState,
+        isConnected: false,
+        isConnecting: true,
       },
     },
   });

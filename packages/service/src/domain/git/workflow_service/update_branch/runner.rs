@@ -2,17 +2,22 @@ mod lock_recovery;
 
 use std::path::Path;
 
+use crate::domain::git::commands::unmerged_paths;
 use crate::domain::git::models::{GitOperationKind, GitOperationResponse, UpdateBranchStrategy};
 use crate::error::AppError;
 use crate::shared::git_cli::{git_output_error, guard_positionals, run_git_output_with_env};
 
+use super::super::streaming::{emit_captured, emit_command, OutputTx};
 use super::operation::detect_active_git_operation;
 use lock_recovery::invoke_with_index_lock_recovery;
 
+/// Start the update. `stream` receives the command line and, once git exits,
+/// what it printed — the update dialog's output pane.
 pub(super) async fn start(
     worktree: &Path,
     strategy: UpdateBranchStrategy,
     target: &str,
+    stream: Option<&OutputTx>,
 ) -> Result<GitOperationResponse, AppError> {
     guard_positionals(&[target])?;
     let (args, expected) = match strategy {
@@ -21,7 +26,10 @@ pub(super) async fn start(
             (vec!["merge", "--no-edit", target], GitOperationKind::Merge)
         }
     };
-    run_recoverable(worktree, &args, expected).await
+    if let Some(stream) = stream {
+        emit_command(stream, &args);
+    }
+    run_recoverable(worktree, &args, expected, stream).await
 }
 
 pub(super) async fn continue_operation(
@@ -29,7 +37,7 @@ pub(super) async fn continue_operation(
     operation: GitOperationKind,
 ) -> Result<GitOperationResponse, AppError> {
     let args = control_args(operation, "--continue");
-    run_recoverable(worktree, &args, operation).await
+    run_recoverable(worktree, &args, operation, None).await
 }
 
 pub(super) async fn abort(
@@ -48,8 +56,12 @@ async fn run_recoverable(
     worktree: &Path,
     args: &[&str],
     expected: GitOperationKind,
+    stream: Option<&OutputTx>,
 ) -> Result<GitOperationResponse, AppError> {
     let (invoked_args, output) = invoke_with_index_lock_recovery(worktree, args, expected).await?;
+    if let Some(stream) = stream {
+        emit_captured(stream, &output);
+    }
     if output.status.success() {
         return Ok(GitOperationResponse::Completed);
     }
@@ -83,26 +95,9 @@ async fn invoke(worktree: &Path, args: &[&str]) -> Result<std::process::Output, 
     .await
 }
 
-async fn unmerged_paths(worktree: &Path) -> Result<Vec<String>, AppError> {
-    let args = ["diff", "--name-only", "--diff-filter=U", "-z"];
-    let output = run_git_output_with_env(&args, worktree, &[("GIT_OPTIONAL_LOCKS", "0")]).await?;
-    if !output.status.success() {
-        return Err(git_output_error(&args, &output));
-    }
-
-    let mut paths = Vec::new();
-    for bytes in output.stdout.split(|byte| *byte == 0) {
-        if bytes.is_empty() {
-            continue;
-        }
-        let path = String::from_utf8_lossy(bytes).into_owned();
-        paths.push(path);
-    }
-    Ok(paths)
-}
-
+#[track_caller]
 fn inspection_error(primary: &AppError, inspection: AppError) -> AppError {
-    AppError::GitCommandError(format!(
+    AppError::git_command(format!(
         "{primary}; conflict-state inspection also failed: {inspection}"
     ))
 }
@@ -121,7 +116,7 @@ mod tests {
         let fixture = RepoFixture::new();
         fixture.create_conflicting_histories();
 
-        let response = start(&fixture.feature, UpdateBranchStrategy::Merge, "main")
+        let response = start(&fixture.feature, UpdateBranchStrategy::Merge, "main", None)
             .await
             .unwrap();
 
@@ -138,11 +133,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_streams_the_command_and_what_git_printed() {
+        let fixture = RepoFixture::new();
+        fixture.create_conflicting_histories();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        start(
+            &fixture.feature,
+            UpdateBranchStrategy::Merge,
+            "main",
+            Some(&tx),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut streamed = String::new();
+        while let Some((_stream, chunk)) = rx.recv().await {
+            streamed.push_str(&chunk);
+        }
+        assert!(
+            streamed.starts_with("$ git merge --no-edit main\n"),
+            "{streamed}"
+        );
+        assert!(streamed.contains("conflict.txt"), "{streamed}");
+    }
+
+    #[tokio::test]
     async fn merge_continue_and_abort_use_the_active_operation() {
         let fixture = RepoFixture::new();
         fixture.create_conflicting_histories();
         assert!(matches!(
-            start(&fixture.feature, UpdateBranchStrategy::Merge, "main")
+            start(&fixture.feature, UpdateBranchStrategy::Merge, "main", None)
                 .await
                 .unwrap(),
             GitOperationResponse::Conflicts { .. }
@@ -164,9 +186,14 @@ mod tests {
         let abort_fixture = RepoFixture::new();
         abort_fixture.create_conflicting_histories();
         assert!(matches!(
-            start(&abort_fixture.feature, UpdateBranchStrategy::Merge, "main")
-                .await
-                .unwrap(),
+            start(
+                &abort_fixture.feature,
+                UpdateBranchStrategy::Merge,
+                "main",
+                None
+            )
+            .await
+            .unwrap(),
             GitOperationResponse::Conflicts { .. }
         ));
         assert_eq!(
@@ -208,7 +235,9 @@ mod tests {
         let fixture = RepoFixture::new();
         fixture.create_conflicting_histories();
         assert!(matches!(
-            start(&fixture.feature, strategy, "main").await.unwrap(),
+            start(&fixture.feature, strategy, "main", None)
+                .await
+                .unwrap(),
             GitOperationResponse::Conflicts { .. }
         ));
         let marker_bytes = std::fs::read(fixture.feature.join("conflict.txt")).unwrap();
@@ -284,7 +313,7 @@ mod tests {
         fixture.create_two_commit_rebase_conflict();
 
         assert!(matches!(
-            start(&fixture.feature, UpdateBranchStrategy::Rebase, "main")
+            start(&fixture.feature, UpdateBranchStrategy::Rebase, "main", None)
                 .await
                 .unwrap(),
             GitOperationResponse::Conflicts { .. }
@@ -317,7 +346,7 @@ mod tests {
         fixture.create_conflicting_histories();
         let before = fixture.rev_parse_feature("feature/test");
         assert!(matches!(
-            start(&fixture.feature, UpdateBranchStrategy::Rebase, "main")
+            start(&fixture.feature, UpdateBranchStrategy::Rebase, "main", None)
                 .await
                 .unwrap(),
             GitOperationResponse::Conflicts { .. }
@@ -343,7 +372,7 @@ mod tests {
         fixture.git_feature(&["config", "core.editor", &editor]);
         fixture.git_feature(&["config", "sequence.editor", &editor]);
         assert!(matches!(
-            start(&fixture.feature, UpdateBranchStrategy::Rebase, "main")
+            start(&fixture.feature, UpdateBranchStrategy::Rebase, "main", None)
                 .await
                 .unwrap(),
             GitOperationResponse::Conflicts { .. }

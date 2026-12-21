@@ -1,3 +1,4 @@
+import { useTerminalClipboard } from "./useTerminalClipboard";
 import {
   useCallback,
   useEffect,
@@ -17,11 +18,16 @@ import {
   type SplitOrientation,
   type TerminalPanelState,
 } from "@/hooks/useTerminalState";
-import { useTheme } from "@/hooks/useTheme";
-import { useMonoFont } from "@/lib/fonts/mono-font-setting";
 import { useWorktreeTerminalAutoSwitch } from "@/hooks/useWorktreeTerminalAutoSwitch";
-import type { XTermInstanceHandle } from "./XTermInstance";
-import { useTerminalPaneShortcuts } from "./useTerminalPaneShortcuts";
+import { useMonoFont } from "@/lib/fonts/mono-font-setting";
+import { useTheme } from "@/hooks/useTheme";
+import type { TerminalCoreInstanceHandle } from "@/components/terminal-core";
+import type { TerminalKey } from "@/lib/terminal-keys";
+import { useAddTerminalSelectionToPrompt } from "./useAddTerminalSelectionToPrompt";
+import {
+  useTerminalCopyPasteShortcuts,
+  useTerminalPaneShortcuts,
+} from "./useTerminalPaneShortcuts";
 
 export interface TerminalPanelProps {
   featureId: number;
@@ -73,8 +79,18 @@ function useTerminalSlots(leaves: TerminalLeaves) {
     }
   }, [leaves]);
   const registerPlaceholder = useCallback((id: string, element: HTMLDivElement | null): void => {
-    if (element) placeholderRefs.current.set(id, element);
-    else placeholderRefs.current.delete(id);
+    if (!element) {
+      placeholderRefs.current.delete(id);
+      return;
+    }
+    placeholderRefs.current.set(id, element);
+    // Attach as soon as the anchor exists rather than waiting for the effect
+    // below: that one only re-runs when `activeSlots` changes identity, so an
+    // anchor mounting in a later commit never gets its slot. Split panes do
+    // exactly that — they render inside a ResizablePanelGroup instead of
+    // directly — which left them blank on remount.
+    const slot = slotsRef.current.get(id);
+    if (slot && slot.parentNode !== element) element.appendChild(slot);
   }, []);
   useLayoutEffect(() => {
     for (const { leaf, slot } of activeSlots) {
@@ -86,13 +102,16 @@ function useTerminalSlots(leaves: TerminalLeaves) {
 }
 
 function useTerminalPaneFocus(leaves: TerminalLeaves) {
-  const paneRefs = useRef<Map<string, XTermInstanceHandle>>(new Map());
+  const paneRefs = useRef<Map<string, TerminalCoreInstanceHandle>>(new Map());
   const [activePaneId, setActivePaneId] = useState<string | null>(null);
   const [ctrlArmed, setCtrlArmed] = useState(false);
-  const setPaneRef = useCallback((paneId: string, handle: XTermInstanceHandle | null): void => {
-    if (handle) paneRefs.current.set(paneId, handle);
-    else paneRefs.current.delete(paneId);
-  }, []);
+  const setPaneRef = useCallback(
+    (paneId: string, handle: TerminalCoreInstanceHandle | null): void => {
+      if (handle) paneRefs.current.set(paneId, handle);
+      else paneRefs.current.delete(paneId);
+    },
+    [],
+  );
   const setActivePane = useCallback((paneId: string): void => {
     setActivePaneId(paneId);
     for (const [id, handle] of paneRefs.current) {
@@ -120,9 +139,13 @@ function useTerminalPaneFocus(leaves: TerminalLeaves) {
   );
   const resolvedActivePaneId = leaves[activeIndex]?.id ?? null;
   const sendKeyToActivePane = useCallback(
-    (sequence: string): void => {
+    (key: TerminalKey): void => {
       const id = resolvedActivePaneId ?? leaves[0]?.id;
-      if (id) paneRefs.current.get(id)?.write(sequence);
+      try {
+        if (id) paneRefs.current.get(id)?.pressKey(key);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
       setCtrlArmed(false);
     },
     [leaves, resolvedActivePaneId],
@@ -232,28 +255,22 @@ function useTerminalRuntimeActions(
   focus: PaneFocus,
   layout: LayoutActions,
 ) {
-  const { expectedCwd, featureId } = props;
+  const { expectedCwd, featureId, hotkeysEnabled = true } = props;
   const dismissCwdWarning = useTerminalStore((state) => state.dismissCwdWarning);
   const replaceLeafWithFresh = useTerminalStore((state) => state.replaceLeafWithFresh);
-  const copyPaneSelection = useCallback(
-    (paneId: string): void => {
-      focus.paneRefs.current.get(paneId)?.focus();
-      if (document.execCommand("copy")) toast.success("Terminal selection copied");
-      else toast.error("No terminal selection to copy");
-    },
-    [focus.paneRefs],
-  );
-  const pasteIntoPane = useCallback(
-    async (paneId: string): Promise<void> => {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) focus.paneRefs.current.get(paneId)?.write(text);
-      } catch {
-        toast.error("Failed to paste from clipboard");
-      }
-    },
-    [focus.paneRefs],
-  );
+  const { copyPaneSelection, pasteIntoPane } = useTerminalClipboard(focus.paneRefs);
+  useTerminalCopyPasteShortcuts({
+    hotkeysEnabled,
+    resolvedActivePaneId: focus.resolvedActivePaneId,
+    onCopy: copyPaneSelection,
+    onPaste: pasteIntoPane,
+  });
+  useAddTerminalSelectionToPrompt({
+    featureId,
+    enabled: hotkeysEnabled,
+    activePaneId: focus.resolvedActivePaneId,
+    paneRefs: focus.paneRefs,
+  });
   const restartPane = useCallback(
     (paneId: string): void => {
       focus.paneRefs.current.get(paneId)?.markForKill();
@@ -309,8 +326,6 @@ export function useTerminalPanelController(
   const slots = useTerminalSlots(leaves);
   const layout = useTerminalLayoutActions(props, leaves, focus);
   const runtime = useTerminalRuntimeActions(props, leaves, focus, layout);
-  const { theme } = useTheme();
-  const { resolved: monoFontFamily } = useMonoFont();
   const setPtyId = useTerminalStore((state) => state.setPtyId);
   const setPaneCwd = useTerminalStore((state) => state.setPaneCwd);
   const clearInitialCommand = useTerminalStore((state) => state.clearInitialCommand);
@@ -324,6 +339,9 @@ export function useTerminalPanelController(
     [focus.activeIndex, focus.focusFirstPane, focus.focusPaneByIndex],
   );
   const isMobile = useIsMobile();
+  const { family, resolved } = useMonoFont();
+  const monoFontFamily = family ? resolved : undefined;
+  const { theme } = useTheme();
   return useMemo(
     () => ({
       clearInitialCommand,
@@ -333,11 +351,11 @@ export function useTerminalPanelController(
       layout,
       leaves,
       monoFontFamily,
+      terminalPalette: theme.xterm,
       runtime,
       setPaneCwd,
       setPtyId,
       slots,
-      xtermPalette: theme.xterm,
     }),
     [
       clearInitialCommand,
@@ -347,11 +365,11 @@ export function useTerminalPanelController(
       layout,
       leaves,
       monoFontFamily,
+      theme.xterm,
       runtime,
       setPaneCwd,
       setPtyId,
       slots,
-      theme.xterm,
     ],
   );
 }

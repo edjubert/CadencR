@@ -6,8 +6,18 @@
  */
 
 import type { AgentBlock } from "../api/generated";
-import type { AgentBlockData } from "@/components/AgentBlock";
-import { applyBlockContentBudget, clampJsonText, clampText } from "@/lib/block-content-budget";
+import {
+  bashPreviewMayOmitMetadata,
+  blockPreviewOmission,
+  type AgentBlockData,
+} from "@/types/agent-block";
+import {
+  applyBlockContentBudget,
+  clampJsonText,
+  clampText,
+  withWirePreviewOmission,
+} from "@/lib/block-content-budget";
+import { isSubagentToolName } from "@/lib/tool-display-policy";
 import {
   mergeCanonicalUserBlock,
   messageDbIdFromBlockId,
@@ -20,34 +30,40 @@ function nullToUndefined<T>(value: T | null | undefined): T | undefined {
 
 export function serverBlocksToAgentBlocks(serverBlocks: AgentBlock[]): AgentBlockData[] {
   return serverBlocks.map((sb) => {
-    const isSubagent =
-      sb.type === "tool_call" && (sb.toolName === "Task" || sb.toolName === "Agent");
+    const isSubagent = sb.type === "tool_call" && isSubagentToolName(sb.toolName ?? undefined);
     const childBlocks = sb.childBlocks
       ? serverBlocksToAgentBlocks(sb.childBlocks as unknown as AgentBlock[])
       : undefined;
     // Clamp before the block is retained: this is the only choke point every
     // hydrated and paginated block passes through. See `block-content-budget`.
-    return applyBlockContentBudget({
-      id: sb.id,
-      messageUuid: nullToUndefined(sb.messageUuid),
-      promptDeliveryState: nullToUndefined(sb.promptDeliveryState),
-      messageDbId: messageDbIdFromBlockId(sb.id) ?? undefined,
-      type: sb.type as AgentBlockData["type"],
-      content: sb.content,
-      toolName: nullToUndefined(sb.toolName),
-      toolArgs: nullToUndefined(sb.toolArgs),
-      isError: nullToUndefined(sb.isError),
-      toolUseId: nullToUndefined(sb.toolUseId),
-      parentToolUseId: sb.parentToolUseId ?? null,
-      childBlocks,
-      sourceToolName: nullToUndefined(sb.sourceToolName),
-      createdAt: nullToUndefined(sb.createdAt),
-      model: nullToUndefined(sb.model),
-      origin: sb.origin ?? null,
-      truncatedContent: sb.truncatedContent === true,
-      // DB-loaded sub-agents are always complete (streaming state handles the active one)
-      ...(isSubagent ? { taskComplete: true } : {}),
-    });
+    return applyBlockContentBudget(
+      withWirePreviewOmission({
+        id: sb.id,
+        messageUuid: nullToUndefined(sb.messageUuid),
+        promptDeliveryState: nullToUndefined(sb.promptDeliveryState),
+        messageDbId: messageDbIdFromBlockId(sb.id) ?? undefined,
+        type: sb.type as AgentBlockData["type"],
+        content: sb.content,
+        toolName: nullToUndefined(sb.toolName),
+        toolArgs: nullToUndefined(sb.toolArgs),
+        isError: nullToUndefined(sb.isError),
+        toolUseId: nullToUndefined(sb.toolUseId),
+        parentToolUseId: sb.parentToolUseId ?? null,
+        childBlocks,
+        sourceToolName: nullToUndefined(sb.sourceToolName),
+        createdAt: nullToUndefined(sb.createdAt),
+        model: nullToUndefined(sb.model),
+        origin: sb.origin ?? null,
+        truncatedContent: sb.truncatedContent === true,
+        fullContentBytes: nullToUndefined(sb.fullContentBytes),
+        // The wire can clip Bash metadata after output was already tail-capped.
+        // In that case it cannot report the original size.
+        [bashPreviewMayOmitMetadata]:
+          sb.toolName === "Bash" && sb.truncatedContent === true ? true : undefined,
+        // DB-loaded sub-agents are always complete (streaming state handles the active one)
+        ...(isSubagent ? { taskComplete: true } : {}),
+      }),
+    );
   });
 }
 
@@ -98,6 +114,10 @@ export function mergeIncrementalBlocks(acc: AccumulatedSession, newBlocks: Agent
       if (existing) {
         existing.content = block.content;
         existing.toolArgs = block.toolArgs;
+        existing.truncatedContent = block.truncatedContent;
+        existing.fullContentBytes = block.fullContentBytes;
+        existing[blockPreviewOmission] = block[blockPreviewOmission];
+        existing[bashPreviewMayOmitMetadata] = block[bashPreviewMayOmitMetadata];
         existing.toolName = block.toolName;
         existing.parentToolUseId = block.parentToolUseId;
         existing.createdAt = block.createdAt;
@@ -162,33 +182,47 @@ export function mergeIncrementalBlocks(acc: AccumulatedSession, newBlocks: Agent
   }
 }
 
-/**
- * Apply in-place updates to tool_call blocks whose content was updated
- * via input_json_delta after the initial insert (invisible to incremental fetch).
- * Returns true if any block was updated.
- */
+const NO_TRUNCATED_TOOL_UPDATES: ReadonlySet<string> = new Set();
+
+/** Apply persisted in-place tool-call revisions without mutating held state. */
 export function applyToolCallUpdates(
   blocks: AgentBlockData[],
-  updates: Record<string, string>,
-): boolean {
+  updates: Record<string, string | null> | null | undefined,
+  truncatedIds: ReadonlySet<string> = NO_TRUNCATED_TOOL_UPDATES,
+): AgentBlockData[] {
+  if (!updates || Object.keys(updates).length === 0) return blocks;
   let changed = false;
-  function walk(list: AgentBlockData[]) {
-    for (const b of list) {
-      if (b.id in updates) {
-        // `content` and `toolArgs` hold the same JSON envelope here, so clamp
-        // once and assign it to both rather than budgeting a throwaway copy of
-        // the block (which would parse the same megabytes twice).
-        const clamped = clampJsonText(updates[b.id]);
-        if (b.content !== clamped.text) {
-          b.content = clamped.text;
-          b.toolArgs = clamped.text;
-          if (clamped.truncated) b.truncatedContent = true;
-          changed = true;
-        }
-      }
-      if (b.childBlocks) walk(b.childBlocks);
-    }
-  }
-  walk(blocks);
-  return changed;
+  const mapped = blocks.map<AgentBlockData>((block) => {
+    const children = block.childBlocks
+      ? applyToolCallUpdates(block.childBlocks, updates, truncatedIds)
+      : block.childBlocks;
+    const persistedId = block.messageDbId == null ? undefined : `msg-${block.messageDbId}`;
+    const updateId = block.id in updates ? block.id : persistedId;
+    const candidate = block.type === "tool_call" && updateId ? updates[updateId] : undefined;
+    const clamped = typeof candidate === "string" ? clampJsonText(candidate) : undefined;
+    const truncated = clamped?.truncated || truncatedIds.has(updateId ?? "") ? true : undefined;
+    const contentChanged =
+      clamped != null &&
+      (block.content !== clamped.text ||
+        block.toolArgs !== clamped.text ||
+        block.truncatedContent !== truncated);
+    if (!contentChanged && children === block.childBlocks) return block;
+    changed = true;
+    return {
+      ...block,
+      ...(contentChanged
+        ? // The revision's own size is unknown; a stale one would mislabel it.
+          {
+            content: clamped.text,
+            toolArgs: clamped.text,
+            truncatedContent: truncated,
+            fullContentBytes: undefined,
+            [blockPreviewOmission]: undefined,
+            [bashPreviewMayOmitMetadata]: block.toolName === "Bash" && truncated ? true : undefined,
+          }
+        : {}),
+      ...(children === block.childBlocks ? {} : { childBlocks: children }),
+    };
+  });
+  return changed ? mapped : blocks;
 }

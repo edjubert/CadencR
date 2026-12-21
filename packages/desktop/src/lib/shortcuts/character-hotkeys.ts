@@ -1,3 +1,5 @@
+import { canonicalHotkeyKey } from "./hotkey-compat";
+
 export interface CharacterHotkeyVariant {
   exactKeys?: string[];
   hotkey: string;
@@ -57,28 +59,35 @@ function questionVariants(modifiers: string[]): CharacterHotkeyVariant[] {
   ];
 }
 
-export function expandCharacterHotkey(hotkey: string): CharacterHotkeyVariant[] {
-  const parts = hotkey.split("+").map((part) => part.trim());
-  const key = parts.at(-1);
-  if (!key) return [{ hotkey }];
+/**
+ * The keys that type `+` on common layouts, matched by position: the engine
+ * no longer falls back from `event.key` to `event.code` for an unshifted glyph.
+ */
+function plusVariants(modifiers: string[], hasExplicitShift: boolean): CharacterHotkeyVariant[] {
+  if (hasExplicitShift) {
+    return [
+      characterVariant(modifiers, "[Equal]", ["+", "="]),
+      characterVariant(modifiers, "[Slash]", ["+"]),
+    ];
+  }
+  return [
+    characterVariant(modifiers, "[Equal]", ["+"]),
+    characterVariant([...modifiers, "Shift"], "[Equal]", ["+", "="]),
+    ...withOptionalShift(modifiers, "[Slash]", "+"),
+  ];
+}
 
+export function expandCharacterHotkey(input: string): CharacterHotkeyVariant[] {
+  const parts = input.split("+").map((part) => part.trim());
+  const last = parts.at(-1);
+  if (!last) return [{ hotkey: input }];
+
+  const key = canonicalHotkeyKey(last);
   const modifiers = parts.slice(0, -1);
+  const hotkey = [...modifiers, key].join("+");
   const hasExplicitShift = modifiers.some(isShiftToken);
 
-  if (key === "Plus") {
-    const equalKey = [
-      characterVariant(modifiers, "=", ["+"]),
-      characterVariant([...modifiers, "Shift"], "=", ["+", "="]),
-    ];
-    const slashKey = withOptionalShift(modifiers, "/", "+");
-    if (hasExplicitShift) {
-      return [
-        characterVariant(modifiers, "=", ["+", "="]),
-        characterVariant(modifiers, "/", ["+"]),
-      ];
-    }
-    return [...equalKey, ...slashKey];
-  }
+  if (key === "Plus") return plusVariants(modifiers, hasExplicitShift);
 
   if (key === "-") return [{ hotkey, exactKeys: ["-"] }];
 
@@ -86,6 +95,9 @@ export function expandCharacterHotkey(hotkey: string): CharacterHotkeyVariant[] 
 
   if (!isSingleNonLetterCharacter(key)) return [{ hotkey }];
   if (hasExplicitShift) return [{ hotkey }];
+  // ⌘⇧[ / ⌘⇧] are chords of their own (Browser and Editor tab switching), so
+  // an unshifted bracket binding must not take them as an optional Shift.
+  if (key === "[" || key === "]") return [{ hotkey, exactKeys: [key] }];
 
   return withOptionalShift(modifiers, key, key);
 }

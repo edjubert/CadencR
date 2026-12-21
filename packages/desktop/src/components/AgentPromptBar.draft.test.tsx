@@ -4,7 +4,19 @@
  */
 import { forwardRef, useImperativeHandle, useRef, useState, type ForwardedRef } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@/test-utils";
+import { act, fireEvent, screen, waitFor } from "@/test-utils";
+import { renderWithQueries, noVirtualSkills, seedQuery } from "@/test-fixtures/render-with-queries";
+import { rejectApiRequests } from "@/test/reject-api-requests";
+import { getGetFeatureQueryKey, getListDiffCommentsQueryKey } from "@/api/generated";
+import { createMockApiFeature } from "@/test-fixtures";
+
+const render = renderWithQueries(noVirtualSkills, (client) => {
+  for (const id of [10, 11, 77]) {
+    seedQuery(client, getGetFeatureQueryKey(id), createMockApiFeature({ id }));
+    seedQuery(client, getListDiffCommentsQueryKey(id), []);
+  }
+});
+beforeEach(rejectApiRequests);
 
 vi.mock("@tanstack/react-hotkeys", () => ({ useHotkeys: vi.fn() }));
 
@@ -13,9 +25,27 @@ const usePromptDraftMock = vi.fn(() => ({
   initialDraft: null as string | null,
   draftFeatureId: null as number | null,
 }));
-vi.mock("@/hooks/usePromptDraft", () => ({
-  usePromptDraft: (...args: unknown[]) => usePromptDraftMock(...(args as [])),
-}));
+// The real hook re-renders its consumer when its draft query resolves; the
+// prompt bar is memoized, so a parent re-render with equal props would not.
+// `publishDraft()` stands in for that resolution.
+const draftUpdates = { version: 0, listeners: new Set<() => void>() };
+function publishDraft(): void {
+  draftUpdates.version += 1;
+  for (const listener of draftUpdates.listeners) listener();
+}
+vi.mock("@/hooks/usePromptDraft", async () => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (listener: () => void): (() => void) => {
+    draftUpdates.listeners.add(listener);
+    return () => draftUpdates.listeners.delete(listener);
+  };
+  return {
+    usePromptDraft: (...args: unknown[]) => {
+      useSyncExternalStore(subscribe, () => draftUpdates.version);
+      return usePromptDraftMock(...(args as []));
+    },
+  };
+});
 
 vi.mock("@/hooks/usePromptHistory", () => ({
   usePromptHistory: vi.fn(() => ({ addEntry: vi.fn(), history: [], resetNavigation: vi.fn() })),
@@ -59,6 +89,7 @@ vi.mock("./prompt-editor/PromptEditor", () => {
         },
         // Unused by these tests but required by the PromptEditorHandle type.
         focus: () => textareaRef.current?.focus(),
+        blur: () => textareaRef.current?.blur(),
         clear: () => setValue(""),
         getText: () => value,
       }),
@@ -145,7 +176,7 @@ describe("AgentPromptBar conversation isolation", () => {
       initialDraft: "fresh draft for feature 11",
       draftFeatureId: 11,
     });
-    rerender(<AgentPromptBar onSend={onSend} onStop={onStop} status="idle" featureId={11} />);
+    act(() => publishDraft());
     expect(screen.getByRole("textbox")).toHaveValue("fresh draft for feature 11");
   });
 
@@ -295,6 +326,39 @@ describe("AgentPromptBar conversation isolation", () => {
 
     expect(screen.getByRole("textbox")).toHaveValue("restored draft");
     expect(setTextSpy).toHaveBeenCalledWith("restored draft", true);
+  });
+
+  it("keeps a failed send and the text typed meanwhile as the draft after a remount", async () => {
+    // `stored` stands in for feature_settings.draft_prompt, the store the composer restores from.
+    let stored: string | null = null;
+    usePromptDraftMock.mockImplementation(() => ({
+      saveDraft: vi.fn((text: string | null) => {
+        stored = text;
+      }),
+      initialDraft: stored,
+      draftFeatureId: 10,
+    }));
+    let rejectSend: (error: Error) => void = () => {};
+    const failingSend = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const first = render(
+      <AgentPromptBar onSend={failingSend} onStop={onStop} status="idle" featureId={10} />,
+    );
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "first" } });
+    fireEvent.click(screen.getByLabelText("Send message"));
+    // Typed while the send waits for a socket that is down.
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "second" } });
+    await act(async () => rejectSend(new Error("socket closed")));
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue("first\n\nsecond"));
+
+    first.unmount();
+    render(<AgentPromptBar onSend={failingSend} onStop={onStop} status="idle" featureId={10} />);
+
+    expect(screen.getByRole("textbox")).toHaveValue("first\n\nsecond");
   });
 
   it("threads featureId into usePromptDraft", () => {

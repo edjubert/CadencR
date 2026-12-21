@@ -1,21 +1,19 @@
+import { decodeEnvelope, createSessionEnvelope, type WsEnvelope } from "./ws-envelope-contract";
+export { createSessionEnvelope, type WsEnvelope } from "./ws-envelope-contract";
+import type {
+  CommandsGetPayload,
+  GateCloseReason,
+  PermissionRespondPayload,
+  PromptSource,
+  RuntimeConfigOverrides,
+} from "@/api/generated";
+export type { GateCloseReason } from "@/api/generated";
+import { recordDiagnosticEvent } from "./renderer-diagnostics";
+import { streamDiagnosticDetail } from "./renderer-diagnostic-stream";
 import type { PromptAttachmentPayload } from "@/types/agent-types";
 import type { SlashCommandKind } from "@/lib/slash-command";
 import type { PromptCommandPolicyPayload } from "@/lib/prompt-command-policy";
 import { normalizeMessageUuid } from "@/lib/message-uuid";
-
-/**
- * WebSocket envelope utilities for communicating with the Rust Axum WS endpoint.
- *
- * Mirrors the WsEnvelope struct in packages/service/src/domain/ws_session/protocol.rs.
- */
-
-export interface WsEnvelope {
-  id: string;
-  domain: string;
-  action: string;
-  ref?: string;
-  payload: unknown;
-}
 
 export interface SessionConfig {
   provider?: string;
@@ -27,9 +25,13 @@ export interface SessionConfig {
   featureId?: number;
 }
 
-export type GateCloseReason = "sleep" | "escape";
+type ExtensionDomain = "app" | "commands" | "plugin";
 
-export function createEnvelope(domain: string, action: string, payload: unknown): WsEnvelope {
+export function createEnvelope(
+  domain: ExtensionDomain,
+  action: string,
+  payload: unknown,
+): WsEnvelope {
   return {
     id: crypto.randomUUID(),
     domain,
@@ -39,15 +41,14 @@ export function createEnvelope(domain: string, action: string, payload: unknown)
 }
 
 export function parseEnvelope(raw: string): WsEnvelope {
-  const parsed = JSON.parse(raw);
-  if (!parsed.domain || !parsed.action) {
-    throw new Error("Invalid envelope: missing domain or action");
-  }
-  return parsed as WsEnvelope;
+  const parsed: unknown = JSON.parse(raw);
+  const envelope = decodeEnvelope(parsed);
+  recordDiagnosticEvent("stream", streamDiagnosticDetail(envelope));
+  return envelope;
 }
 
 export function createSessionInit(config: SessionConfig): WsEnvelope {
-  return createEnvelope("session", "init", {
+  return createSessionEnvelope("init", {
     provider: config.provider ?? null,
     model: config.model ?? null,
     thinking_effort: config.thinkingEffort ?? null,
@@ -62,12 +63,16 @@ export function createSessionInit(config: SessionConfig): WsEnvelope {
  * First-prompt branch provisioning, resolved from the worktree-mode picker.
  * The backend acts on this *after* auto-naming the feature, so the new branch
  * (worktree or project-path) carries the prompt-derived name:
- *   - `worktree` → backend `ensure_worktree` (reads persisted feature settings).
+ *   - `worktree` → backend `ensure_worktree` (reads the reuse settings saved
+ *     before the send).
+ *   - `new_worktree` → the backend records the choice (`baseBranch` when one
+ *     is picked), then provisions a new worktree.
  *   - `project_branch` → backend forks a project-path branch named after the
  *     feature ("From branch"); `base` of `null` forks from the current HEAD.
  */
 export type FirstPromptBranchSetup =
   | { kind: "worktree" }
+  | { kind: "new_worktree"; baseBranch: string | null }
   | { kind: "project_branch"; base: string | null };
 
 export interface PromptDispatchOptions {
@@ -76,6 +81,8 @@ export interface PromptDispatchOptions {
   claudeProfile?: string;
   /** Stable Cadencr identity generated before dispatch and preserved on retries. */
   messageUuid?: string;
+  /** A prompt the person did not type (a widget's answer); the transcript hides it. */
+  source?: PromptSource;
 }
 
 export interface PromptSendOptions extends PromptDispatchOptions {
@@ -91,19 +98,23 @@ export function createPromptSend(
   const messageUuid = options.messageUuid
     ? normalizeMessageUuid(options.messageUuid)
     : crypto.randomUUID();
-  return createEnvelope("session", "prompt.send", {
+  return createSessionEnvelope("prompt.send", {
     session_id: sessionId,
     text,
     ...(options.attachments && options.attachments.length > 0
       ? { attachments: options.attachments }
       : {}),
     ...(branchSetup?.kind === "worktree" ? { use_worktree: true } : {}),
+    ...(branchSetup?.kind === "new_worktree"
+      ? { use_worktree: true, new_worktree: { base_branch: branchSetup.baseBranch } }
+      : {}),
     ...(branchSetup?.kind === "project_branch"
       ? { new_project_branch: { base: branchSetup.base } }
       : {}),
     message_uuid: messageUuid,
     ...(options.trackPromptReceipt ? { track_prompt_receipt: true } : {}),
     ...(options.claudeProfile ? { profile: options.claudeProfile } : {}),
+    ...(options.source ? { source: options.source } : {}),
   });
 }
 
@@ -117,10 +128,10 @@ interface PermissionRespondOptions {
 export function createPermissionRespond(
   sessionId: string,
   requestId: string,
-  decision: "allow_once" | "allow_future" | "deny",
+  decision: PermissionRespondPayload["decision"],
   options: PermissionRespondOptions = {},
 ): WsEnvelope {
-  return createEnvelope("session", "permission.respond", {
+  return createSessionEnvelope("permission.respond", {
     session_id: sessionId,
     request_id: requestId,
     ...(options.messageUuid ? { message_uuid: options.messageUuid } : {}),
@@ -132,7 +143,7 @@ export function createPermissionRespond(
 }
 
 export function createInterrupt(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "interrupt", { session_id: sessionId });
+  return createSessionEnvelope("interrupt", { session_id: sessionId });
 }
 
 /**
@@ -146,7 +157,7 @@ export function createRewind(
   messageId: number,
   options: { confirmDiscard?: boolean } = {},
 ): WsEnvelope {
-  return createEnvelope("session", "branch.rewind", {
+  return createSessionEnvelope("branch.rewind", {
     session_id: sessionId,
     message_id: messageId,
     confirm_discard: options.confirmDiscard ?? false,
@@ -159,7 +170,7 @@ export function createRewind(
  * becomes the new session's draft.
  */
 export function createFork(sessionId: string, messageId: number): WsEnvelope {
-  return createEnvelope("session", "branch.fork", {
+  return createSessionEnvelope("branch.fork", {
     session_id: sessionId,
     message_id: messageId,
   });
@@ -172,11 +183,11 @@ export function createFork(sessionId: string, messageId: number): WsEnvelope {
  * provider it belongs to. See `domain::ws_session::handler::session_control`.
  */
 export function createSessionSuspend(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "suspend", { session_id: sessionId });
+  return createSessionEnvelope("suspend", { session_id: sessionId });
 }
 
 export function createSessionResume(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "resume", { session_id: sessionId });
+  return createSessionEnvelope("resume", { session_id: sessionId });
 }
 
 export function createGateClose(
@@ -184,7 +195,7 @@ export function createGateClose(
   requestId: string | null,
   reason: GateCloseReason,
 ): WsEnvelope {
-  return createEnvelope("session", "gate.close", {
+  return createSessionEnvelope("gate.close", {
     session_id: sessionId,
     request_id: requestId,
     reason,
@@ -192,73 +203,105 @@ export function createGateClose(
 }
 
 export function createModelSet(sessionId: string, model: string, provider: string): WsEnvelope {
-  return createEnvelope("session", "model.set", {
+  return createSessionEnvelope("model.set", {
     session_id: sessionId,
     model,
     provider,
   });
 }
 
-export function createProviderSet(sessionId: string, provider: string): WsEnvelope {
-  return createEnvelope("session", "provider.set", {
+export function createProviderSet(sessionId: string, provider: string, model?: string): WsEnvelope {
+  return createSessionEnvelope("provider.set", {
     session_id: sessionId,
     provider,
+    ...(model !== undefined ? { model } : {}),
   });
 }
 
 export function createModeSet(sessionId: string, mode: string): WsEnvelope {
-  return createEnvelope("session", "mode.set", { session_id: sessionId, mode });
+  return createSessionEnvelope("mode.set", { session_id: sessionId, mode });
 }
 
 export function createAccessModeSet(sessionId: string, mode: string): WsEnvelope {
-  return createEnvelope("session", "access_mode.set", {
+  return createSessionEnvelope("access_mode.set", {
     session_id: sessionId,
     mode,
   });
 }
 
 export function createEffortSet(sessionId: string, thinkingEffort?: string): WsEnvelope {
-  return createEnvelope("session", "effort.set", {
+  return createSessionEnvelope("effort.set", {
     session_id: sessionId,
     thinking_effort: thinkingEffort ?? null,
   });
 }
 
 export function createFastModeSet(sessionId: string, enabled: boolean): WsEnvelope {
-  return createEnvelope("session", "fast_mode.set", {
+  return createSessionEnvelope("fast_mode.set", {
     session_id: sessionId,
     enabled,
   });
 }
 
 export function createProfileSet(sessionId: string, profile: string): WsEnvelope {
-  return createEnvelope("session", "profile.set", {
+  return createSessionEnvelope("profile.set", {
     session_id: sessionId,
     profile,
   });
 }
+export type RuntimeConfigOverridePatch = RuntimeConfigOverrides;
+/** One runtime setting, replayed after a reconnect like `model.set` / `effort.set`. */
+export type RuntimeSettingOverride =
+  | { model: string }
+  | { thinking_effort: string | null }
+  | { fast_mode: boolean };
+export function createRuntimeOverridesSet(
+  sessionId: string,
+  runtimeOverrides: RuntimeConfigOverridePatch,
+): WsEnvelope {
+  return createSessionEnvelope("runtime_overrides.set", {
+    session_id: sessionId,
+    runtime_overrides: runtimeOverrides,
+  });
+}
+
+export function createSessionConfigGet(sessionId: string): WsEnvelope {
+  return createSessionEnvelope("config.get", { session_id: sessionId });
+}
+
+export function createSessionConfigSet(
+  sessionId: string,
+  configId: string,
+  value: string | boolean,
+): WsEnvelope {
+  return createSessionEnvelope("config.set", {
+    session_id: sessionId,
+    config_id: configId,
+    value,
+  });
+}
 
 export function createDestroy(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "destroy", { session_id: sessionId });
+  return createSessionEnvelope("destroy", { session_id: sessionId });
 }
 
 export function createSessionClear(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "clear", { session_id: sessionId });
-}
-
-export function createSessionDelete(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "delete", { session_id: sessionId });
+  return createSessionEnvelope("clear", { session_id: sessionId });
 }
 
 export function createSessionCompact(sessionId: string): WsEnvelope {
-  return createEnvelope("session", "compact", {
+  return createSessionEnvelope("compact", {
     session_id: sessionId,
     message_uuid: crypto.randomUUID(),
   });
 }
 
-export function createCommandsGet(cwd: string, provider: string): WsEnvelope {
-  return createEnvelope("commands", "get", { cwd, provider });
+export function createCommandsGet(cwd: string, provider: string, profile?: string): WsEnvelope {
+  return createEnvelope("commands", "get", {
+    cwd,
+    provider,
+    ...(profile ? { profile } : {}),
+  } satisfies CommandsGetPayload);
 }
 
 export interface CommandsListPayload {
@@ -268,14 +311,16 @@ export interface CommandsListPayload {
     kind?: SlashCommandKind;
   }>;
   prompt_command_policy?: PromptCommandPolicyPayload;
+  /** Why the provider's own commands are missing from `commands`. */
+  error?: string;
 }
 
 export function createHistoryGet(projectId: number): WsEnvelope {
-  return createEnvelope("session", "history.get", { project_id: projectId });
+  return createSessionEnvelope("history.get", { project_id: projectId });
 }
 
 export function createHistoryAdd(projectId: number, content: string): WsEnvelope {
-  return createEnvelope("session", "history.add", {
+  return createSessionEnvelope("history.add", {
     project_id: projectId,
     content,
   });

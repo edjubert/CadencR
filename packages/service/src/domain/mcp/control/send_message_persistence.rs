@@ -4,6 +4,7 @@ use crate::domain::sessions::models::AgentMessageOrigin;
 use crate::domain::sessions::user_messages::{
     persist_user_message, NewUserMessage, PersistedUserMessage,
 };
+use crate::domain::ws_session::runtime::prompt::McpSettings;
 use crate::error::AppError;
 
 pub(super) struct ImmediateMessageRequest<'a> {
@@ -32,6 +33,7 @@ pub(super) async fn persist_immediate_message(
     )
     .await?;
     if persisted.inserted {
+        McpSettings::read()?;
         persist_immediate_side_effects(&mut tx, &request, persisted.id).await?;
     }
     validate_immediate_options(&mut tx, &request, persisted.id).await?;
@@ -42,7 +44,7 @@ pub(super) async fn persist_immediate_message(
     )
     .await?
     .ok_or_else(|| {
-        AppError::Internal(format!(
+        AppError::internal(format!(
             "message {} is missing canonical provenance",
             persisted.id
         ))
@@ -180,7 +182,6 @@ pub(super) async fn insert_message_link(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::migrate::{run_migrations, MigrationContext};
 
     #[tokio::test]
     async fn retry_reuses_one_message_origin_and_link() {
@@ -253,10 +254,7 @@ mod tests {
     }
 
     async fn setup() -> (sqlx::SqlitePool, AppState, SessionScope, SessionScope) {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        run_migrations(&MigrationContext::pool_only(&pool))
-            .await
-            .unwrap();
+        let pool = crate::shared::test_db::migrated_pool().await;
         sqlx::query("INSERT INTO projects (id, name, path) VALUES (7, 'p', '/tmp/p')")
             .execute(&pool)
             .await

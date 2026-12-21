@@ -22,10 +22,20 @@ const mocks = vi.hoisted(() => {
 vi.mock("@tanstack/react-router", () => ({
   createRootRoute: (opts: { component: unknown }) => ({ options: opts }),
   Outlet: () => <div data-testid="outlet">outlet content</div>,
+  useMatch: () => undefined,
   useNavigate: () => mocks.mockNavigate,
-  useRouterState: () => ({
-    location: { pathname: "/" },
-  }),
+  useRouterState: (options?: {
+    select?: (state: {
+      location: { pathname: string; search?: Record<string, unknown> };
+      matches: { pathname: string }[];
+    }) => unknown;
+  }) => {
+    const state = {
+      location: { pathname: "/" },
+      matches: [{ pathname: "/" }],
+    };
+    return options?.select ? options.select(state) : state;
+  },
   Link: ({ children, to }: { children: unknown; to: string }) => {
     const React = require("react");
     return React.createElement("a", { href: to }, children);
@@ -33,13 +43,12 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@tanstack/react-hotkeys", () => ({ useHotkeys: vi.fn() }));
-vi.mock("@/hooks/useDebouncedSetting", () => ({
-  useDebouncedSetting: vi.fn(() => ({ value: "256", setValue: vi.fn(), isLoading: false })),
-  useDebouncedSettingFromMap: vi.fn(() => ({
-    value: "256",
-    setValue: vi.fn(),
-    isLoading: false,
-  })),
+// Launch dialogs read the calendar and localStorage and need the language
+// provider; the layout under test does not depend on them.
+vi.mock("@/components/LaunchDialogs", () => ({ LaunchDialogs: () => null }));
+vi.mock("@/hooks/useSetting", () => ({
+  useSetting: vi.fn(() => ({ value: "256", setValue: vi.fn(), isLoading: false })),
+  useSettingWriter: vi.fn(() => ({ setValue: vi.fn(), isSaving: false })),
 }));
 
 vi.mock("@/api/settings", () => ({
@@ -68,6 +77,9 @@ vi.mock("@/components/ui/resizable", () => ({
 }));
 
 import { Route } from "./__root";
+import { setupRootLayout } from "@/test/root-layout";
+
+beforeEach(setupRootLayout);
 
 function RootLayout() {
   const Component = (Route as unknown as { options: { component: React.ComponentType } }).options

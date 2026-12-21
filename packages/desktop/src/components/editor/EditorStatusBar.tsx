@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 /**
  * Bottom status bar for a single CodeMirror editor buffer. Renders cursor
  * position, autosave indicator, LSP status, language label, encoding, and
@@ -6,6 +7,7 @@
  */
 import { memo, type ReactNode } from "react";
 import { EyeIcon, PencilIcon } from "lucide-react";
+import { EditorDiskSyncIndicator, type EditorDiskSyncState } from "./EditorDiskSyncIndicator";
 import { LspStatusIndicator } from "./LspStatusIndicator";
 import type { LspStatus } from "@/lib/lsp/useLsp";
 
@@ -19,6 +21,9 @@ export interface EditorStatusBarProps {
   col: number;
   language: ReactNode;
   autoSavedVisible: boolean;
+  diskSync?: EditorDiskSyncState;
+  isFormatting?: boolean;
+  readError?: string;
   lspStatus: LspStatus;
   lspLanguageId: string | null;
   lspError?: string;
@@ -38,18 +43,45 @@ export const EditorStatusBar = memo(function EditorStatusBar({
   col,
   language,
   autoSavedVisible,
+  diskSync,
+  isFormatting,
+  readError,
   lspStatus,
   lspLanguageId,
   lspError,
   onLspRetry,
   preview,
 }: EditorStatusBarProps) {
+  const { t } = useUiTranslation();
   const isPreview = preview?.active ?? false;
   return (
     <div className="flex items-center justify-between px-3 py-0.5 border-t border-border bg-card text-xs text-muted-foreground shrink-0">
-      <span>{isPreview ? "Preview" : `Ln ${line}, Col ${col}`}</span>
+      <span>
+        {isPreview
+          ? t("workspace.editor.editorStatusBar.preview", "Preview")
+          : t("workspace.editor.editorStatusBar.cursorPosition", "Ln {{line}}, Col {{column}}", {
+              line,
+              column: col,
+            })}
+      </span>
       <div className="flex items-center gap-3">
-        {autoSavedVisible && <span>Auto-saved</span>}
+        {readError && (
+          <span role="alert" title={readError} className="text-destructive">
+            {t("workspace.editor.editorStatusBar.diskCheckFailed", "Disk check failed")}
+          </span>
+        )}
+        {diskSync && <EditorDiskSyncIndicator sync={diskSync} />}
+        {isFormatting ? (
+          <span role="status">
+            {t("workspace.editor.editorStatusBar.formatting", "Formatting…")}
+          </span>
+        ) : diskSync?.isSaving ? (
+          <span role="status">{t("workspace.editor.editorStatusBar.saving", "Saving…")}</span>
+        ) : (
+          autoSavedVisible && (
+            <span>{t("workspace.editor.editorStatusBar.autoSaved", "Auto-saved")}</span>
+          )
+        )}
         {preview && (
           <button
             type="button"
@@ -58,7 +90,9 @@ export const EditorStatusBar = memo(function EditorStatusBar({
             aria-pressed={isPreview}
           >
             {isPreview ? <PencilIcon className="size-3" /> : <EyeIcon className="size-3" />}
-            {isPreview ? "Edit" : "Preview"}
+            {isPreview
+              ? t("workspace.editor.editorStatusBar.edit", "Edit")
+              : t("workspace.editor.editorStatusBar.preview", "Preview")}
           </button>
         )}
         <span className="inline-flex items-center gap-1">

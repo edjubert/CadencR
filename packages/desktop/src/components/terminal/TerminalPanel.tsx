@@ -1,6 +1,7 @@
 import { forwardRef, memo } from "react";
 import { createPortal } from "react-dom";
 import { MobileTerminalKeyBar } from "./MobileTerminalKeyBar";
+import { TerminalCompatibilityNotice } from "./TerminalCompatibilityNotice";
 import { TerminalPaneToolbar } from "./TerminalPaneToolbar";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import {
@@ -9,7 +10,7 @@ import {
   type TerminalPanelHandle,
   type TerminalPanelProps,
 } from "./useTerminalPanelController";
-import { XTermInstance } from "./XTermInstance";
+import { TerminalCoreInstance } from "@/components/terminal-core";
 
 export type { TerminalPanelHandle } from "./useTerminalPanelController";
 
@@ -67,11 +68,14 @@ function TerminalPanelLayout({
         )}
       </div>
       {controller.isMobile && controller.leaves.length > 0 && !props.state.isMinimized && (
-        <MobileTerminalKeyBar
-          ctrlArmed={controller.focus.ctrlArmed}
-          onToggleCtrl={controller.focus.toggleCtrl}
-          onSendKey={controller.focus.sendKeyToActivePane}
-        />
+        <>
+          <TerminalCompatibilityNotice />
+          <MobileTerminalKeyBar
+            ctrlArmed={controller.focus.ctrlArmed}
+            onToggleCtrl={controller.focus.toggleCtrl}
+            onSendKey={controller.focus.sendKeyToActivePane}
+          />
+        </>
       )}
     </>
   );
@@ -86,14 +90,14 @@ function TerminalPortals({
 }) {
   return controller.slots.activeSlots.map(({ leaf, slot }) =>
     createPortal(
-      <XTermInstance
+      <TerminalCoreInstance
         key={leaf.id}
         ref={(handle) => controller.focus.setPaneRef(leaf.id, handle)}
         featureId={props.featureId}
         projectId={props.projectId}
         existingPtyId={leaf.ptyId}
         requestedCwd={props.expectedCwd ?? undefined}
-        theme={controller.xtermPalette}
+        theme={controller.terminalPalette}
         fontFamily={controller.monoFontFamily}
         initialCommand={leaf.initialCommand}
         onInitialCommandConsumed={() => controller.clearInitialCommand(props.featureId, leaf.id)}

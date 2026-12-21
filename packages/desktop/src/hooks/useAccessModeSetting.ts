@@ -1,7 +1,8 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useMemo } from "react";
 import { useGetWorkspaceSetting } from "@/api/generated";
-import { useSetWorkspaceSettingWithCache } from "@/hooks/useSetWorkspaceSettingWithCache";
-import { providerAccessModeConfig } from "@/lib/provider-access-modes";
+import { useSettingWriter } from "@/hooks/useSetting";
+import type { ProviderAccessModeConfig } from "@/lib/provider-access-modes";
 import { parseAccessMode, type AccessMode } from "@/types/access-mode";
 import { toast } from "sonner";
 
@@ -14,21 +15,28 @@ interface UseAccessModeSettingResult {
   handleAccessModeChange: (mode: AccessMode) => void;
 }
 
-export function useAccessModeSetting(providerId: string): UseAccessModeSettingResult {
-  const config = providerAccessModeConfig(providerId);
+/** Use the caller's workspace controls, including when another tab publishes its catalog. */
+export function useAccessModeSetting(
+  config: ProviderAccessModeConfig | null,
+): UseAccessModeSettingResult {
   const settingKey = config?.settingKey ?? "codex_permission_mode";
   const setting = useGetWorkspaceSetting(settingKey, { query: { enabled: config != null } });
-  const { setValue, isPending } = useSetWorkspaceSettingWithCache(settingKey);
+  const { setValue, isSaving: isPending } = useSettingWriter(settingKey);
   const globalAccessMode = parseAccessMode(setting.data?.value);
   const providerLabel = config?.providerLabel ?? null;
   const handleAccessModeChange = useCallback(
     (mode: AccessMode): void => {
       if (!providerLabel || mode === globalAccessMode) return;
-      setValue(mode)
-        .then(() => toast.success(`${providerLabel} access default updated`))
-        .catch((error: unknown) => {
-          console.warn("Access mode setting save failed after user-facing toast", error);
-        });
+      void setValue(mode).then((saved) => {
+        if (saved)
+          toast.success(
+            translateUi(
+              "settings.providers.useAccessModeSetting.updated",
+              "{{provider}} access default updated",
+              { provider: providerLabel },
+            ),
+          );
+      });
     },
     [globalAccessMode, providerLabel, setValue],
   );

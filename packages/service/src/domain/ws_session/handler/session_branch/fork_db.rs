@@ -4,6 +4,9 @@
 //! fork can never surface. Kept separate from the WS handler so the handler
 //! stays a thin orchestration layer.
 
+mod copy;
+use copy::{copy_message_origins, copy_subagent_runs, copy_worktree_settings, record_fork_lineage};
+
 /// What a fork produced: the new feature + session, plus the project they live
 /// under (the originating client navigates to `project_id`/`new_feature_id`).
 pub(super) struct ForkResult {
@@ -36,11 +39,15 @@ pub(super) async fn create_forked_feature(
         _ => "Fork".to_string(),
     };
 
+    // The copied prefix carries any content storage cleanup removed, so the
+    // fork inherits the marker the desktop warns from.
     let new_feature_id = sqlx::query(
-        "INSERT INTO features (project_id, title, status, type) VALUES (?, ?, 'active', 'ws-session')",
+        "INSERT INTO features (project_id, title, status, type, content_compacted_at) \
+         SELECT ?, ?, 'active', 'ws-session', content_compacted_at FROM features WHERE id = ?",
     )
     .bind(project_id)
     .bind(&fork_title)
+    .bind(source_feature_id)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -64,9 +71,9 @@ pub(super) async fn create_forked_feature(
     let new_session_id = sqlx::query(
         "INSERT INTO agent_sessions \
             (feature_id, agent_type, runtime_provider, runtime_session_id, status, \
-             model, profile, permission_mode, codex_permission_mode, draft_prompt, started_at) \
+             model, profile, runtime_overrides, thinking_effort, fast_mode, permission_mode, codex_permission_mode, draft_prompt, started_at) \
          SELECT ?, agent_type, runtime_provider, ?, 'paused', \
-             model, profile, permission_mode, codex_permission_mode, ?, datetime('now') \
+             model, profile, runtime_overrides, thinking_effort, fast_mode, permission_mode, codex_permission_mode, ?, datetime('now') \
          FROM agent_sessions WHERE id = ?",
     )
     .bind(new_feature_id)
@@ -77,13 +84,20 @@ pub(super) async fn create_forked_feature(
     .await?
     .last_insert_rowid();
 
-    // Copy messages [0, message_id) into the new session, preserving order.
+    // Copy messages [0, message_id) into the new session, preserving order,
+    // with what is known of their delivery: a widget answer that failed must
+    // not read as sent (and lock its widget) in the fork. One still on its
+    // way has no receipt to wait for there, so it reads as unconfirmed.
     sqlx::query(
         "INSERT INTO agent_messages \
             (session_id, role, content, message_type, tool_name, tool_use_id, \
-             parent_tool_use_id, model, provider_message_uuid, message_uuid, created_at) \
+             parent_tool_use_id, model, provider_message_uuid, message_uuid, \
+             delivery_state, created_at) \
          SELECT ?, role, content, message_type, tool_name, tool_use_id, \
-             parent_tool_use_id, model, provider_message_uuid, message_uuid, created_at \
+             parent_tool_use_id, model, provider_message_uuid, message_uuid, \
+             CASE delivery_state WHEN 'pending_agent' THEN 'delivery_unknown' \
+                 ELSE delivery_state END, \
+             created_at \
          FROM agent_messages WHERE session_id = ? AND id < ? ORDER BY id",
     )
     .bind(new_session_id)
@@ -91,6 +105,7 @@ pub(super) async fn create_forked_feature(
     .bind(message_id)
     .execute(&mut *tx)
     .await?;
+    copy_subagent_runs(&mut tx, new_session_id, source_session_id).await?;
 
     record_fork_lineage(
         &mut tx,
@@ -100,6 +115,7 @@ pub(super) async fn create_forked_feature(
         message_id,
     )
     .await?;
+    copy_message_origins(&mut tx, new_session_id, source_session_id, message_id).await?;
 
     tx.commit().await?;
     Ok(ForkResult {
@@ -107,66 +123,6 @@ pub(super) async fn create_forked_feature(
         new_session_id,
         project_id,
     })
-}
-
-/// Share the source worktree verbatim. Provisioning then short-circuits on the
-/// existing path instead of attempting a second `git worktree add`.
-///
-/// `feature_branch` travels with it for the same reason `worktree_branch` does:
-/// a fork works on the source's branch rather than getting its own, so without
-/// it a forked worktree-free feature falls back to whatever the shared project
-/// checkout has on HEAD.
-async fn copy_worktree_settings(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    new_feature_id: i64,
-    source_feature_id: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO feature_settings (feature_id, key, value) \
-         SELECT ?, key, value FROM feature_settings \
-         WHERE feature_id = ? \
-         AND (key LIKE 'worktree%' OR key = 'skip_worktree' OR key = ?)",
-    )
-    .bind(new_feature_id)
-    .bind(source_feature_id)
-    .bind(crate::domain::git::service::SETTING_FEATURE_BRANCH)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Mark the forked conversation's first message as session-generated from the
-/// source feature, so the existing provenance badge renders "forked from …".
-/// No-op when the fork keeps nothing (forking at the first message).
-async fn record_fork_lineage(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    new_session_id: i64,
-    source_session_id: i64,
-    source_feature_id: i64,
-    source_message_id: i64,
-) -> Result<(), sqlx::Error> {
-    let first_message_id: Option<i64> =
-        sqlx::query_scalar("SELECT MIN(id) FROM agent_messages WHERE session_id = ?")
-            .bind(new_session_id)
-            .fetch_one(&mut **tx)
-            .await?;
-    let Some(first_message_id) = first_message_id else {
-        return Ok(());
-    };
-
-    sqlx::query(
-        "INSERT INTO agent_message_origins \
-            (message_id, origin_kind, source_session_id, source_feature_id, source_message_id, note) \
-         VALUES (?, 'session_generated', ?, ?, ?, 'Forked conversation') \
-         ON CONFLICT(message_id) DO NOTHING",
-    )
-    .bind(first_message_id)
-    .bind(source_session_id)
-    .bind(source_feature_id)
-    .bind(source_message_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -184,7 +140,7 @@ mod tests {
         sqlx::raw_sql(
             "CREATE TABLE features (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
-                title TEXT, status TEXT, type TEXT);
+                title TEXT, status TEXT, type TEXT, content_compacted_at TEXT);
              CREATE TABLE feature_settings (
                 feature_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (feature_id, key));
              CREATE TABLE agent_sessions (
@@ -192,16 +148,26 @@ mod tests {
                 agent_type TEXT, runtime_provider TEXT, runtime_session_id TEXT,
                 status TEXT, model TEXT, profile TEXT, permission_mode TEXT,
                 codex_permission_mode TEXT DEFAULT 'default', draft_prompt TEXT,
-                started_at TEXT);
+                started_at TEXT, runtime_overrides TEXT, thinking_effort TEXT, fast_mode INTEGER DEFAULT 0);
              CREATE TABLE agent_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
                 role TEXT, content TEXT, message_type TEXT, tool_name TEXT,
                 tool_use_id TEXT, parent_tool_use_id TEXT, model TEXT,
-                provider_message_uuid TEXT, message_uuid TEXT, created_at TEXT);
+                provider_message_uuid TEXT, message_uuid TEXT, delivery_state TEXT,
+                created_at TEXT);
+             CREATE TABLE agent_subagent_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
+                tool_use_id TEXT NOT NULL, parent_tool_use_id TEXT, status TEXT NOT NULL,
+                status_reason TEXT, agent_type TEXT, agent_name TEXT, description TEXT,
+                prompt TEXT, model TEXT, model_resolved INTEGER NOT NULL DEFAULT 0,
+                reasoning_effort TEXT, background INTEGER NOT NULL DEFAULT 0,
+                child_session_id TEXT, duration_ms INTEGER, total_tokens INTEGER,
+                tool_use_count INTEGER, result_summary TEXT, started_at TEXT NOT NULL,
+                ended_at TEXT, updated_at TEXT NOT NULL, UNIQUE (session_id, tool_use_id));
              CREATE TABLE agent_message_origins (
                 message_id INTEGER PRIMARY KEY, origin_kind TEXT NOT NULL,
                 source_session_id INTEGER, source_feature_id INTEGER,
-                source_message_id INTEGER, note TEXT,
+                source_project_id INTEGER, source_message_id INTEGER, note TEXT,
                 created_at TEXT DEFAULT (datetime('now')));
              INSERT INTO features (id, project_id, title, status, type)
                 VALUES (9, 3, 'My feature', 'active', 'ws-session');
@@ -224,6 +190,88 @@ mod tests {
         .await
         .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn forks_preserve_inheritance_and_explicit_false() {
+        let pool = pool_with_source_feature().await;
+        for overrides in [
+            r#"{"model":null,"thinking_effort":null,"fast_mode":null}"#,
+            r#"{"model":"chosen","thinking_effort":"low","fast_mode":false}"#,
+        ] {
+            sqlx::query("UPDATE agent_sessions SET runtime_overrides = ?, thinking_effort = 'low', fast_mode = 1 WHERE id = 1")
+                .bind(overrides).execute(&pool).await.unwrap();
+            let fork = create_forked_feature(&pool, 1, 9, 3, "q2", Some("forked-sid"))
+                .await
+                .unwrap();
+            let copied: (String, String, bool) = sqlx::query_as(
+                "SELECT runtime_overrides, thinking_effort, fast_mode FROM agent_sessions WHERE id = ?",
+            ).bind(fork.new_session_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(copied, (overrides.to_string(), "low".to_string(), true));
+        }
+    }
+
+    /// The fork starts at the effort of the last runtime override switch, not
+    /// the one the source's first `session.init` anchored.
+    #[tokio::test]
+    async fn fork_inherits_the_effort_of_the_last_runtime_override_switch() {
+        let pool = pool_with_source_feature().await;
+        sqlx::query("UPDATE agent_sessions SET runtime_provider = 'codex_cli', thinking_effort = 'high' WHERE id = 1")
+            .execute(&pool).await.unwrap();
+        let switched = crate::domain::agents::adapter::RuntimeConfigOverrides {
+            model: Some("gpt-5.6-luna".into()),
+            thinking_effort: Some("max".into()),
+            ..Default::default()
+        };
+        crate::domain::ws_session::persistence::WsSessionPersistence::update_runtime_config_static(
+        )
+        .pool(&pool)
+        .session_id(1)
+        .overrides(&switched)
+        .model("gpt-5.6-luna")
+        .thinking_effort("max")
+        .call()
+        .await
+        .unwrap();
+        let fork = create_forked_feature(&pool, 1, 9, 3, "q2", Some("forked-sid"))
+            .await
+            .unwrap();
+        let copied: (String, String) =
+            sqlx::query_as("SELECT model, thinking_effort FROM agent_sessions WHERE id = ?")
+                .bind(fork.new_session_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(copied, ("gpt-5.6-luna".to_string(), "max".to_string()));
+    }
+
+    /// The copied prefix holds whatever storage cleanup removed, so the fork
+    /// carries the marker the desktop warns from.
+    #[tokio::test]
+    async fn a_fork_of_a_compacted_conversation_is_marked_compacted() {
+        let pool = pool_with_source_feature().await;
+        let unmarked = create_forked_feature(&pool, 1, 9, 3, "q2", None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE features SET content_compacted_at = '2026-11-20 03:00:00' WHERE id = 9",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let marked = create_forked_feature(&pool, 1, 9, 3, "q2", None)
+            .await
+            .unwrap();
+
+        for (fork, expected) in [(unmarked, None), (marked, Some("2026-11-20 03:00:00"))] {
+            let stamp: Option<String> =
+                sqlx::query_scalar("SELECT content_compacted_at FROM features WHERE id = ?")
+                    .bind(fork.new_feature_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stamp.as_deref(), expected);
+        }
     }
 
     #[tokio::test]
@@ -365,6 +413,184 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(skip.as_deref(), Some("true"));
+    }
+
+    #[tokio::test]
+    async fn fork_keeps_the_registry_of_copied_carriers_and_stops_live_ones() {
+        let pool = pool_with_source_feature().await;
+        sqlx::raw_sql(
+            "UPDATE agent_messages SET tool_use_id = 'done' WHERE id = 1;
+             UPDATE agent_messages SET tool_use_id = 'live' WHERE id = 2;
+             UPDATE agent_messages SET tool_use_id = 'cut' WHERE id = 3;
+             INSERT INTO agent_subagent_runs
+                (session_id, tool_use_id, status, description, started_at, ended_at, updated_at)
+             VALUES
+                (1, 'done', 'completed', 'Finished', 't0', 't1', 't1'),
+                (1, 'live', 'running', 'Busy', 't0', NULL, 't0'),
+                (1, 'cut', 'running', 'After the cut', 't0', NULL, 't0');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let fork = create_forked_feature(&pool, 1, 9, 3, "q2", None)
+            .await
+            .unwrap();
+
+        let copied: Vec<(String, String, Option<String>, String, bool)> = sqlx::query_as(
+            "SELECT tool_use_id, status, status_reason, description, ended_at IS NOT NULL
+             FROM agent_subagent_runs WHERE session_id = ? ORDER BY id",
+        )
+        .bind(fork.new_session_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            copied,
+            vec![
+                (
+                    "done".into(),
+                    "completed".into(),
+                    None,
+                    "Finished".into(),
+                    true
+                ),
+                (
+                    "live".into(),
+                    "stopped".into(),
+                    Some("runtime_ended".into()),
+                    "Busy".into(),
+                    true
+                ),
+            ]
+        );
+        let source_live: String = sqlx::query_scalar(
+            "SELECT status FROM agent_subagent_runs WHERE session_id = 1 AND tool_use_id = 'live'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(source_live, "running", "the source run is untouched");
+    }
+
+    /// Every copied message keeps its origin: a widget answer still reads as
+    /// one in the fork. The first message keeps the fork's lineage marker.
+    #[tokio::test]
+    async fn fork_keeps_the_origins_of_copied_messages() {
+        let pool = pool_with_source_feature().await;
+        sqlx::raw_sql(
+            "INSERT INTO agent_messages (id, session_id, role, content, message_type) VALUES
+                (5, 1, 'user', '<cadencr-ui-submit>{}</cadencr-ui-submit>', 'user_message'),
+                (6, 1, 'assistant', 'a3', 'text'),
+                (7, 1, 'user', 'q4', 'user_message');
+             INSERT INTO agent_message_origins
+                (message_id, origin_kind, source_session_id, source_feature_id, note, created_at)
+             VALUES
+                (1, 'system_generated', NULL, NULL, 'restart_continuation', 't1'),
+                (3, 'session_generated', 4, 8, 'delegated', 't3'),
+                (5, 'system_generated', NULL, NULL, 'ui_submission', 't5'),
+                (7, 'system_generated', NULL, NULL, 'ui_submission', 't7');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A gap in the source's ids: copies pair with sources by position.
+        sqlx::query("DELETE FROM agent_messages WHERE id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let fork = create_forked_feature(&pool, 1, 9, 7, "q4", None)
+            .await
+            .unwrap();
+
+        /// Content, origin kind, note, source message.
+        type CopiedMessage = (String, Option<String>, Option<String>, Option<i64>);
+        let copied: Vec<CopiedMessage> = sqlx::query_as(
+            "SELECT m.content, o.origin_kind, o.note, o.source_message_id
+             FROM agent_messages m LEFT JOIN agent_message_origins o ON o.message_id = m.id
+             WHERE m.session_id = ? ORDER BY m.id",
+        )
+        .bind(fork.new_session_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let kind = |kind: &str| Some(kind.to_string());
+        assert_eq!(
+            copied,
+            vec![
+                (
+                    "q1".into(),
+                    kind("session_generated"),
+                    kind("Forked conversation"),
+                    Some(7)
+                ),
+                (
+                    "q2".into(),
+                    kind("session_generated"),
+                    kind("delegated"),
+                    None
+                ),
+                ("a2".into(), None, None, None),
+                (
+                    "<cadencr-ui-submit>{}</cadencr-ui-submit>".into(),
+                    kind("system_generated"),
+                    kind("ui_submission"),
+                    None
+                ),
+                ("a3".into(), None, None, None),
+            ]
+        );
+        let delegated: (Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT source_session_id, source_feature_id, created_at FROM agent_message_origins
+             WHERE note = 'delegated' AND message_id IN
+                (SELECT id FROM agent_messages WHERE session_id = ?)",
+        )
+        .bind(fork.new_session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(delegated, (Some(4), Some(8), "t3".to_string()));
+        let source_origins: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_message_origins
+             WHERE message_id IN (SELECT id FROM agent_messages WHERE session_id = 1)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(source_origins, 4, "the source keeps its origins");
+    }
+
+    #[tokio::test]
+    async fn fork_keeps_what_is_known_of_each_delivery() {
+        let pool = pool_with_source_feature().await;
+        sqlx::raw_sql(
+            "UPDATE agent_messages SET delivery_state = 'delivery_failed' WHERE id = 1;
+             UPDATE agent_messages SET delivery_state = 'pending_agent' WHERE id = 3;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let fork = create_forked_feature(&pool, 1, 9, 4, "q3", None)
+            .await
+            .unwrap();
+
+        let states: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT content, delivery_state FROM agent_messages WHERE session_id = ? ORDER BY id",
+        )
+        .bind(fork.new_session_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            states,
+            vec![
+                ("q1".to_string(), Some("delivery_failed".to_string())),
+                ("a1".to_string(), None),
+                ("q2".to_string(), Some("delivery_unknown".to_string())),
+            ]
+        );
     }
 
     #[tokio::test]

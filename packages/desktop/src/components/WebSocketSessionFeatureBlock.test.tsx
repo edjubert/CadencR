@@ -1,7 +1,37 @@
-import { act, fireEvent, render } from "@/test-utils";
+import { BROWSER_DEFAULT_MODE_SETTING_KEY } from "@/lib/browser-settings";
+import { createMockGitStatus } from "@/test-fixtures";
+import { act, fireEvent } from "@/test-utils";
 import type { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  WorkspaceActivityProvider,
+  createWorkspaceActivity,
+} from "@/components/workspace-pool/workspace-activity";
+import { useSessionStatusStore } from "@/stores/session-status-store";
+import { useGitStatusStore } from "@/stores/useGitStatusStore";
 import { WebSocketSessionFeatureBlock } from "./WebSocketSessionFeatureBlock";
+import { renderWithQueries, unsetSettings } from "@/test-fixtures/render-with-queries";
+import { rejectApiRequests } from "@/test/reject-api-requests";
+import type { GetGitStatusParams, GitStatusSnapshot } from "@/api/generated";
+
+beforeEach(rejectApiRequests);
+
+// Keep the subscription and its initial read active as the workspace is shown.
+vi.mock("@/api/generated", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/api/generated")>()),
+  getGitStatus: async ({ feature_id }: GetGitStatusParams): Promise<GitStatusSnapshot> =>
+    createMockGitStatus({ feature_id, current_branch: "topic", computed_at: 1 }),
+}));
+
+const render = renderWithQueries(
+  unsetSettings(
+    "browser_internal_domains",
+    BROWSER_DEFAULT_MODE_SETTING_KEY,
+    "editor_max_tabs",
+    "editor_backend",
+    "editor_vim_mode_level",
+  ),
+);
 
 const mocks = vi.hoisted(() => ({
   FeatureLayoutShell: vi.fn(() => null),
@@ -71,19 +101,30 @@ vi.mock("@/components/WebSocketSessionFeatureBlockTabs", () => ({
   useSessionTabs: mocks.useSessionTabs,
 }));
 
-const NO_TABS_READY = { editor: false, git: false, terminal: false, browser: false };
-const ALL_TABS_READY = { editor: true, git: true, terminal: true, browser: true };
+const NO_TABS_READY = {
+  editor: false,
+  git: false,
+  terminal: false,
+  browser: false,
+  preview: false,
+};
+const ALL_TABS_READY = {
+  editor: true,
+  git: true,
+  terminal: true,
+  browser: true,
+  preview: true,
+};
 
-// Two timer rounds drive the full reveal: round one fires the agent-first gate
-// timer, round two fires the per-tab stagger timers scheduled once the gate
-// opens.
+// The gate opens one painted frame after mount, then each tab is revealed one
+// painted frame after the previous one: a frame callback and a task per step,
+// each scheduled by the commit before it. Enough rounds to reveal them all.
 function flushTabReadiness(): void {
-  act(() => {
-    vi.runOnlyPendingTimers();
-  });
-  act(() => {
-    vi.runOnlyPendingTimers();
-  });
+  for (let round = 0; round < 16; round += 1) {
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
+  }
 }
 
 describe("WebSocketSessionFeatureBlock", () => {
@@ -332,6 +373,58 @@ describe("WebSocketSessionFeatureBlock", () => {
     expect(mocks.useSessionTabs).toHaveBeenLastCalledWith(
       expect.objectContaining({ tabReady: expect.objectContaining({ editor: true }) }),
     );
+  });
+
+  describe("Git status", () => {
+    const git = () => useGitStatusStore.getState();
+    const subscribeGitStatus = vi.fn((featureId: number) => {
+      git().setSubscription(featureId, "pending");
+      return () => git().setSubscription(featureId);
+    });
+    const block = { sessionId: "ws-feature-1", cwd: "/repo", featureId: 1, projectId: 2 };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      useSessionStatusStore.setState({ isConnected: true, subscribeGitStatus });
+    });
+    afterEach(() => {
+      useSessionStatusStore.setState(useSessionStatusStore.getInitialState());
+      useGitStatusStore.setState(useGitStatusStore.getInitialState());
+    });
+
+    it("is followed once the deferred work opens", () => {
+      render(<WebSocketSessionFeatureBlock {...block} />);
+      expect(subscribeGitStatus).not.toHaveBeenCalled();
+      flushTabReadiness();
+      expect(subscribeGitStatus).toHaveBeenCalledWith(1);
+    });
+
+    it("is not followed by an embedded card whose Git tab is hidden", () => {
+      render(<WebSocketSessionFeatureBlock {...block} embedded />);
+      flushTabReadiness();
+      expect(subscribeGitStatus).not.toHaveBeenCalled();
+    });
+
+    it("renders nothing of the workspace again when it is hidden and shown", async () => {
+      const activity = createWorkspaceActivity(true);
+      render(
+        <WorkspaceActivityProvider value={activity}>
+          <WebSocketSessionFeatureBlock {...block} />
+        </WorkspaceActivityProvider>,
+      );
+      flushTabReadiness();
+      act(() => git().setSubscription(1, "answered"));
+      mocks.FeatureLayoutShell.mockClear();
+      mocks.useSessionFeatureData.mockClear();
+
+      await act(async () => activity.set(false));
+      await act(async () => activity.set(true));
+      act(() => git().setSubscription(1, "answered"));
+
+      expect(subscribeGitStatus).toHaveBeenCalledTimes(2);
+      expect(mocks.useSessionFeatureData).not.toHaveBeenCalled();
+      expect(mocks.FeatureLayoutShell).not.toHaveBeenCalled();
+    });
   });
 
   it("stamps the agent section as the drop zone and highlights only on file drags", () => {

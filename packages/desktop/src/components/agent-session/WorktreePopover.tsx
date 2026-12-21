@@ -1,3 +1,4 @@
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 /**
  * Pre-first-prompt branch/worktree selector. A segmented chip with two halves:
  *
@@ -17,9 +18,9 @@
  * `prompt.send` envelope — see `resolveWorktreeChoice` in `lib/worktree-mode`.
  */
 import { memo, useCallback, useEffect, useRef, useState, type ReactElement } from "react";
-import { CheckIcon, ChevronDownIcon, GitBranchIcon, Loader2 } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, GitBranchIcon } from "lucide-react";
 
-import { apiErrorMessage } from "@/lib/api-errors";
+import { BranchList, BranchRow } from "./worktree-branch-list";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -27,12 +28,18 @@ import { useListBranches, type BranchInfo } from "@/api/generated";
 import { useBranchList, type BranchListRowContext } from "@/components/branch-chip/BranchList";
 import {
   branchWorktreeState,
+  createsBranch,
   firstPromptBranchEffect,
   isWorktreeModeDisabled,
   type WorktreeMode,
 } from "@/lib/worktree-mode";
 import { WorktreeModePicker } from "./WorktreeModePicker";
-import { WORKTREE_GROUP, WORKTREE_SEGMENT_ACTIVE } from "./meta-bar-chip-styles";
+import {
+  WORKTREE_GROUP,
+  WORKTREE_MANIFEST_GROUP,
+  WORKTREE_MANIFEST_SEGMENT,
+  WORKTREE_SEGMENT_ACTIVE,
+} from "./meta-bar-chip-styles";
 import { SlidingText } from "@/components/SlidingText";
 
 const EMPTY_BRANCHES: BranchInfo[] = [];
@@ -93,9 +100,12 @@ interface WorktreeButtonGroupProps {
   modes?: readonly WorktreeMode[];
   /** Bind the cycle shortcut. See `WorktreeChipProps.enableModeShortcut`. */
   enableModeShortcut?: boolean;
+  /** `manifest`: inline tokens for the composer's launch sentence. */
+  variant?: "chip" | "manifest";
 }
 
 interface BranchPickerProps {
+  variant: "chip" | "manifest";
   open: boolean;
   query: string;
   branchLabel: string;
@@ -110,6 +120,7 @@ interface BranchPickerProps {
 }
 
 function BranchPicker({
+  variant,
   open,
   query,
   branchLabel,
@@ -122,13 +133,27 @@ function BranchPicker({
   onQueryChange,
   onSelectDefault,
 }: BranchPickerProps): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          className={cn(WORKTREE_SEGMENT_ACTIVE, "rounded-l-md")}
+          className={
+            variant === "manifest"
+              ? WORKTREE_MANIFEST_SEGMENT
+              : cn(WORKTREE_SEGMENT_ACTIVE, "rounded-l-md")
+          }
           title={effectHint ?? undefined}
+          aria-label={
+            variant === "manifest"
+              ? t(
+                  "conversation.stream.worktreePopover.baseBranch",
+                  "Base branch: {{branchLabel}}",
+                  { branchLabel },
+                )
+              : undefined
+          }
         >
           <GitBranchIcon className="size-3 shrink-0" />
           <SlidingText text={branchLabel} className="max-w-[160px]" />
@@ -141,7 +166,10 @@ function BranchPicker({
             <Input
               variant="ghost"
               autoFocus
-              placeholder="Search branches…"
+              placeholder={t(
+                "conversation.stream.worktreePopover.searchBranches",
+                "Search branches…",
+              )}
               value={query}
               onChange={(event) => onQueryChange(event.target.value)}
               onKeyDown={branchList.onKeyDown}
@@ -158,10 +186,19 @@ function BranchPicker({
           >
             <div className="flex-1 min-w-0">
               <div className="text-sm font-medium leading-tight">
-                Project default{defaultBranch ? ` (${defaultBranch})` : ""}
+                {defaultBranch
+                  ? t(
+                      "conversation.stream.worktreePopover.projectDefaultBranch",
+                      "Project default ({{branch}})",
+                      { branch: defaultBranch },
+                    )
+                  : t("conversation.stream.worktreePopover.projectDefault", "Project default")}
               </div>
               <div className="text-xs text-muted-foreground leading-tight">
-                Use the branch the project is currently on.
+                {t(
+                  "conversation.stream.worktreePopover.useTheBranchTheProjectIsCurrently",
+                  "Use the branch the project is currently on.",
+                )}
               </div>
             </div>
             {selectedBranch == null && (
@@ -190,7 +227,9 @@ export const WorktreeButtonGroup = memo(function WorktreeButtonGroup({
   onSelectedBranchChange,
   modes,
   enableModeShortcut,
+  variant = "chip",
 }: WorktreeButtonGroupProps): ReactElement {
+  const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const branchesQuery = useListBranches(
@@ -204,6 +243,95 @@ export const WorktreeButtonGroup = memo(function WorktreeButtonGroup({
     selectedBranch,
   );
 
+  const closePicker = useCallback(() => setOpen(false), []);
+  const { selectBranch, handlePick } = useBranchSelection({
+    branches,
+    defaultBranch,
+    projectPath,
+    mode,
+    onModeChange,
+    onSelectedBranchChange,
+    close: closePicker,
+  });
+  const branchList = useBranchPickerList({
+    branches,
+    query,
+    defaultBranch,
+    selectedBranch,
+    onPick: handlePick,
+  });
+
+  const branchLabel =
+    state.effectiveBranch ?? t("conversation.stream.worktreePopover.branchFallback", "branch");
+  const effectHint = firstPromptBranchEffect({ mode, selectedBranch, defaultBranch }, t);
+  // The manifest reads "<mode> from <branch>"; the chip reads "<branch> | <mode>".
+  const modePicker = (
+    <WorktreeModePicker
+      variant={variant}
+      mode={mode}
+      onModeChange={onModeChange}
+      state={state}
+      modes={modes}
+      effectHint={effectHint}
+      enableModeShortcut={enableModeShortcut}
+      projectId={projectId}
+    />
+  );
+
+  return (
+    <div
+      className={cn(
+        variant === "manifest" ? WORKTREE_MANIFEST_GROUP : WORKTREE_GROUP,
+        reuseFlash && "worktree-reuse-flash",
+      )}
+    >
+      {variant === "manifest" && modePicker}
+      {variant === "manifest" && (
+        <span className="px-0.5 text-muted-foreground">{manifestJoiner(mode, t)}</span>
+      )}
+      <BranchPicker
+        variant={variant}
+        open={open}
+        query={query}
+        branchLabel={branchLabel}
+        effectHint={effectHint}
+        defaultBranch={defaultBranch}
+        selectedBranch={selectedBranch}
+        branchesQuery={branchesQuery}
+        branchList={branchList}
+        onOpenChange={setOpen}
+        onQueryChange={setQuery}
+        onSelectDefault={() => selectBranch(null)}
+      />
+
+      {variant === "chip" && (
+        <>
+          <div className="w-px bg-border" aria-hidden="true" />
+          {modePicker}
+        </>
+      )}
+    </div>
+  );
+});
+
+/** Picking a branch also moves the mode when the new branch requires it. */
+function useBranchSelection({
+  branches,
+  defaultBranch,
+  projectPath,
+  mode,
+  onModeChange,
+  onSelectedBranchChange,
+  close,
+}: {
+  branches: BranchInfo[];
+  defaultBranch: string | undefined;
+  projectPath: string | undefined;
+  mode: WorktreeMode;
+  onModeChange: (mode: WorktreeMode) => void;
+  onSelectedBranchChange: (next: string | null) => void;
+  close: () => void;
+}) {
   const selectBranch = useCallback(
     (next: string | null) => {
       onSelectedBranchChange(next);
@@ -218,9 +346,9 @@ export const WorktreeButtonGroup = memo(function WorktreeButtonGroup({
       } else if (isWorktreeModeDisabled(mode, nextState)) {
         onModeChange("on_branch");
       }
-      setOpen(false);
+      close();
     },
-    [branches, defaultBranch, mode, onModeChange, onSelectedBranchChange, projectPath],
+    [branches, close, defaultBranch, mode, onModeChange, onSelectedBranchChange, projectPath],
   );
 
   const handlePick = useCallback(
@@ -230,6 +358,23 @@ export const WorktreeButtonGroup = memo(function WorktreeButtonGroup({
     [defaultBranch, selectBranch],
   );
 
+  return { selectBranch, handlePick };
+}
+
+function useBranchPickerList({
+  branches,
+  query,
+  defaultBranch,
+  selectedBranch,
+  onPick,
+}: {
+  branches: BranchInfo[];
+  query: string;
+  defaultBranch: string | undefined;
+  selectedBranch: string | null;
+  onPick: (branch: BranchInfo) => void;
+}) {
+  const { t } = useUiTranslation();
   const renderBranchRow = useCallback(
     (ctx: BranchListRowContext) => (
       <BranchRow
@@ -237,129 +382,28 @@ export const WorktreeButtonGroup = memo(function WorktreeButtonGroup({
         isActive={ctx.isActive}
         isDefault={defaultBranch === ctx.branch.name}
         isSelected={selectedBranch === ctx.branch.name}
-        onPick={handlePick}
+        onPick={onPick}
       />
     ),
-    [defaultBranch, handlePick, selectedBranch],
+    [defaultBranch, onPick, selectedBranch],
   );
-  const branchList = useBranchList({
+  return useBranchList({
     branches,
     query,
-    onPick: handlePick,
+    onPick,
     renderRow: renderBranchRow,
     height: 240,
     emptyState: (
-      <p className="text-sm text-muted-foreground p-3 text-center">No matching branches.</p>
+      <p className="text-sm text-muted-foreground p-3 text-center">
+        {t("conversation.stream.worktreePopover.noMatchingBranches", "No matching branches.")}
+      </p>
     ),
   });
-
-  const branchLabel = state.effectiveBranch ?? "branch";
-  const effectHint = firstPromptBranchEffect({ mode, selectedBranch, defaultBranch });
-
-  return (
-    <div className={cn(WORKTREE_GROUP, reuseFlash && "worktree-reuse-flash")}>
-      <BranchPicker
-        open={open}
-        query={query}
-        branchLabel={branchLabel}
-        effectHint={effectHint}
-        defaultBranch={defaultBranch}
-        selectedBranch={selectedBranch}
-        branchesQuery={branchesQuery}
-        branchList={branchList}
-        onOpenChange={setOpen}
-        onQueryChange={setQuery}
-        onSelectDefault={() => selectBranch(null)}
-      />
-
-      <div className="w-px bg-border" aria-hidden="true" />
-
-      <WorktreeModePicker
-        mode={mode}
-        onModeChange={onModeChange}
-        state={state}
-        modes={modes}
-        effectHint={effectHint}
-        enableModeShortcut={enableModeShortcut}
-      />
-    </div>
-  );
-});
-
-interface BranchListProps {
-  isLoading: boolean;
-  isError: boolean;
-  error: unknown;
-  list: ReactElement;
 }
 
-function BranchList({ isLoading, isError, error, list }: BranchListProps): ReactElement {
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
-        <Loader2 className="size-4 animate-spin" />
-        <span>Loading branches…</span>
-      </div>
-    );
-  }
-  if (isError) {
-    return (
-      <p className="text-sm text-destructive p-3">
-        {apiErrorMessage(error, "Failed to load branches.")}
-      </p>
-    );
-  }
-  return list;
-}
-
-interface BranchRowProps {
-  branch: BranchInfo;
-  isActive: boolean;
-  isDefault: boolean;
-  isSelected: boolean;
-  onPick: (branch: BranchInfo) => void;
-}
-
-function BranchRow({
-  branch,
-  isActive,
-  isDefault,
-  isSelected,
-  onPick,
-}: BranchRowProps): ReactElement {
-  return (
-    <button
-      type="button"
-      onClick={() => onPick(branch)}
-      className={cn(
-        "w-full flex items-center gap-2 px-3 py-1.5 text-sm text-left hover:bg-accent",
-        isSelected && "bg-accent/50",
-        isActive && "bg-accent",
-      )}
-    >
-      {/* Leading worktree icon mirrors the sidebar's "has worktree" affordance.
-          Picking such a branch steers the mode to reuse its worktree. */}
-      {branch.attached_worktree_path ? (
-        <GitBranchIcon
-          className="size-3 shrink-0 text-[var(--chip-worktree-fg)]"
-          aria-label="Has worktree"
-        />
-      ) : (
-        <span className="size-3 shrink-0" aria-hidden="true" />
-      )}
-      <span className="flex-1 truncate font-mono text-xs">{branch.name}</span>
-      {isDefault && (
-        <span className="text-[10px] text-muted-foreground uppercase tracking-wide">default</span>
-      )}
-      {!branch.is_local && (
-        <span className="text-[10px] text-muted-foreground uppercase tracking-wide">remote</span>
-      )}
-      {branch.attached_feature_id != null && (
-        <span className="text-[10px] text-muted-foreground">
-          in use by feature #{branch.attached_feature_id}
-        </span>
-      )}
-      {isSelected && <CheckIcon className="size-3 shrink-0 text-[var(--chip-worktree-fg)]" />}
-    </button>
-  );
+/** "<mode> from|on <branch>" — the word linking the two manifest tokens. */
+function manifestJoiner(mode: WorktreeMode, t: UiTranslator): string {
+  return createsBranch(mode)
+    ? t("conversation.stream.worktreePopover.fromBranch", "from")
+    : t("conversation.stream.worktreePopover.onBranch", "on");
 }

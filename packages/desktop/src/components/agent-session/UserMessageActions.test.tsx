@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { AxiosError, AxiosHeaders } from "axios";
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 
 const rewindToMessage = vi.fn();
@@ -7,6 +8,12 @@ const forkFromMessage = vi.fn();
 const sendPrompt = vi.fn();
 const copyAs = vi.fn();
 const toastError = vi.fn();
+const fetchBlob = vi.hoisted(() => vi.fn());
+
+vi.mock("@/lib/blob-ref", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/blob-ref")>()),
+  fetchBlob,
+}));
 
 vi.mock("@/stores/ws-session-store", () => ({
   useWsSessionStore: (selector: (s: unknown) => unknown) =>
@@ -15,18 +22,25 @@ vi.mock("@/stores/ws-session-store", () => ({
 vi.mock("@/lib/markdown-export", () => ({
   copyAs: (...args: unknown[]) => copyAs(...args),
 }));
+const useIsTouchDevice = vi.hoisted(() => vi.fn(() => false));
+vi.mock("@/hooks/useIsTouchDevice", () => ({ useIsTouchDevice }));
+const rangeToEmailHtml = vi.hoisted(() => vi.fn((_range: Range) => "<p>hello</p>"));
+vi.mock("@/lib/email-export", () => ({ rangeToEmailHtml }));
 vi.mock("sonner", () => ({
   toast: { error: (...args: unknown[]) => toastError(...args) },
 }));
 import { extractPromptBlobs, resetPromptBlobCacheForTest } from "@/lib/prompt-image-cache";
-import type { AgentBlockData } from "../AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
 import { AgentSessionProvider } from "./agent-session-context";
 import { UserMessageActions } from "./UserMessageActions";
+import { UserMessageBlock } from "../UserMessageBlock";
+
+const NOOP_ACTIONS = { featureId: 1, sendPrompt: vi.fn(), openModelPicker: vi.fn() };
 
 function renderActions(block: AgentBlockData, wsSessionId: string | null = "ws-feature-1") {
   return render(
-    <AgentSessionProvider value={{ wsSessionId }}>
-      <UserMessageActions block={block} />
+    <AgentSessionProvider value={{ wsSessionId, ...NOOP_ACTIONS }}>
+      <UserMessageActions block={block} bubbleRef={{ current: null }} />
     </AgentSessionProvider>,
   );
 }
@@ -35,11 +49,13 @@ const persisted: AgentBlockData = { id: "msg-42", type: "user_message", content:
 
 describe("UserMessageActions", () => {
   beforeEach(() => {
+    useIsTouchDevice.mockReturnValue(false);
     rewindToMessage.mockClear();
     forkFromMessage.mockClear();
     sendPrompt.mockClear();
     copyAs.mockClear();
     toastError.mockClear();
+    fetchBlob.mockReset();
   });
   afterEach(() => resetPromptBlobCacheForTest());
 
@@ -135,6 +151,9 @@ describe("UserMessageActions", () => {
 
     const retry = screen.getByRole("button", { name: /retry/i });
     expect(retry).toBeDisabled();
+    const instruction = "Reattach the file and resend the message from the composer.";
+    expect(screen.getByText(instruction)).toBeVisible();
+    expect(retry).toHaveAccessibleDescription(instruction);
     await userEvent.click(retry);
     expect(sendPrompt).not.toHaveBeenCalled();
   });
@@ -192,6 +211,68 @@ describe("UserMessageActions", () => {
         }),
       ),
     );
+    const retry = screen.getByRole("button", { name: /retry/i });
+    expect(retry).toBeDisabled();
+    expect(retry).toHaveAccessibleDescription(/check the conversation after reconnecting/i);
+    expect(retry).toHaveAccessibleDescription(/reattach the file and resend it from the composer/i);
     expect(sendPrompt).not.toHaveBeenCalled();
+  });
+
+  it.each([404, 503])("handles a stored image fetch returning %i", async (status) => {
+    const hash = "a".repeat(64);
+    const headers = new AxiosHeaders();
+    fetchBlob.mockRejectedValue(
+      new AxiosError("Blob unavailable", undefined, undefined, null, {
+        status,
+        statusText: "Unavailable",
+        data: null,
+        headers,
+        config: { headers },
+      }),
+    );
+    renderActions({
+      ...persisted,
+      content: JSON.stringify([
+        { type: "text", text: "inspect" },
+        { type: "image", source: { media_type: "image/png", data: `cadencr-blob://${hash}` } },
+      ]),
+      messageUuid: "a48cc11a-8a72-47f7-8577-d5c533d7909c",
+      promptDeliveryState: "delivery_failed",
+    });
+    const retry = screen.getByRole("button", { name: /retry/i });
+    await userEvent.click(retry);
+    await waitFor(() => expect(toastError).toHaveBeenCalledOnce());
+    expect(fetchBlob).toHaveBeenCalledWith(hash);
+    expect(sendPrompt).not.toHaveBeenCalled();
+    if (status === 404) {
+      expect(retry).toBeDisabled();
+      expect(retry).toHaveAccessibleDescription(/reattach the file/i);
+    } else {
+      expect(retry).toBeEnabled();
+      expect(retry).not.toHaveAccessibleDescription(/reattach the file/i);
+    }
+  });
+
+  it("emails the rendered bubble from the touch Copy as menu", async () => {
+    useIsTouchDevice.mockReturnValue(true);
+    const user = userEvent.setup();
+    render(
+      <AgentSessionProvider value={{ wsSessionId: "ws-feature-1", ...NOOP_ACTIONS }}>
+        <UserMessageBlock
+          content="hello"
+          renderActions={(bubbleRef) => (
+            <UserMessageActions block={persisted} bubbleRef={bubbleRef} />
+          )}
+        />
+      </AgentSessionProvider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: /Copy as/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Email" }));
+
+    expect(rangeToEmailHtml.mock.calls[0]?.[0].commonAncestorContainer).toBe(
+      screen.getByTestId("user-message-bubble"),
+    );
+    expect(copyAs).toHaveBeenCalledWith("email", "hello", "<p>hello</p>");
   });
 });

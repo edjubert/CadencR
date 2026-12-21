@@ -1,29 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import type { AgentSessionHandle } from "@/components/agent-session";
 import type { FeatureTerminalTabHandle } from "@/components/FeatureTerminalTab";
-import {
-  useGetBranch,
-  useGetFeatureSettings,
-  useGetGitStatus,
-  useListProjects,
-} from "@/api/generated";
-import { useGitStatusSubscription } from "@/hooks/useGitStatusSubscription";
+import { useGetBranch, useGetFeatureSettings, useListProjects } from "@/api/generated";
 import { useAgentLetterFocus } from "@/hooks/useAgentLetterFocus";
 import { useScopedShortcut } from "@/hooks/useShortcut";
+import { focusInSkillWizard } from "@/components/composer/skill-wizard-focus";
 import { nextThinkingEffort } from "@/shared/thinking-effort";
 import { useWsSessionStore } from "@/stores/ws-session-store";
-import { useGitStatusStore } from "@/stores/useGitStatusStore";
 import type { FeatureEditorTabHandle } from "@/components/editor/FeatureEditorTab";
 import type { WorktreeStatus } from "@/types/workflow";
 import type { SessionControls } from "@/components/WebSocketSessionControls";
+import { applyThinkingEffort } from "@/components/sessionThinkingEffort";
 import { PROVIDER_IDS } from "@/lib/providers";
 import { useFeatureWorktreePath } from "@/hooks/useFeatureWorktreePath";
+import { useWorkspaceSessionSelector } from "@/hooks/useWorkspaceSession";
+import {
+  selectWorkspaceSessionState,
+  type WorkspaceSessionState,
+} from "@/hooks/ws-session-snapshot";
+import { useWorkspaceActivity } from "@/components/workspace-pool/workspace-activity";
 export { useSessionControls } from "@/components/WebSocketSessionControls";
 
-/** The Claude profile to attach to an outgoing prompt, or undefined for non-Claude providers. */
+/** The selected native profile to attach to an outgoing prompt when supported. */
 export function claudeProfileForPrompt(controls: SessionControls): string | undefined {
-  return controls.activeProviderId === PROVIDER_IDS.CLAUDE_CODE
-    ? controls.claudeProfile.selectedClaudeProfile
+  return controls.supportsProfiles || controls.activeProviderId === PROVIDER_IDS.CLAUDE_CODE
+    ? controls.claudeProfile.promptProfile
     : undefined;
 }
 
@@ -34,10 +35,14 @@ interface SessionRefs {
 }
 interface SessionFeatureData {
   projectPath: string;
+  projectName: string | undefined;
+  /** Git-verified feature worktree; `null` in the project root, `undefined` while unresolved. */
+  worktreePath: string | null | undefined;
   gitBranch: string | undefined;
   defaultBranch: string | undefined;
   featureSettings: Record<string, string>;
-  session: ReturnType<typeof useWsSessionStore.getState>["sessions"][string] | undefined;
+  /** The fields of the session entry the workspace reads; not its transcript. */
+  session: WorkspaceSessionState;
   effectiveCwd: string;
   worktreeStatus: WorktreeStatus;
   worktreeBranch: string | null;
@@ -64,13 +69,10 @@ export function useSessionFeatureData(
   const projectsQuery = useListProjects({
     query: { enabled: projectLookupEnabled },
   });
-  const projectPath = projectsQuery.data?.find((p) => p.id === projectId)?.path;
+  const project = projectsQuery.data?.find((p) => p.id === projectId);
+  const projectPath = project?.path;
+  const projectName = project?.name;
   const worktreePath = useFeatureWorktreePath(featureId, projectId);
-  useGitStatusSubscription(gitMetadataEnabled ? featureId : null);
-  const { data: initialGitStatus } = useGetGitStatus(
-    { feature_id: featureId },
-    { query: { enabled: gitMetadataEnabled } },
-  );
   const { data: branchData } = useGetBranch(
     { project_id: projectId },
     { query: { enabled: gitMetadataEnabled } },
@@ -83,36 +85,35 @@ export function useSessionFeatureData(
       ),
     [featureSettingsData],
   );
-  const session = useWsSessionStore((state) => state.sessions[sessionId]);
+  const session = useWorkspaceSessionSelector(sessionId, selectWorkspaceSessionState);
   const liveWorktreeBranch = useWsSessionStore(
     (state) => state.sessions[sessionId]?.worktreeBranch,
   );
   const requestSlashCommands = useWsSessionStore((state) => state.requestSlashCommands);
   const retryWorktreeSetup = useWsSessionStore((state) => state.retryWorktreeSetup);
-  const gitBranch =
-    liveWorktreeBranch ?? featureSettings.worktree_branch ?? branchData?.branch ?? undefined;
+  // The recorded branch wins over the WS push: a provisional branch's rename
+  // updates only the record (see `useWorktreeSetup`).
+  const recordedOrLiveBranch = featureSettings.worktree_branch ?? liveWorktreeBranch;
+  const gitBranch = recordedOrLiveBranch ?? branchData?.branch ?? undefined;
   const defaultBranch = branchData?.branch ?? undefined;
   const effectiveCwd =
     worktreePath === undefined
-      ? (session?.worktreePath ?? featureSettings.worktree_path ?? cwd)
-      : (worktreePath ?? projectPath ?? cwd);
+      ? (session.worktreePath ?? featureSettings.worktree_path ?? cwd)
+      : (worktreePath ?? featureSettings.worktree_path ?? projectPath ?? cwd);
   const worktreeStatus =
-    session?.worktreeStatus && session.worktreeStatus !== "idle"
+    session.worktreeStatus && session.worktreeStatus !== "idle"
       ? session.worktreeStatus
       : statusFromFeatureSettings(featureSettings);
-  const worktreeBranch = liveWorktreeBranch ?? featureSettings.worktree_branch ?? null;
+  const worktreeBranch = recordedOrLiveBranch ?? null;
   const handleRetryWorktreeSetup = useCallback(
     (): void => retryWorktreeSetup(sessionId),
     [retryWorktreeSetup, sessionId],
   );
-  useEffect(() => {
-    if (initialGitStatus) {
-      useGitStatusStore.getState().setStatus(initialGitStatus);
-    }
-  }, [initialGitStatus]);
   return useMemo<SessionFeatureData>(
     () => ({
       projectPath: projectPath ?? cwd,
+      projectName,
+      worktreePath,
       gitBranch,
       defaultBranch,
       featureSettings,
@@ -130,10 +131,12 @@ export function useSessionFeatureData(
       featureSettings,
       gitBranch,
       handleRetryWorktreeSetup,
+      projectName,
       projectPath,
       requestSlashCommands,
       session,
       worktreeBranch,
+      worktreePath,
       worktreeStatus,
     ],
   );
@@ -173,68 +176,136 @@ function useSessionInitialization({
   autoInitSession,
 }: WsSessionEffectsArgs): void {
   const { initSession, isConnected } = controls.ws;
-  const serverSessionId = data.session?.serverSessionId;
-  const persistedLoaded = data.session?.persistedLoaded ?? false;
+  const serverSessionId = data.session.serverSessionId;
+  const pendingPermissionMode = data.session.pendingInitPermissionMode;
+  const persistedLoaded = data.session.persistedLoaded ?? false;
+  // Embedded cards skip init on mount, but a prompt sent from one is only
+  // queued until `session.initialized` — so init on demand (issue #251). The
+  // in-flight guard also lets a refused or socket-dropped init be retried by
+  // the next queued prompt instead of looping on mount.
+  const needsOnDemandInit = data.session.hasQueuedPrompts && data.session.initRequestId === null;
   useEffect(() => {
-    if (!autoInitSession) return;
-    if (!isConnected || controls.initializedRef.current === sessionId) return;
-    if (serverSessionId !== "" || !persistedLoaded) return;
+    if (!isConnected || serverSessionId !== "" || !persistedLoaded) return;
+    const initOnMount = autoInitSession && controls.initializedRef.current !== sessionId;
+    if (!initOnMount && !needsOnDemandInit) return;
+    // A card and the full view can share this session; read the live entry so
+    // two effects in one commit don't both send an init.
+    const latest = useWsSessionStore.getState().sessions[sessionId];
+    if (latest?.initRequestId) return;
     controls.initializedRef.current = sessionId;
+    // No provider/model/effort: the frontend resolvers return catalog
+    // fallbacks until the selection query settles. The backend treats any
+    // pair we send as pinned, so it must resolve this one itself — it reads
+    // the persisted session row and settings, with the live catalog we do
+    // not have here.
     initSession({
-      cwd,
+      cwd: data.effectiveCwd || cwd,
       featureId,
-      provider: controls.resolvedProviderId,
-      model: controls.resolvedModelId,
-      thinkingEffort: controls.resolvedThinkingEffort,
-      permissionMode: controls.ws.permissionMode,
+      permissionMode:
+        (latest ? latest.pendingInitPermissionMode : pendingPermissionMode) ?? undefined,
     });
   }, [
     autoInitSession,
     controls.initializedRef,
-    controls.resolvedModelId,
-    controls.resolvedProviderId,
-    controls.resolvedThinkingEffort,
-    controls.ws.permissionMode,
     cwd,
+    data.effectiveCwd,
     featureId,
     initSession,
     isConnected,
+    needsOnDemandInit,
+    pendingPermissionMode,
     persistedLoaded,
     serverSessionId,
     sessionId,
   ]);
 }
 
+/**
+ * Showing a workspace again (`WorkspacePool`) gives focus back to the tab it
+ * shows, the way a requested tab is focused (`useRequestedTabFocus`): the
+ * prompt, the terminal or the editor. Only on a hidden → shown transition: on
+ * mount the tabs focus themselves.
+ */
+function useFocusWhenShown({
+  refs,
+  focusedTabId,
+  hotkeysEnabled,
+  autoFocusPrompt,
+}: WsSessionEffectsArgs): void {
+  const activity = useWorkspaceActivity();
+  const latest = useRef({ focusedTabId, autoFocusPrompt });
+  useLayoutEffect(() => {
+    latest.current = { focusedTabId, autoFocusPrompt };
+  }, [autoFocusPrompt, focusedTabId]);
+  useEffect(() => {
+    if (!hotkeysEnabled) return undefined;
+    let frame = 0;
+    const unsubscribe = activity.subscribe(() => {
+      cancelAnimationFrame(frame);
+      if (!activity.isActive()) return;
+      // A frame later, when the tab this switch asked for (`WorkspacePool`) is
+      // the focused one.
+      frame = requestAnimationFrame(() => {
+        const { focusedTabId: tab, autoFocusPrompt: promptAllowed } = latest.current;
+        if (tab === "agent" && promptAllowed) refs.agent.current?.focusPromptBar();
+        else if (tab === "terminal") refs.terminal.current?.activate();
+        else if (tab === "editor") refs.editor.current?.focusActiveEditor();
+      });
+    });
+    return () => {
+      unsubscribe();
+      cancelAnimationFrame(frame);
+    };
+  }, [activity, hotkeysEnabled, refs.agent, refs.editor, refs.terminal]);
+}
+
 export function useWsSessionEffects(args: WsSessionEffectsArgs): void {
   const { sessionId, data, controls, refs, focusedTabId, hotkeysEnabled, autoFocusPrompt } = args;
-  const serverSessionId = data.session?.serverSessionId;
+  const serverSessionId = data.session.serverSessionId;
   useAgentLetterFocus({
     enabled: hotkeysEnabled && focusedTabId === "agent",
     onFocus: () => refs.agent.current?.focusActiveInput(),
   });
   useSessionInitialization(args);
+  // A workspace kept mounted but hidden (see `WorkspacePool`) leaves focus
+  // alone; `useFocusWhenShown` takes it back each time it is shown again.
+  const activity = useWorkspaceActivity();
   useEffect(() => {
-    if (!autoFocusPrompt) return undefined;
-    if (!hotkeysEnabled || focusedTabId !== "agent") return undefined;
+    if (!autoFocusPrompt || !hotkeysEnabled || focusedTabId !== "agent") return undefined;
+    if (!activity.isActive()) return undefined;
+    // Now, in the task that mounted it: a key typed while that task ran is
+    // handled right after it, before any frame, and must reach the prompt.
+    // Once more a frame later, for a prompt whose editor was not attached yet.
+    refs.agent.current?.focusPromptBar();
     const frame = requestAnimationFrame(() => refs.agent.current?.focusPromptBar());
     return () => cancelAnimationFrame(frame);
-  }, [autoFocusPrompt, focusedTabId, hotkeysEnabled, refs.agent, sessionId]);
+  }, [activity, autoFocusPrompt, focusedTabId, hotkeysEnabled, refs.agent, sessionId]);
+  useFocusWhenShown(args);
   useEffect(() => {
     const handler = (): void => {
       // `autoFocusPrompt` is false on phones, so notification-driven focus
       // won't pop the keyboard there either.
-      if (autoFocusPrompt && hotkeysEnabled) refs.agent.current?.focusPromptBar();
+      if (autoFocusPrompt && hotkeysEnabled && activity.isActive()) {
+        refs.agent.current?.focusPromptBar();
+      }
     };
     window.addEventListener("cadencr:focus-prompt", handler);
     return () => window.removeEventListener("cadencr:focus-prompt", handler);
-  }, [autoFocusPrompt, hotkeysEnabled, refs.agent]);
+  }, [activity, autoFocusPrompt, hotkeysEnabled, refs.agent]);
   useEffect(() => {
     if (!hotkeysEnabled) return;
     if (serverSessionId && data.effectiveCwd) {
-      data.requestSlashCommands(sessionId, data.effectiveCwd, controls.activeProviderId);
+      data.requestSlashCommands(
+        sessionId,
+        data.effectiveCwd,
+        controls.activeProviderId,
+        controls.supportsProfiles ? controls.claudeProfile.promptProfile : undefined,
+      );
     }
   }, [
     controls.activeProviderId,
+    controls.claudeProfile.promptProfile,
+    controls.supportsProfiles,
     data.effectiveCwd,
     data.requestSlashCommands,
     hotkeysEnabled,
@@ -252,16 +323,17 @@ export function useWsSessionShortcuts(args: {
     "agent-thinking",
     (e) => {
       const active = document.activeElement;
-      if (!(active instanceof HTMLElement) || !active.closest("[data-agent-prompt-bar='true']")) {
-        return;
-      }
+      const promptBar =
+        active instanceof HTMLElement ? active.closest("[data-agent-prompt-bar='true']") : null;
+      if (!promptBar || focusInSkillWizard(promptBar)) return;
       if (controls.supportedThinkingEfforts.length === 0) return;
       e.preventDefault();
       const next = nextThinkingEffort(
         controls.supportedThinkingEfforts,
         controls.ws.currentThinkingEffort,
       );
-      if (next) controls.ws.setThinkingEffort(next);
+      // Same path as the composer's effort control (Codex: runtime override).
+      if (next) applyThinkingEffort(controls, next);
     },
     "agent",
     { enabled: hotkeysEnabled },

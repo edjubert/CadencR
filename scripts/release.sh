@@ -46,7 +46,9 @@ assert_clean_worktree() {
 }
 
 latest_release_tag() {
-  git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1
+  # Drain stdin so pipefail never aborts on SIGPIPE when many tags exist, and
+  # return empty output (exit 0) when no stable vX.Y.Z tag matches.
+  git tag --list 'v[0-9]*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }'
 }
 
 assert_tag_available() {
@@ -114,6 +116,8 @@ run_trufflehog() {
   local allowlist_file="scripts/trufflehog-allowlist.txt"
   local results_file
   results_file="$(mktemp)"
+  local current_branch
+  current_branch="$(git symbolic-ref --short -q HEAD || true)"
   local args=(
     trufflehog
     git
@@ -122,6 +126,10 @@ run_trufflehog() {
     --skip-additional-refs
     --json
   )
+
+  if [ -n "$current_branch" ]; then
+    args+=(--branch "$current_branch")
+  fi
 
   if [ -f "$exclude_paths_file" ]; then
     args+=(--exclude-paths "$exclude_paths_file")

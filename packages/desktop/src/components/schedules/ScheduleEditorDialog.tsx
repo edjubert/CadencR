@@ -1,3 +1,4 @@
+import { useUiTranslation, type UiTranslator } from "@/lib/i18n/ui";
 import { useCallback, type ReactElement } from "react";
 import { Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -13,7 +14,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { PopoverModality } from "@/components/ui/popover";
+import { ConditionEditor } from "./ConditionEditor";
 import { RecurrenceEditor } from "./RecurrenceEditor";
+import {
+  ScheduleActionEditor,
+  ScheduleKindToggle,
+  switchScheduleKind,
+} from "./ScheduleActionEditor";
 import { ScheduleComposer } from "./ScheduleComposer";
 import { Field, ScheduleTargetEditor } from "./ScheduleTargetEditor";
 import { useScheduleDraft, type ScheduleDraft, type ScheduleDraftParams } from "./useScheduleDraft";
@@ -30,9 +37,12 @@ const SUBMIT_KEYS: string[] = ["cmd", "enter"];
  * from the page — which is the whole point of unifying the two systems.
  */
 export function ScheduleEditorDialog(props: ScheduleEditorDialogProps): ReactElement {
+  const { t } = useUiTranslation();
   const { open, onOpenChange, schedule, lockedConversation, projects, onDelete } = props;
   const draft = useScheduleDraft(props);
   const projectPath = projects.find((project) => project.id === draft.target.project_id)?.path;
+  const { runsAction } = draft;
+  const gated = !runsAction && draft.condition.enabled;
 
   // Same ⌘/Ctrl+Enter as every other dialog in the app, and as the composer this
   // one embeds. Captured at the document so it works from inside the prompt
@@ -48,60 +58,83 @@ export function ScheduleEditorDialog(props: ScheduleEditorDialogProps): ReactEle
       {/* Roomy on purpose: this holds a full prompt composer with its own
           pickers, not a form of short fields. `PopoverModality` is what lets
           those pickers' lists scroll — see its docs. */}
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
+      <DialogContent className="max-h-[min(90vh,var(--dialog-max-h))] sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>{schedule ? "Edit schedule" : "New schedule"}</DialogTitle>
-          <DialogDescription>
-            Cadencr sends the prompt at the times you pick, as long as it is running.
-          </DialogDescription>
+          <DialogTitle>
+            {schedule
+              ? t("schedules.editor.editTitle", "Edit schedule")
+              : t("schedules.editor.createTitle", "New schedule")}
+          </DialogTitle>
+          <DialogDescription>{describe(t, runsAction, gated)}</DialogDescription>
         </DialogHeader>
 
         <PopoverModality>
           <div className="flex flex-col gap-4">
-            <Field label="Name" hint="Optional — falls back to the first line of the prompt">
+            {/* The composer's own editor only ever schedules its message. */}
+            {!lockedConversation && (
+              <ScheduleKindToggle
+                runsAction={runsAction}
+                onChange={(next) =>
+                  draft.setTarget(switchScheduleKind(draft.target, next, projects))
+                }
+              />
+            )}
+
+            <Field
+              label={t("schedules.editor.name", "Name")}
+              hint={
+                runsAction
+                  ? t(
+                      "schedules.editor.actionNameHint",
+                      "Optional — falls back to the action's name",
+                    )
+                  : t(
+                      "schedules.editor.promptNameHint",
+                      "Optional — falls back to the first line of the prompt",
+                    )
+              }
+            >
               <Input
                 value={draft.name}
                 onChange={(event) => draft.setName(event.target.value)}
-                placeholder="Nightly review"
+                placeholder={t("schedules.editor.namePlaceholder", "Nightly review")}
                 className="h-8 text-sm"
               />
             </Field>
 
-            <Section title="Send to">
-              <ScheduleTargetEditor
-                value={draft.target}
-                onChange={draft.setTarget}
-                projects={projects}
-                lockedToConversation={Boolean(lockedConversation)}
-                targetedConversationTitle={schedule?.context.feature_title}
-              />
-            </Section>
-
-            <Section title="Prompt">
-              <div className="flex flex-col gap-1.5">
-                <ScheduleComposer
-                  key={draft.formKey}
-                  initialPrompt={draft.prompt}
-                  onPromptChange={draft.setPrompt}
-                  target={draft.target}
-                  onTargetChange={draft.setTarget}
-                  projectPath={projectPath}
+            {runsAction ? (
+              <Section title={t("schedules.editor.action", "Action")}>
+                <ScheduleActionEditor
+                  value={draft.target}
+                  onChange={draft.setTarget}
+                  projects={projects}
+                  targetedConversationTitle={schedule?.context.feature_title}
+                  targetedActionName={schedule?.context.action_name}
                 />
-                {draft.worktreeError && (
-                  <p className="text-xs text-destructive" role="alert">
-                    {draft.worktreeError}
-                  </p>
-                )}
-              </div>
-            </Section>
+              </Section>
+            ) : (
+              <PromptSections draft={draft} props={props} projectPath={projectPath} />
+            )}
 
-            <Section title="When">
+            <Section title={t("schedules.editor.when", "When")}>
               <RecurrenceEditor
                 value={draft.recurrence}
                 onChange={draft.setRecurrence}
                 now={draft.now}
+                evaluatesCommand={gated}
+                runsAction={runsAction}
               />
             </Section>
+
+            {!runsAction && (
+              <Section title={t("schedules.editor.condition", "Condition")}>
+                <ConditionEditor
+                  value={draft.condition}
+                  onChange={draft.setCondition}
+                  targetsExistingConversation={draft.target.kind === "conversation"}
+                />
+              </Section>
+            )}
           </div>
         </PopoverModality>
 
@@ -115,6 +148,69 @@ export function ScheduleEditorDialog(props: ScheduleEditorDialogProps): ReactEle
   );
 }
 
+function describe(t: UiTranslator, runsAction: boolean, gated: boolean): string {
+  if (runsAction) {
+    return t(
+      "schedules.editor.actionDescription",
+      "While Cadencr is running, it runs the action at the times you pick. A run that exits non-zero is listed as failed.",
+    );
+  }
+  return gated
+    ? t(
+        "schedules.editor.gatedPromptDescription",
+        "While Cadencr is running, it runs the command at the times you pick and sends the prompt only when the command fails.",
+      )
+    : t(
+        "schedules.editor.promptDescription",
+        "Cadencr sends the prompt at the times you pick, as long as it is running.",
+      );
+}
+
+/** Where the prompt goes and what it says — everything a prompt schedule has
+ *  that an action schedule doesn't. */
+function PromptSections({
+  draft,
+  props,
+  projectPath,
+}: {
+  draft: ScheduleDraft;
+  props: ScheduleEditorDialogProps;
+  projectPath: string | undefined;
+}): ReactElement {
+  const { t } = useUiTranslation();
+  return (
+    <>
+      <Section title={t("schedules.editor.sendTo", "Send to")}>
+        <ScheduleTargetEditor
+          value={draft.target}
+          onChange={draft.setTarget}
+          projects={props.projects}
+          lockedToConversation={Boolean(props.lockedConversation)}
+          targetedConversationTitle={props.schedule?.context.feature_title}
+        />
+      </Section>
+
+      <Section title={t("schedules.editor.prompt", "Prompt")}>
+        <div className="flex flex-col gap-1.5">
+          <ScheduleComposer
+            key={draft.formKey}
+            initialPrompt={draft.prompt}
+            onPromptChange={draft.setPrompt}
+            target={draft.target}
+            onTargetChange={draft.setTarget}
+            projectPath={projectPath}
+          />
+          {draft.worktreeError && (
+            <p className="text-xs text-destructive" role="alert">
+              {draft.worktreeError}
+            </p>
+          )}
+        </div>
+      </Section>
+    </>
+  );
+}
+
 function Footer({
   draft,
   editing,
@@ -124,6 +220,7 @@ function Footer({
   editing: boolean;
   onDelete: ScheduleDraftParams["onDelete"];
 }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <DialogFooter className="gap-2 sm:justify-between">
       {onDelete ? (
@@ -136,14 +233,14 @@ function Footer({
           className="text-destructive hover:text-destructive"
         >
           <Trash2 className="size-3.5" />
-          Delete
+          {t("common.delete", "Delete")}
         </Button>
       ) : (
         <span />
       )}
       <Button type="button" onClick={() => void draft.save()} disabled={!draft.canSave}>
         {draft.busy && <Loader2 className="size-3.5 animate-spin" />}
-        {editing ? "Save" : "Create schedule"}
+        {editing ? t("common.save", "Save") : t("schedules.editor.create", "Create schedule")}
         <KbdShortcut keys={SUBMIT_KEYS} variant="hint" />
       </Button>
     </DialogFooter>

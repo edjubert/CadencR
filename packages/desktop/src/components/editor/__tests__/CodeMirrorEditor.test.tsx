@@ -1,3 +1,4 @@
+import { Text } from "@codemirror/state";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen } from "@/test-utils";
 import CodeMirrorEditor from "../CodeMirrorEditor";
@@ -6,7 +7,8 @@ import { gitBlameExtension } from "../git-blame-extension";
 import { getLanguageExtension, isMarkdownFile } from "../language-extensions";
 import { useLsp } from "@/lib/lsp/useLsp";
 
-vi.mock("@codemirror/state", () => ({
+vi.mock("@codemirror/state", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@codemirror/state")>()),
   Compartment: class {
     of = vi.fn(() => []);
     reconfigure = vi.fn(() => ({}));
@@ -40,7 +42,7 @@ const baseEditorProps = vi.fn();
 // Mock BaseCodeMirrorEditor to render a simple div with the className
 let mockViewDoc = "";
 const mockEditorDispatch = vi.fn(
-  (transaction: { changes?: { from: number; to: number; insert: string } }) => {
+  (transaction: { changes?: { from: number; to: number; insert: string | Text } }) => {
     const changes = transaction.changes;
     if (!changes) return;
     mockViewDoc = `${mockViewDoc.slice(0, changes.from)}${changes.insert}${mockViewDoc.slice(
@@ -63,7 +65,12 @@ vi.mock("../BaseCodeMirrorEditor", () => ({
     if (mockViewDoc.length === 0) mockViewDoc = initialContent ?? "";
     if (editorViewRef) {
       editorViewRef.current = {
-        state: { doc: { toString: () => mockViewDoc, length: mockViewDoc.length } },
+        state: {
+          get doc() {
+            return Text.of(mockViewDoc.split("\n"));
+          },
+          selection: { main: { head: 0 } },
+        },
         dispatch: mockEditorDispatch,
         destroy: vi.fn(),
       };
@@ -179,8 +186,8 @@ vi.mock("@/stores/editor-store", () => ({
 
 let mockDebouncedSettings: Record<string, string> = {};
 
-vi.mock("@/hooks/useDebouncedSetting", () => ({
-  useDebouncedSetting: vi.fn((key: string) => ({
+vi.mock("@/hooks/useSetting", () => ({
+  useSetting: vi.fn((key: string) => ({
     value: mockDebouncedSettings[key] ?? "false",
   })),
 }));
@@ -290,30 +297,16 @@ describe("CodeMirrorEditor", () => {
 
     // File content arrives → editor mounts → blame effect must re-run.
     mockReadFileReturn = { data: { content: "hello" }, isLoading: false, error: null };
-    rerender(<CodeMirrorEditor {...defaultProps} />);
+    rerender(<CodeMirrorEditor {...defaultProps} onCloseSearch={() => {}} />);
 
     expect(screen.getByTestId("base-editor")).toBeInTheDocument();
     expect(gitBlameExtension).toHaveBeenCalledWith(mockBlameReturn.data?.lines);
   });
 
-  it("clears stale isDirty exactly once per mount, not on later data updates", () => {
+  it("does not clear unsaved work on mount while disk data is loading", () => {
     mockReadFileReturn = { data: undefined, isLoading: true, error: null };
-    const { rerender } = render(<CodeMirrorEditor {...defaultProps} />);
-
-    // Mount fires the reset once — stale `isDirty` from a prior open is cleared
-    // before the user can see it, regardless of whether disk content has arrived.
-    expect(mockSetDirty).toHaveBeenCalledTimes(1);
-    expect(mockSetDirty).toHaveBeenCalledWith(1, "pane-1", "/test.ts", false);
-
-    // Disk content arriving (a `data` identity change) must NOT re-clear dirty,
-    // otherwise a later refetch would wipe genuine in-editor edits.
-    mockReadFileReturn = { data: { content: "hello" }, isLoading: false, error: null };
-    rerender(<CodeMirrorEditor {...defaultProps} />);
-    expect(mockSetDirty).toHaveBeenCalledTimes(1);
-
-    mockReadFileReturn = { data: { content: "hello updated" }, isLoading: false, error: null };
-    rerender(<CodeMirrorEditor {...defaultProps} />);
-    expect(mockSetDirty).toHaveBeenCalledTimes(1);
+    render(<CodeMirrorEditor {...defaultProps} />);
+    expect(mockSetDirty).not.toHaveBeenCalled();
   });
 
   it("applies refetched disk content when the clean editor was mounted from stale cache", () => {
@@ -323,11 +316,13 @@ describe("CodeMirrorEditor", () => {
     expect(mockViewDoc).toBe("old disk");
 
     mockReadFileReturn = { data: { content: "new disk" }, isLoading: false, error: null };
-    rerender(<CodeMirrorEditor {...defaultProps} />);
+    rerender(<CodeMirrorEditor {...defaultProps} onCloseSearch={() => {}} />);
 
-    expect(mockEditorDispatch).toHaveBeenCalledWith({
-      changes: { from: 0, to: "old disk".length, insert: "new disk" },
-    });
+    expect(mockEditorDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changes: { from: 0, to: "old disk".length, insert: Text.of(["new disk"]) },
+      }),
+    );
     expect(mockViewDoc).toBe("new disk");
   });
 
@@ -337,12 +332,23 @@ describe("CodeMirrorEditor", () => {
     mockViewDoc = "local edit";
 
     mockReadFileReturn = { data: { content: "new disk" }, isLoading: false, error: null };
-    rerender(<CodeMirrorEditor {...defaultProps} />);
+    rerender(<CodeMirrorEditor {...defaultProps} onCloseSearch={() => {}} />);
 
     expect(mockEditorDispatch).not.toHaveBeenCalledWith({
       changes: { from: 0, to: "old disk".length, insert: "new disk" },
     });
     expect(mockViewDoc).toBe("local edit");
+  });
+
+  it("keeps the mounted buffer after a background disk read fails", () => {
+    mockReadFileReturn = { data: { content: "original" }, isLoading: false, error: null };
+    const { rerender } = render(<CodeMirrorEditor {...defaultProps} />);
+    mockViewDoc = "unsaved typing";
+    mockReadFileReturn = { ...mockReadFileReturn, error: new Error("File unavailable") };
+    rerender(<CodeMirrorEditor {...defaultProps} onCloseSearch={() => {}} />);
+    expect(screen.getByTestId("base-editor")).toBeInTheDocument();
+    expect(screen.getByText("Disk check failed")).toBeInTheDocument();
+    expect(mockViewDoc).toBe("unsaved typing");
   });
 
   it("clamps invalid pending go-to lines to the document range", () => {

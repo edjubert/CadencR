@@ -34,12 +34,12 @@ import {
   serverBlocksToAgentBlocks,
   type AccumulatedSession,
 } from "./useFeatureAgentState-merge";
-import type { AgentBlockData } from "@/components/AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
 import type { AgentType } from "../types/agent-types";
 import { normalizeContextWindow, type AgentStatus, type TodoItem } from "@/types/agent";
-import { parseAskUserQuestions } from "@/components/AgentQuestionDrawer";
-import type { AgentQuestion } from "@/components/AgentQuestionDrawer";
-import type { PendingPermission } from "@/components/ToolPermissionPrompt";
+import { parseAskUserQuestions } from "@/lib/agent-question-parser";
+import type { AgentQuestion } from "@/types/agent-question";
+import type { PendingPermission } from "@/types/agent-permission";
 import { parsePermissionMode, type PermissionMode } from "@/types/permission-mode";
 import { parseAccessMode, type AccessMode } from "@/types/access-mode";
 import {
@@ -127,10 +127,14 @@ function mergeServerSession(
     current.blocks = [...current.blocks];
   }
   if (session.maxMessageId > current.maxMessageId) current.maxMessageId = session.maxMessageId;
-  const updates = (session as unknown as { toolCallUpdates?: Record<string, string> | null })
-    .toolCallUpdates;
-  if (updates && Object.keys(updates).length > 0 && applyToolCallUpdates(current.blocks, updates)) {
-    current.blocks = [...current.blocks];
+  const updates = applyToolCallUpdates(
+    current.blocks,
+    session.toolCallUpdates,
+    new Set(session.truncatedToolCallUpdateIds ?? []),
+  );
+  if (updates !== current.blocks) {
+    current.blocks = updates;
+    current.toolUseIdMap = buildToolUseIdMap(updates);
   }
   if (session.todos != null) current.todos = session.todos as TodoItem[];
 }
@@ -215,6 +219,7 @@ function useLoadOlderMessages(
       const accumulated = accumulatedRef.current.get(sessionDbId);
       if (!accumulated?.hasMore || accumulated.oldestMessageId == null) return;
       const data = await getFeatureAgentState(featureId, {
+        session: sessionDbId,
         before: JSON.stringify({ [sessionDbId]: accumulated.oldestMessageId }),
         limit: AGENT_STATE_OLDER_MESSAGE_LIMIT,
       });

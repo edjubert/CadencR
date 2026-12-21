@@ -5,7 +5,7 @@ use rmcp::{
     handler::server::ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, ErrorData, ListToolsResult,
-        PaginatedRequestParams, ServerInfo,
+        PaginatedRequestParams, ServerConfig,
     },
     service::{RequestContext, RoleServer},
 };
@@ -27,12 +27,10 @@ impl ProjectServer {
 }
 
 impl ServerHandler for ProjectServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         server_info("cadencr-project")
     }
 
-    /// Restrict negotiation to the shared Cadencr version list, which
-    /// excludes `2026-07-28` (issue #208).
     fn supported_protocol_versions(
         &self,
     ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
@@ -44,25 +42,19 @@ impl ServerHandler for ProjectServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools())))
+        std::future::ready(Ok(super::tool_list_result(&self.ctx, tools())))
     }
 
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        async move {
-            let args = request
-                .arguments
-                .as_ref()
-                .map(|m| serde_json::Value::Object(m.clone()))
-                .unwrap_or(serde_json::Value::Null);
-            Ok(
-                run_project_tool(request.name.as_ref(), args, self.ctx.clone())
-                    .await
-                    .into(),
-            )
-        }
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = super::normalize_tool_args(request.arguments);
+        Ok(
+            run_project_tool(request.name.as_ref(), args, self.ctx.clone())
+                .await
+                .into(),
+        )
     }
 }

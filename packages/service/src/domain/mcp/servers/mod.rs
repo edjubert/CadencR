@@ -1,14 +1,23 @@
 pub mod browser;
 pub mod project;
-mod project_gate_schema;
+mod project_archive_schema;
+mod project_merge_schema;
+mod project_schedule_schema;
 mod project_schema;
+mod project_ui_schema;
+mod project_visual_schema;
 mod send_message_schema;
+mod settings_schema;
 pub mod workspace;
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
-use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInfo};
+use rmcp::model::{
+    CacheScope, Implementation, ListToolsResult, ProtocolVersion, ServerCapabilities, ServerConfig,
+    Tool,
+};
 
 use self::{browser::BrowserServer, project::ProjectServer, workspace::WorkspaceServer};
 use super::context::McpContext;
@@ -28,6 +37,14 @@ pub enum AgentType {
 impl AgentType {
     pub const ALL: &'static [AgentType] =
         &[AgentType::Browser, AgentType::Project, AgentType::Workspace];
+
+    pub(crate) fn owns_tool(self, tool: &str) -> bool {
+        match self {
+            Self::Browser => super::tools::browser::BROWSER_TOOL_NAMES.contains(&tool),
+            Self::Project => project_schema::PROJECT_TOOL_NAMES.contains(&tool),
+            Self::Workspace => workspace::WORKSPACE_TOOL_NAMES.contains(&tool),
+        }
+    }
 
     /// Short identifier used in MCP server names (`cadencr-<short>`).
     pub fn short_name(self) -> &'static str {
@@ -60,6 +77,16 @@ pub fn cadencr_mcp_required_tools(server_name: &str) -> &'static [&'static str] 
         "cadencr-workspace" => &["workspace_list_projects", "workspace_send_session_message"],
         _ => &[],
     }
+}
+
+/// How long an agent CLI should let one call to the named server's tools run,
+/// for a CLI that bounds MCP calls by default; `None` keeps its default.
+/// `cadencr-project` holds `project_ask_ui` open until the user answers, and
+/// the service ends that wait itself after `UI_ASK_TIMEOUT`: the CLI's bound
+/// leaves a margin so the agent reads that outcome, not a transport timeout.
+pub fn cadencr_mcp_tool_timeout(server_name: &str) -> Option<Duration> {
+    (server_name == mcp_server_name(AgentType::Project))
+        .then(|| crate::domain::ui_asks::UI_ASK_TIMEOUT + Duration::from_secs(60))
 }
 
 /// Whether the named server runs any tool that requires the elicitation
@@ -96,53 +123,76 @@ pub fn create_mcp_server(agent_type: AgentType, ctx: Arc<McpContext>) -> McpServ
     }
 }
 
+/// How Cadencr runs one of its own MCP servers: `<service> … mcp-serve
+/// --agent-type <short name>` (the `mcp-serve` CLI command). Attaching a server
+/// and recognizing an attached one both use these.
+pub const MCP_SERVE_SUBCOMMAND: &str = "mcp-serve";
+pub const AGENT_TYPE_FLAG: &str = "--agent-type";
+
 /// Returns the MCP server name string for the given agent type.
 #[allow(dead_code)]
 pub fn mcp_server_name(agent_type: AgentType) -> String {
     format!("cadencr-{}", agent_type.short_name())
 }
 
-/// Highest MCP protocol version the Cadencr servers negotiate.
-///
-/// `2026-07-28` is deliberately excluded from negotiation: rmcp 3.1.1 tags
-/// results for that version with `resultType` but omits the `ttlMs` and
-/// `cacheScope` fields that SEP-2549 makes mandatory on `tools/list`, so
-/// spec-conformant clients (Claude Code >= 2.1.232) reject the response and
-/// the session ends up with zero tools (issue #208). Re-allow it only once
-/// rmcp emits conformant cacheable results.
-const PINNED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2025_11_25;
+/// Keep the initialize fallback compatible with clients using the legacy lifecycle.
+const DEFAULT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 
-/// Protocol versions the Cadencr MCP servers accept during `initialize`
-/// negotiation — every rmcp-known version except `2026-07-28` (see
-/// [`PINNED_PROTOCOL_VERSION`]).
+/// Versions covered by our wire tests. Modern discovery avoids rmcp 3.1.1's
+/// broken transition from a rejected discover probe to legacy initialize.
 fn supported_protocol_versions() -> Cow<'static, [ProtocolVersion]> {
     const SUPPORTED: &[ProtocolVersion] = &[
         ProtocolVersion::V_2024_11_05,
         ProtocolVersion::V_2025_03_26,
         ProtocolVersion::V_2025_06_18,
         ProtocolVersion::V_2025_11_25,
+        ProtocolVersion::V_2026_07_28,
     ];
     Cow::Borrowed(SUPPORTED)
 }
 
-/// Build the `initialize` result for the named Cadencr server: tools-only
-/// capabilities, the pinned protocol version, and orchestration instructions
-/// for `cadencr-project`.
-fn server_info(name: &str) -> ServerInfo {
-    let caps = ServerCapabilities::builder().enable_tools().build();
-    let mut info = ServerInfo::new(caps).with_server_info(Implementation::new(name, "1.0.0"));
-    info.protocol_version = PINNED_PROTOCOL_VERSION;
-    if name == "cadencr-project" {
-        return info.with_instructions(
-            "CadencR project orchestration is reactive. Inter-agent messages, gates, and awaited replies steer active turns by default. After spawning with follow or requesting a reply, wait for automatically delivered <cadencr-gate> and <cadencr-reply> events; do not poll session tails, status, or pending gates. Queueing is opt-in through delivery=next_turn only.",
-        );
+/// rmcp's constructor omits SEP-2549 fields required by the modern protocol.
+/// Keep catalogs private to the connection's scope and immediately revalidatable.
+fn tool_list_result(_ctx: &McpContext, tools: Vec<Tool>) -> ListToolsResult {
+    #[cfg(unix)]
+    if let Some(reporter) = &_ctx.connection_reporter {
+        reporter.tools_listed();
     }
+    ListToolsResult::with_all_items(tools)
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private)
+}
+
+/// Normalize omitted MCP `tools/call` arguments (`None`) to an empty JSON object
+/// so downstream handlers always receive an object payload.
+fn normalize_tool_args(
+    arguments: Option<serde_json::Map<String, serde_json::Value>>,
+) -> serde_json::Value {
+    arguments
+        .map(serde_json::Value::Object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Build the `initialize` result for the named Cadencr server: tools-only
+/// capabilities and a legacy fallback version. No server instructions: a
+/// client such as Claude Code puts them in every model request, while the
+/// reactive orchestration contract (wait for `<cadencr-gate>` and
+/// `<cadencr-reply>`, never poll, `delivery=next_turn` to queue) already sits
+/// in the descriptions of the tools that start it, which a deferring client
+/// loads only when the agent uses them.
+fn server_info(name: &str) -> ServerConfig {
+    let caps = ServerCapabilities::builder().enable_tools().build();
+    let mut info = ServerConfig::new(caps).with_server_info(Implementation::new(name, "1.0.0"));
+    info.protocol_version = DEFAULT_PROTOCOL_VERSION;
     info
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{cadencr_mcp_required_tools, mcp_server_name, server_info, AgentType};
+    use super::{
+        cadencr_mcp_required_tools, mcp_server_name, normalize_tool_args, server_info, AgentType,
+    };
+    use serde_json::json;
 
     #[test]
     fn mcp_server_name_uses_current_cadencr_prefix() {
@@ -168,17 +218,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_project_server_outlasts_an_interactive_ui_ask() {
+        let project = super::cadencr_mcp_tool_timeout("cadencr-project").unwrap();
+        assert!(project > crate::domain::ui_asks::UI_ASK_TIMEOUT);
+        assert!(project.as_secs() >= 1800);
+        for name in ["cadencr-browser", "cadencr-workspace", "custom"] {
+            assert_eq!(super::cadencr_mcp_tool_timeout(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn required_tools_rejects_legacy_prefix() {
         assert!(cadencr_mcp_required_tools("legacy-session").is_empty());
     }
 
-    /// Guard for issue #208: `2026-07-28` must stay out of negotiation until
-    /// rmcp emits SEP-2549-conformant results.
     #[test]
-    fn negotiation_never_offers_2026_07_28() {
+    fn negotiation_supports_modern_discovery_and_legacy_initialize() {
         let versions = super::supported_protocol_versions();
-        assert!(!versions.contains(&rmcp::model::ProtocolVersion::V_2026_07_28));
-        assert!(versions.contains(&super::PINNED_PROTOCOL_VERSION));
+        assert!(versions.contains(&rmcp::model::ProtocolVersion::V_2026_07_28));
+        assert!(versions.contains(&super::DEFAULT_PROTOCOL_VERSION));
         assert!(
             server_info("cadencr-project").protocol_version
                 < rmcp::model::ProtocolVersion::V_2026_07_28
@@ -186,10 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn project_server_instructions_define_reactive_delivery() {
-        let instructions = server_info("cadencr-project").instructions.unwrap();
-        assert!(instructions.contains("steer active turns by default"));
-        assert!(instructions.contains("do not poll"));
-        assert!(instructions.contains("delivery=next_turn"));
+    fn no_server_sends_instructions() {
+        for agent in AgentType::ALL {
+            let name = mcp_server_name(*agent);
+            assert_eq!(server_info(&name).instructions, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn normalize_tool_args_defaults_none_to_empty_object() {
+        assert_eq!(normalize_tool_args(None), json!({}));
+
+        let mut map = serde_json::Map::new();
+        map.insert("tab_id".to_string(), json!("t1"));
+        assert_eq!(normalize_tool_args(Some(map)), json!({ "tab_id": "t1" }));
     }
 }

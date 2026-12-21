@@ -2,39 +2,109 @@
 //! agent via `session/set_config_option`, before the first
 //! `session/prompt`. Symmetric with `apply_initial_permission_mode`.
 
-use crate::domain::agents::adapter::{RuntimeError, RuntimeSpawnConfig};
+use crate::domain::agents::adapter::{RuntimeError, RuntimeSessionConfigValue, RuntimeSpawnConfig};
 
 use super::apply_model_config::apply_model_config;
 use super::config_options::set_config_option_thinking_effort;
 use super::lifecycle::NegotiatedSession;
 use super::session::AcpRuntimeSession;
 
-/// No-op when `config.model` is `None`. `MethodNotFound` falls back to
-/// the next prompt's legacy ride-along — see `set_config_option_model`.
+/// Built-ins preserve their legacy optional/fallback behavior. Code-backed
+/// installed providers require a discovered model, verify it against the live
+/// ACP selector, apply it, and confirm the authoritative response before the
+/// first prompt is allowed to start.
 pub(super) async fn apply_initial_model(
     session: &AcpRuntimeSession,
     negotiated: &NegotiatedSession,
     config: &RuntimeSpawnConfig,
 ) -> Result<(), RuntimeError> {
-    let Some(model) = config.model.as_deref() else {
-        return Ok(());
+    let required = session.hooks.requires_verified_model_selection();
+    let model = match config.model.as_deref() {
+        Some(model) => model,
+        None if required => {
+            return Err(RuntimeError::new(
+                "provider requires an explicit verified model before prompting",
+            ))
+        }
+        None => return Ok(()),
     };
+    if required {
+        validate_live_model(session, model).await?;
+    } else if already_selected(session, session.hooks.model_config_id(), model).await {
+        // A code-backed provider's snapshot is its connector's own view, which
+        // may stand for its native state; only a built-in's is taken as is.
+        *session.current_model.write().await = Some(model.to_string());
+        return Ok(());
+    }
     apply_model_config(
         &session.client,
         &negotiated.session_id,
         &session.current_model,
-        &session.current_effort,
         &session.supports_set_config_option,
         &session.session_config,
         session.hooks.as_ref(),
         model,
     )
-    .await
+    .await?;
+    if required {
+        confirm_live_model(session, model).await?;
+    }
+    Ok(())
+}
+
+async fn validate_live_model(session: &AcpRuntimeSession, model: &str) -> Result<(), RuntimeError> {
+    let config_id = session.hooks.model_config_id().ok_or_else(|| {
+        RuntimeError::new("provider model discovery did not identify an ACP model selector")
+    })?;
+    session
+        .session_config
+        .snapshot()
+        .await
+        .validate_value(
+            config_id,
+            &RuntimeSessionConfigValue::Select(model.to_string()),
+        )
+        .map_err(|error| RuntimeError::new(format!("live ACP model catalog mismatch: {error}")))
+}
+
+async fn confirm_live_model(session: &AcpRuntimeSession, model: &str) -> Result<(), RuntimeError> {
+    let config_id = session.hooks.model_config_id().ok_or_else(|| {
+        RuntimeError::new("provider model discovery did not identify an ACP model selector")
+    })?;
+    let snapshot = session.session_config.snapshot().await;
+    let actual = snapshot.select_current_value(config_id).ok_or_else(|| {
+        RuntimeError::new(format!(
+            "live ACP response omitted model selector `{config_id}`"
+        ))
+    })?;
+    if actual != model {
+        return Err(RuntimeError::new(format!(
+            "provider did not confirm selected model `{model}`; live value is `{actual}`"
+        )));
+    }
+    Ok(())
+}
+
+/// The `session/new` snapshot already selects `value` for `config_id`: the
+/// agent starts on it, so setting it again would only cost a round trip.
+async fn already_selected(
+    session: &AcpRuntimeSession,
+    config_id: Option<&str>,
+    value: &str,
+) -> bool {
+    let Some(config_id) = config_id else {
+        return false;
+    };
+    session
+        .session_config
+        .snapshot()
+        .await
+        .select_current_value(config_id)
+        == Some(value)
 }
 
 /// No-op when `config.thinking_effort` is `None`. Same fallback rules as
-/// `apply_initial_model`. Skips when the catalog model id already encodes
-/// effort that `apply_initial_model` will push as a companion option.
+/// `apply_initial_model`.
 pub(super) async fn apply_initial_thinking_effort(
     session: &AcpRuntimeSession,
     negotiated: &NegotiatedSession,
@@ -43,11 +113,16 @@ pub(super) async fn apply_initial_thinking_effort(
     let Some(effort) = config.thinking_effort.as_deref() else {
         return Ok(());
     };
-    if config
-        .model
-        .as_deref()
-        .is_some_and(|model| session.hooks.model_encodes_thinking_effort(model))
-    {
+    // The snapshot speaks for the effort only once it shows the requested
+    // model: a model change answered without `configOptions` leaves the old
+    // model's effort in it.
+    let model_settled = match config.model.as_deref() {
+        Some(model) => already_selected(session, session.hooks.model_config_id(), model).await,
+        None => true,
+    };
+    let config_id = session.hooks.thinking_effort_config_id();
+    if model_settled && already_selected(session, config_id.as_deref(), effort).await {
+        *session.current_effort.write().await = Some(effort.to_string());
         return Ok(());
     }
     let update_guard = session.session_config.lock_updates().await;
@@ -99,11 +174,31 @@ mod tests {
         fn mode_for_permission_mode(&self, _mode: RuntimePermissionMode) -> Option<String> {
             None
         }
-        fn model_config_id(&self) -> Option<&'static str> {
+        fn model_config_id(&self) -> Option<&str> {
             Some("model")
         }
         fn thinking_effort_config_id(&self) -> Option<String> {
             Some("effort".to_string())
+        }
+    }
+
+    struct StrictModelHooks;
+    #[async_trait::async_trait]
+    impl AcpProviderHooks for StrictModelHooks {
+        fn normalize_tool_name(&self, raw: &str) -> String {
+            raw.to_string()
+        }
+        fn normalize_tool_input(&self, _: &str, input: Value) -> Value {
+            input
+        }
+        fn mode_for_permission_mode(&self, _mode: RuntimePermissionMode) -> Option<String> {
+            None
+        }
+        fn model_config_id(&self) -> Option<&str> {
+            Some("model")
+        }
+        fn requires_verified_model_selection(&self) -> bool {
+            true
         }
     }
 
@@ -122,17 +217,24 @@ mod tests {
     }
 
     fn assemble_session(client: &AcpClient, neg: &NegotiatedSession) -> AcpRuntimeSession {
+        assemble_session_with_hooks(client, neg, Arc::new(PlainHooks))
+    }
+
+    fn assemble_session_with_hooks(
+        client: &AcpClient,
+        neg: &NegotiatedSession,
+        hooks: Arc<dyn AcpProviderHooks>,
+    ) -> AcpRuntimeSession {
         let (tx, rx) = mpsc::channel(8);
-        AcpRuntimeSession::assemble(
-            client,
-            neg,
-            std::env::temp_dir(),
-            None,
-            rx,
-            tx,
-            Arc::new(PlainHooks),
-            Arc::new(StdMutex::new(EventIndexer::default())),
-        )
+        AcpRuntimeSession::assemble()
+            .client(client)
+            .negotiated(neg)
+            .cwd(std::env::temp_dir())
+            .rx(rx)
+            .local_tx(tx)
+            .hooks(hooks)
+            .indexer(Arc::new(StdMutex::new(EventIndexer::default())))
+            .call()
     }
 
     fn neg(sid: &str) -> NegotiatedSession {
@@ -143,6 +245,9 @@ mod tests {
             context_window: None,
             current_mode: Some("build".to_string()),
             session_config: snapshot_from_options(&config_options("openai/gpt-5.3", "low")),
+            supports_session_close: false,
+            supports_prompt_steering: false,
+            may_replay_history: false,
         }
     }
 
@@ -212,12 +317,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn values_the_new_session_already_selects_are_not_sent_again() {
+        let (client, _stdout, mut stdin) = build_client().await;
+        let n = neg("s-same");
+        let cfg = RuntimeSpawnConfig {
+            model: Some("openai/gpt-5.3".to_string()),
+            thinking_effort: Some("low".to_string()),
+            ..RuntimeSpawnConfig::default()
+        };
+        let s = assemble_session(&client, &n);
+        apply_initial_model(&s, &n, &cfg).await.unwrap();
+        apply_initial_thinking_effort(&s, &n, &cfg).await.unwrap();
+        assert_no_frame(&mut stdin).await;
+        assert_eq!(
+            s.current_model.read().await.as_deref(),
+            Some("openai/gpt-5.3")
+        );
+        assert_eq!(s.current_effort.read().await.as_deref(), Some("low"));
+    }
+
+    /// The model changed and its response carried no `configOptions`: the
+    /// snapshot's effort is the old model's, so the effort is sent anyway.
+    #[tokio::test]
+    async fn an_effort_read_before_the_model_change_shows_is_sent_again() {
+        let (client, mut stdout, mut stdin) = build_client().await;
+        let n = neg("s-stale");
+        let cfg = RuntimeSpawnConfig {
+            model: Some("openai/gpt-5.4".to_string()),
+            thinking_effort: Some("low".to_string()),
+            ..RuntimeSpawnConfig::default()
+        };
+        let s = assemble_session(&client, &n);
+        let task = tokio::spawn(async move {
+            apply_initial_model(&s, &n, &cfg).await?;
+            apply_initial_thinking_effort(&s, &n, &cfg).await
+        });
+        for expected_id in ["model", "effort"] {
+            let mut line = String::new();
+            stdin.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req["params"]["configId"], expected_id);
+            let mut frame = serde_json::to_vec(
+                &json!({ "jsonrpc": "2.0", "id": req["id"].clone(), "result": {} }),
+            )
+            .unwrap();
+            frame.push(b'\n');
+            stdout.write_all(&frame).await.unwrap();
+        }
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn apply_initial_model_is_noop_when_config_model_unset() {
         let (client, _o, mut stdin) = build_client().await;
         let n = neg("s-1");
         let cfg = RuntimeSpawnConfig::default();
         let s = assemble_session(&client, &n);
         apply_initial_model(&s, &n, &cfg).await.unwrap();
+        assert_no_frame(&mut stdin).await;
+    }
+
+    #[tokio::test]
+    async fn strict_model_selection_rejects_missing_intent_before_any_prompt() {
+        let (client, _stdout, mut stdin) = build_client().await;
+        let n = neg("strict-missing");
+        let s = assemble_session_with_hooks(&client, &n, Arc::new(StrictModelHooks));
+        let error = apply_initial_model(&s, &n, &RuntimeSpawnConfig::default())
+            .await
+            .expect_err("strict providers require a model");
+        assert!(error.to_string().contains("explicit verified model"));
+        assert_no_frame(&mut stdin).await;
+    }
+
+    #[tokio::test]
+    async fn strict_model_selection_rejects_a_stale_discovery_value() {
+        let (client, _stdout, mut stdin) = build_client().await;
+        let n = neg("strict-stale");
+        let s = assemble_session_with_hooks(&client, &n, Arc::new(StrictModelHooks));
+        let cfg = RuntimeSpawnConfig {
+            model: Some("openai/removed-model".to_string()),
+            ..RuntimeSpawnConfig::default()
+        };
+        let error = apply_initial_model(&s, &n, &cfg)
+            .await
+            .expect_err("live ACP choices must reject a stale discovered model");
+        assert!(error
+            .to_string()
+            .contains("live ACP model catalog mismatch"));
         assert_no_frame(&mut stdin).await;
     }
 

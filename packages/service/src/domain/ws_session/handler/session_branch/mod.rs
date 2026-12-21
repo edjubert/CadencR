@@ -7,6 +7,11 @@
 //! live entirely behind the `SessionBranching` capability; nothing here branches
 //! on provider identity.
 
+use crate::domain::session_status::AgentStatus;
+use crate::domain::ws_session::runtime::detached_closes::DetachedCloseLease;
+use crate::domain::ws_session::runtime::detached_runtime::DetachedRuntime;
+use crate::domain::ws_session::runtime::helpers::{broadcast_session_error, report_if_unsaved};
+use crate::domain::ws_session::stream_readers;
 mod fork;
 mod fork_db;
 mod rewind;
@@ -15,31 +20,17 @@ mod rewind_state;
 pub(crate) use fork::handle_fork;
 pub(crate) use rewind::handle_rewind;
 
-use axum::extract::ws::Message;
-use serde::Deserialize;
-use serde::Serialize;
 use tracing::warn;
 
 use super::super::persistence::WsSessionPersistence;
-use super::super::protocol::{WsEnvelope, WsSessionAction};
-use super::helpers::{parse_session_id, persist_and_close_query, send_error};
-use super::session_control::resolve_owner_sessions;
+use super::super::protocol::{BranchPayload, WsEnvelope};
+use super::helpers::{parse_session_id, send_error};
+use super::session_control::{reply_and_broadcast, resolve_owner_sessions};
 use super::types::{QueryState, SdkSessions, WsSender};
 use crate::app_state::AppState;
-use crate::domain::agents::adapter::{BranchContext, RuntimeSpawnConfig};
+use crate::domain::agents::adapter::{BranchContext, BranchError, RuntimeSpawnConfig};
 use crate::domain::agents::providers::runtime_adapter;
 use crate::error::AppError;
-
-/// Inbound payload shared by `branch.rewind` and `branch.fork`.
-#[derive(Debug, Deserialize)]
-pub(super) struct BranchPayload {
-    pub session_id: String,
-    pub message_id: i64,
-    /// Rewind only: the user has acknowledged that uncommitted changes since the
-    /// checkpoint will be discarded. Ignored by fork.
-    #[serde(default)]
-    pub confirm_discard: bool,
-}
 
 /// Resolved, validated inputs for a branch operation.
 pub(super) struct BranchInputs {
@@ -47,6 +38,7 @@ pub(super) struct BranchInputs {
     pub feature_id: i64,
     pub message_id: i64,
     pub provider_id: String,
+    pub profile: Option<String>,
     pub cwd: std::path::PathBuf,
     /// Text of the cut user message — restored into the composer as a draft.
     pub message_text: String,
@@ -70,6 +62,8 @@ pub(super) enum BranchAbort {
     /// abort *before* mutating code or the conversation so nothing is left half
     /// rewound.
     Surgery(String),
+    /// The provider no longer has the conversation to branch from.
+    ConversationMissing(String),
     Db(String),
 }
 
@@ -81,6 +75,7 @@ impl BranchAbort {
             BranchAbort::NoWorktree => "NO_WORKTREE",
             BranchAbort::Unsupported(_) => "UNSUPPORTED_BRANCHING",
             BranchAbort::Surgery(_) => "BRANCH_SURGERY_FAILED",
+            BranchAbort::ConversationMissing(_) => "PROVIDER_CONVERSATION_MISSING",
             BranchAbort::Db(_) => "DB_ERROR",
         }
     }
@@ -91,7 +86,9 @@ impl BranchAbort {
                 "Rewind/Fork can only target a user message".to_string()
             }
             BranchAbort::NoWorktree => "This session has no worktree yet".to_string(),
-            BranchAbort::Unsupported(msg) | BranchAbort::Surgery(msg) => msg.clone(),
+            BranchAbort::Unsupported(msg)
+            | BranchAbort::Surgery(msg)
+            | BranchAbort::ConversationMissing(msg) => msg.clone(),
             BranchAbort::Db(msg) => msg.clone(),
         }
     }
@@ -138,12 +135,13 @@ pub(super) async fn load_inputs(
     db_session_id: i64,
     message_id: i64,
 ) -> Result<BranchInputs, BranchAbort> {
-    let session: Option<(i64, Option<String>)> =
-        sqlx::query_as("SELECT feature_id, runtime_provider FROM agent_sessions WHERE id = ?")
-            .bind(db_session_id)
-            .fetch_optional(pool)
-            .await?;
-    let (feature_id, provider_id) = session.ok_or(BranchAbort::SessionNotFound)?;
+    let session: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT feature_id, runtime_provider, profile FROM agent_sessions WHERE id = ?",
+    )
+    .bind(db_session_id)
+    .fetch_optional(pool)
+    .await?;
+    let (feature_id, provider_id, profile) = session.ok_or(BranchAbort::SessionNotFound)?;
     let provider_id = provider_id.unwrap_or_default();
 
     // Pull the cut message's type, text and provider uuid in one read — the
@@ -185,6 +183,7 @@ pub(super) async fn load_inputs(
         feature_id,
         message_id,
         provider_id,
+        profile,
         cwd,
         message_text,
         cut_user_ordinal: cut_user_ordinal.max(0) as usize,
@@ -223,6 +222,18 @@ pub(super) async fn truncate_context(
     inputs: &BranchInputs,
     source: Option<String>,
 ) -> Result<TruncateOutcome, BranchAbort> {
+    let adapter = runtime_adapter(&inputs.provider_id);
+    let branching = adapter
+        .as_ref()
+        .and_then(|adapter| adapter.session_branching());
+    // The session's profile must still resolve, whatever the cut: starting
+    // fresh would otherwise create a branch that fails on its first prompt.
+    if let Some(branching) = branching {
+        branching
+            .check_profile(inputs.profile.as_deref())
+            .await
+            .map_err(|error| surgery_abort(inputs, error))?;
+    }
     // Rewinding to (or before) the first prompt keeps no prior context.
     if inputs.cut_user_ordinal <= 1 {
         return Ok(TruncateOutcome::Fresh);
@@ -232,13 +243,13 @@ pub(super) async fn truncate_context(
         // so there is no full history to accidentally carry over: start fresh.
         return Ok(TruncateOutcome::Fresh);
     };
-    let Some(adapter) = runtime_adapter(&inputs.provider_id) else {
+    if adapter.is_none() {
         return Err(BranchAbort::Unsupported(format!(
             "Provider '{}' is not available, so this conversation can't be branched.",
             inputs.provider_id
         )));
-    };
-    let Some(branching) = adapter.session_branching() else {
+    }
+    let Some(branching) = branching else {
         return Err(BranchAbort::Unsupported(format!(
             "Rewind & Fork isn't supported for the '{}' provider yet.",
             inputs.provider_id
@@ -246,50 +257,61 @@ pub(super) async fn truncate_context(
     };
     let ctx = BranchContext {
         cwd: inputs.cwd.clone(),
+        profile: inputs.profile.clone(),
         source_runtime_session_id: source,
         cut_provider_uuid: inputs.cut_provider_uuid.clone(),
         cut_user_ordinal: inputs.cut_user_ordinal,
     };
     match branching.truncate_before(&ctx).await {
         Ok(result) => Ok(TruncateOutcome::Truncated(result.new_runtime_session_id)),
-        Err(error) => {
-            warn!(
-                inputs.db_session_id,
-                error = %error,
-                "transcript surgery failed; aborting branch before any mutation"
-            );
-            Err(BranchAbort::Surgery(format!(
-                "The conversation couldn't be branched: {error}"
-            )))
-        }
+        Err(error) => Err(surgery_abort(inputs, error)),
+    }
+}
+
+fn surgery_abort(inputs: &BranchInputs, error: BranchError) -> BranchAbort {
+    warn!(
+        inputs.db_session_id,
+        error = %error,
+        "transcript surgery failed; aborting branch before any mutation"
+    );
+    match error {
+        BranchError::ConversationMissing(message) => BranchAbort::ConversationMissing(message),
+        error => BranchAbort::Surgery(format!("The conversation couldn't be branched: {error}")),
     }
 }
 
 /// Interrupt and close any live turn for this session, then reset the handle to
 /// `Pending` so the next prompt respawns (resuming whatever `runtime_session_id`
-/// the DB then holds). Returns the source provider session id (persisted to the
-/// DB by the close). Holds the sessions lock only for this transition.
+/// the DB then holds). The source provider session id is persisted to the DB
+/// by the close, which runs once the sessions lock is released (see
+/// `detached_runtime`). Spawns of the session wait while the caller holds the
+/// returned lease, so it can rewrite the transcript and the resume id before
+/// any new runtime reads them.
 pub(super) async fn stop_live_turn(
     sdk_sessions: &SdkSessions,
     app_state: &AppState,
     db_session_id: i64,
-) {
-    let effective = resolve_owner_sessions(sdk_sessions, app_state, db_session_id).await;
+) -> DetachedCloseLease {
+    let effective =
+        resolve_owner_sessions(sdk_sessions, &app_state.active_turns, db_session_id).await;
     let mut sessions = effective.lock().await;
+    let branching = app_state
+        .session_runtimes
+        .begin_detached_close(db_session_id);
     let Some(handle) = sessions.get_mut(&db_session_id) else {
-        return;
+        return branching;
     };
-    if let QueryState::Active { query, .. } = &handle.state {
+    let Some(query) = handle.state.active_query() else {
+        return branching;
+    };
+    // Weak: holding the runtime alive past its close could keep its reader's
+    // stream open.
+    let reader_runtime = std::sync::Arc::downgrade(&query);
+    let (retired, feature_id, completed) = {
         // Flip status off `running` BEFORE closing so the per-turn reader reads
         // the close as benign (mirrors handle_clear / handle_destroy).
-        WsSessionPersistence::mark_completed_static(&app_state.write_pool, db_session_id).await;
-        persist_and_close_query(
-            query,
-            &app_state.write_pool,
-            db_session_id,
-            &handle.runtime_provider,
-        )
-        .await;
+        let completed =
+            WsSessionPersistence::mark_completed_static(&app_state.write_pool, db_session_id).await;
         let fresh = RuntimeSpawnConfig {
             cwd: handle.config.cwd.clone(),
             permission_mode: handle.desired_permission_mode.clone(),
@@ -298,10 +320,47 @@ pub(super) async fn stop_live_turn(
             thinking_effort: handle.desired_thinking_effort.clone(),
             system_prompt: handle.config.system_prompt.clone(),
             env: handle.config.env.clone(),
+            env_unset: handle.config.env_unset.clone(),
+            profile: handle.config.claude_profile.clone(),
+            overrides: handle.config.overrides.clone(),
+            profile_revision: handle.config.profile_revision.clone(),
+            profile_state_identity: handle.config.profile_state_identity.clone(),
             ..RuntimeSpawnConfig::default()
         };
         handle.state = QueryState::Pending(fresh);
+        let retired =
+            DetachedRuntime::of(handle, query, db_session_id, &app_state.session_runtimes);
+        (retired, handle.feature_id, completed)
+    };
+    drop(sessions);
+    let senders = &app_state.ws_feature_senders;
+    let what = "that the agent stopped";
+    report_if_unsaved(senders, feature_id, db_session_id, what, completed).await;
+    retired.close_in(app_state).await;
+    // The reader flushes the text it buffered once the close ends its stream.
+    // A rewind deleting rows before that flush would make it miss its row and
+    // report history it could not save; a fork would copy a truncated row.
+    let timeout = stream_readers::TRANSCRIPT_SETTLE_TIMEOUT;
+    if !stream_readers::wait_for_settled_transcript(&reader_runtime, timeout).await {
+        warn!(
+            db_session_id,
+            "the stopped turn's reader was still writing when the branch went ahead"
+        );
+        let message = "The stopped turn was still saving its last text when the conversation was \
+                       branched, so its end may be missing."
+            .to_string();
+        broadcast_session_error(senders, feature_id, "BRANCH_TRANSCRIPT_UNSETTLED", message).await;
     }
+    // The stopped turn is over: end it in the status book and write its
+    // closing line now. Ended later (a rewind announces idle once its DELETE
+    // ran), the line would land below the cut as an orphan summary row.
+    let statuses = &app_state.session_status_tx;
+    statuses.broadcast(db_session_id, feature_id, AgentStatus::Idle, None);
+    statuses
+        .journal()
+        .flush(&app_state.write_pool, &app_state.ws_feature_senders)
+        .await;
+    branching
 }
 
 /// The provider session id currently recorded for this session.
@@ -325,31 +384,6 @@ pub(super) async fn current_runtime_session_id(
             None
         }
     }
-}
-
-/// Send the originating client a typed reply, then broadcast the same change to
-/// the other devices viewing this feature so they reload.
-pub(super) async fn reply_and_broadcast<P: Serialize>(
-    app_state: &AppState,
-    sender: &WsSender,
-    envelope_id: &str,
-    feature_id: i64,
-    action: WsSessionAction,
-    payload: P,
-) {
-    let reply = WsEnvelope::session_reply(envelope_id, action, &payload)
-        .expect("session branch reply payload should serialize");
-    let _ = sender.send(Message::Text(String::from(reply).into()));
-    let broadcast = WsEnvelope::session_event(action, payload)
-        .expect("session branch broadcast payload should serialize");
-    app_state
-        .ws_feature_senders
-        .broadcast_others(
-            feature_id,
-            sender,
-            &Message::Text(String::from(broadcast).into()),
-        )
-        .await;
 }
 
 #[cfg(test)]
@@ -377,5 +411,56 @@ mod tests {
         );
         // The carried message is surfaced verbatim to the user.
         assert_eq!(BranchAbort::Surgery("boom".into()).message(), "boom");
+    }
+
+    #[test]
+    fn a_conversation_the_provider_lost_has_its_own_code() {
+        let inputs = first_message_of(None);
+        let abort = surgery_abort(
+            &inputs,
+            BranchError::ConversationMissing("Codex no longer has this conversation.".into()),
+        );
+        assert_eq!(abort.code(), "PROVIDER_CONVERSATION_MISSING");
+        assert_eq!(abort.message(), "Codex no longer has this conversation.");
+
+        let failed = surgery_abort(&inputs, BranchError::Surgery("boom".into()));
+        assert_eq!(failed.code(), "BRANCH_SURGERY_FAILED");
+    }
+
+    fn first_message_of(profile: Option<&str>) -> BranchInputs {
+        BranchInputs {
+            db_session_id: 1,
+            feature_id: 1,
+            message_id: 1,
+            provider_id: "claude_code".into(),
+            profile: profile.map(ToOwned::to_owned),
+            cwd: std::path::PathBuf::from("/tmp/cadencr-branch-test"),
+            message_text: "first".into(),
+            cut_user_ordinal: 1,
+            cut_provider_uuid: None,
+        }
+    }
+
+    /// Found in QA: a fork from the first message of a session whose profile
+    /// was deleted created the fork, which only failed on its first prompt.
+    /// It must abort before any mutation, like a cut after the first message.
+    #[tokio::test]
+    async fn a_first_message_branch_aborts_when_the_sessions_profile_is_gone() {
+        let inputs = first_message_of(Some("deleted"));
+        for source in [None, Some("source-session".to_string())] {
+            match truncate_context(&inputs, source).await {
+                Err(BranchAbort::Surgery(message)) => {
+                    assert!(message.contains("profile 'deleted' not found"), "{message}");
+                }
+                Err(other) => panic!("unexpected abort: {}", other.message()),
+                Ok(_) => panic!("a branch under a deleted profile must abort"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_message_branch_under_a_live_profile_starts_fresh() {
+        let outcome = truncate_context(&first_message_of(None), Some("source".into())).await;
+        assert!(matches!(outcome, Ok(TruncateOutcome::Fresh)));
     }
 }

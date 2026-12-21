@@ -1,37 +1,46 @@
+import { UiTrans, useUiTranslation } from "@/lib/i18n/ui";
 import { GitDiffViewSettings } from "./GitDiffViewSettings";
 import { GitRemotesSettings } from "./GitRemotesSettings";
 import { GitSettings } from "./GitSettings";
-import { SettingsCard } from "./SettingsCard";
-import { SettingsSection } from "./SettingsSection";
+import { SettingsGroup } from "./SettingsGroup";
+import { SettingsPageSection } from "./SettingsPageSection";
+import { SettingsSubsection } from "./SettingsSubsection";
+import { SETTINGS_ANCHORS } from "./settings-anchor-ids";
 
 export function GitSection(): React.JSX.Element {
+  const { t } = useUiTranslation();
   return (
-    <SettingsSection
-      id="git"
-      title="Git"
-      subtitle="Header actions · Diff layout · Remote connections"
-    >
-      <SettingsCard
-        padded
-        title="Merge strategy"
+    <SettingsPageSection pageId="git">
+      <SettingsGroup
+        id={SETTINGS_ANCHORS.merge}
+        title={t("workspace.git.gitSection.mergeStrategy", "Merge strategy")}
         description={
-          <>
-            Default mode used by the{" "}
-            <span className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">Merge</span> action
-            in the feature top bar.
-          </>
+          <UiTrans
+            i18nKey="workspace.git.gitSection.mergeActionDescription"
+            defaults="What the <action>Merge</action> action in a feature’s top bar does by default."
+            components={{
+              action: <span className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]" />,
+            }}
+          />
         }
       >
-        <GitSettings />
-      </SettingsCard>
-      <SettingsCard
-        padded
-        title="Diff layout"
-        description="How git diffs are displayed. The Split/Unified toggle in the diff view writes back to this preference."
+        <SettingsSubsection>
+          <GitSettings />
+        </SettingsSubsection>
+      </SettingsGroup>
+      <SettingsGroup
+        id={SETTINGS_ANCHORS.diff}
+        title={t("workspace.git.gitSection.diffLayout", "Diff layout")}
+        description={t(
+          "workspace.git.gitSection.howDiffsAreDisplayedTheSplit",
+          "How diffs are displayed. The Split / Unified toggle in the diff view changes this too.",
+        )}
       >
-        <GitDiffViewSettings />
-      </SettingsCard>
+        <SettingsSubsection>
+          <GitDiffViewSettings />
+        </SettingsSubsection>
+      </SettingsGroup>
       <GitRemotesSettings />
-    </SettingsSection>
+    </SettingsPageSection>
   );
 }

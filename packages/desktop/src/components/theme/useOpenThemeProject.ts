@@ -1,4 +1,5 @@
-import { useCallback, useState } from "react";
+import { translateUi } from "@/lib/i18n/ui";
+import { useCallback, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
@@ -7,14 +8,15 @@ import {
   useSetFeatureSetting,
   useThemeWorkspace,
   type UserTheme,
+  type ThemeWorkspace,
 } from "@/api/generated";
 import { useSystemAppearance } from "@/hooks/useSystemAppearance";
 import { useTheme } from "@/hooks/useTheme";
 import { apiErrorMessage } from "@/lib/api-errors";
 import { invalidateByUrlPrefix } from "@/lib/queryClient";
+import { themeAppearanceLabel } from "@/lib/themes/display";
 import { userThemeId, userThemeLabel } from "@/lib/themes/user-theme";
-import { DEFAULT_PANE_ID } from "@/stores/editor-helpers";
-import { useEditorStore } from "@/stores/editor-store";
+import { useEditorFileNavigator } from "@/hooks/useOpenEditorFile";
 import { LAYOUT_STATE_KEY, serializeCurrentLayoutState } from "@/stores/feature-layout-schema";
 import { useFeatureLayoutStore } from "@/stores/feature-layout-store";
 import { THEME_FILE_NAME, themeLayoutState } from "./theme-workspace";
@@ -24,8 +26,8 @@ import { THEME_FILE_NAME, themeLayoutState } from "./theme-workspace";
  *
  * A theme isn't edited in a dialog: it has a project of its own, so the file
  * sits in the editor, an agent works beside it and git records what changed,
- * exactly as for any other code. The backend creates that project the first
- * time a theme is opened and hands back its ids.
+ * exactly as for any other code. Creation returns the ready workspace; later
+ * opens resolve those same ids through the idempotent workspace endpoint.
  *
  * Opening also *wears* the theme. The whole reason a theme has a project rather
  * than a modal is that the user keeps using the app while it is being restyled,
@@ -34,13 +36,14 @@ import { THEME_FILE_NAME, themeLayoutState } from "./theme-workspace";
  * are already looking at.
  */
 export interface OpenThemeProject {
-  open: (theme: UserTheme) => void;
+  open: (theme: UserTheme, createdWorkspace?: ThemeWorkspace) => void;
   /** The theme whose project is being resolved, so only its own control waits. */
   openingId: string | null;
 }
 
 export function useOpenThemeProject(): OpenThemeProject {
   const navigate = useNavigate();
+  const openFile = useEditorFileNavigator();
   const queryClient = useQueryClient();
   const workspace = useThemeWorkspace();
   const wear = useWearTheme();
@@ -49,15 +52,18 @@ export function useOpenThemeProject(): OpenThemeProject {
   const mutateAsync = workspace.mutateAsync;
 
   const open = useCallback(
-    (theme: UserTheme): void => {
+    (theme: UserTheme, createdWorkspace?: ThemeWorkspace): void => {
       setOpeningId(theme.id);
-      mutateAsync({ id: theme.id })
+      const opening = createdWorkspace
+        ? Promise.resolve(createdWorkspace)
+        : mutateAsync({ id: theme.id });
+      opening
         .then(async (opened) => {
           wear(theme);
           if (opened.created) await arrangePanes(opened.feature_id);
           // Every open, not only the first: editor tabs live for the session,
           // and "edit this theme" has to put the theme in front of the user.
-          useEditorStore.getState().openFile(opened.feature_id, DEFAULT_PANE_ID, THEME_FILE_NAME);
+          openFile(opened.feature_id, { path: THEME_FILE_NAME });
           // The project may have just been created; the sidebar is showing a
           // list that predates it.
           await invalidateByUrlPrefix(queryClient, ["/api/projects", "/api/features"]);
@@ -70,14 +76,19 @@ export function useOpenThemeProject(): OpenThemeProject {
           });
         })
         .catch((error: unknown) => {
-          toast.error(apiErrorMessage(error, "Failed to open the theme"));
+          toast.error(
+            apiErrorMessage(
+              error,
+              translateUi("appearance.library.openFailed", "Failed to open the theme"),
+            ),
+          );
         })
         .finally(() => setOpeningId(null));
     },
-    [arrangePanes, mutateAsync, navigate, queryClient, wear],
+    [arrangePanes, mutateAsync, navigate, openFile, queryClient, wear],
   );
 
-  return { open, openingId };
+  return useMemo(() => ({ open, openingId }), [open, openingId]);
 }
 
 /**
@@ -86,8 +97,9 @@ export function useOpenThemeProject(): OpenThemeProject {
  * Written to the feature's settings rather than only into the store, because
  * layout persistence treats whatever it first observes as the saved baseline
  * and never writes it back — a store-only arrangement would be gone by the
- * next launch. Seeded into the store as well so this session doesn't wait for
- * a refetch to see it.
+ * next launch. No gesture to follow here, so the store takes the arrangement
+ * only once the backend has it: a failed save opens the workspace on its saved
+ * layout and says why.
  */
 function useArrangePanes(): (featureId: number) => Promise<void> {
   const queryClient = useQueryClient();
@@ -96,22 +108,29 @@ function useArrangePanes(): (featureId: number) => Promise<void> {
   return useCallback(
     async (featureId: number): Promise<void> => {
       const layout = themeLayoutState();
-      useFeatureLayoutStore.getState().setState(featureId, layout);
       try {
         await mutateAsync({
           id: featureId,
           data: { key: LAYOUT_STATE_KEY, value: serializeCurrentLayoutState(layout) },
         });
-        // The cached settings for this feature predate the layout; hydration
-        // reads them, and a stale copy would arrange the panes back.
-        void queryClient.invalidateQueries({ queryKey: getGetFeatureSettingsQueryKey(featureId) });
       } catch (error: unknown) {
-        // Not fatal — the arrangement is applied for this session either way,
-        // it just won't come back on the next launch.
-        toast.error(apiErrorMessage(error, "Could not save the theme's pane layout"));
+        toast.error(
+          translateUi(
+            "appearance.library.paneLayoutFailed",
+            "Could not save the theme's pane layout: {{error}}",
+            {
+              error: apiErrorMessage(error, translateUi("common.unknownError", "Unknown error")),
+            },
+          ),
+        );
+        return;
       }
+      useFeatureLayoutStore.getState().setState(featureId, layout);
+      // The cached settings for this feature predate the layout; hydration
+      // reads them, and a stale copy would arrange the panes back.
+      void queryClient.invalidateQueries({ queryKey: getGetFeatureSettingsQueryKey(featureId) });
     },
-    [mutateAsync],
+    [mutateAsync, queryClient],
   );
 }
 
@@ -143,7 +162,15 @@ function useWearTheme(): (theme: UserTheme) => void {
       else setSystemDarkTheme(id);
       if (system.appearance !== appearance) {
         toast.info(
-          `“${userThemeLabel(theme)}” is now your ${appearance} theme. Your system is in ${system.appearance} mode, so you'll see it there.`,
+          translateUi(
+            "appearance.library.followSystemApplied",
+            "“{{theme}}” is now your {{appearance}} theme. Your system is in {{systemAppearance}} mode, so you'll see it there.",
+            {
+              theme: userThemeLabel(theme),
+              appearance: themeAppearanceLabel(appearance, translateUi),
+              systemAppearance: themeAppearanceLabel(system.appearance, translateUi),
+            },
+          ),
         );
       }
     },

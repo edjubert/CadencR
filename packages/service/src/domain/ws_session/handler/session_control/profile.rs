@@ -1,8 +1,9 @@
 use super::super::super::persistence::WsSessionPersistence;
 use super::super::super::protocol::*;
-use super::super::helpers::{parse_session_id, send_error};
+use super::super::helpers::{parse_session_id, send_error, send_state_not_saved};
 use super::super::session_profile::{
     apply_profile_update, desired_profile_name, resolve_provider_profile,
+    validate_resume_profile_state,
 };
 use super::super::types::{SdkSessions, WsSender};
 use crate::app_state::AppState;
@@ -28,9 +29,9 @@ pub(crate) async fn handle_profile_set(
     }
 
     let effective_sessions =
-        super::resolve_owner_sessions(sdk_sessions, app_state, db_session_id).await;
+        super::resolve_owner_sessions(sdk_sessions, &app_state.active_turns, db_session_id).await;
     let sdk_sessions = &effective_sessions;
-    let (feature_id, provider, model, current_profile) = {
+    let (feature_id, provider, model, current_profile, cwd, overrides) = {
         let sessions = sdk_sessions.lock().await;
         let Some(handle) = sessions.get(&db_session_id) else {
             send_error(
@@ -46,15 +47,45 @@ pub(crate) async fn handle_profile_set(
             handle.runtime_provider.clone(),
             handle.desired_model.clone(),
             desired_profile_name(handle).map(str::to_string),
+            handle.config.cwd.clone(),
+            handle.config.overrides.clone(),
         )
     };
 
-    let update = match resolve_provider_profile(app_state, &provider, profile).await {
+    // Profile resolution and effective-config inheritance can spawn CLI probes
+    // without starting or steering a turn; never block a subsequent Stop.
+    crate::domain::ws_session::handler::let_controls_through();
+
+    let update = match resolve_provider_profile(&provider, profile, &cwd).await {
         Ok(update) => update,
         Err(error) => {
-            send_error(sender, &envelope.id, "PROFILE_ERROR", &error);
+            send_error(
+                sender,
+                &envelope.id,
+                error.coded_error_or("PROFILE_ERROR"),
+                &error.to_string(),
+            );
             return;
         }
+    };
+    let effective = match crate::domain::agents::providers::runtime_adapter(&provider) {
+        Some(adapter) if adapter.supports_profile_config_inheritance() => match adapter
+            .resolve_profile_effective_config(Some(&update.name), &cwd, &overrides)
+            .await
+        {
+            Ok(effective) => Some(effective),
+            Err(error) => {
+                let error = error.into_profile_error();
+                send_error(
+                    sender,
+                    &envelope.id,
+                    error.coded_error_or("PROFILE_CONFIG_ERROR"),
+                    &error.to_string(),
+                );
+                return;
+            }
+        },
+        Some(_) | None => None,
     };
     let changed = {
         let mut sessions = sdk_sessions.lock().await;
@@ -67,28 +98,38 @@ pub(crate) async fn handle_profile_set(
             );
             return;
         };
+        if let Err(error) = validate_resume_profile_state(handle, &update) {
+            send_error(sender, &envelope.id, "PROFILE_STATE_MISMATCH", &error);
+            return;
+        }
         apply_profile_update(handle, &update)
     };
 
     if changed || current_profile.as_deref() != Some(update.name.as_str()) {
-        WsSessionPersistence::update_profile_static(
+        if let Err(error) = WsSessionPersistence::update_profile_static(
             &app_state.write_pool,
             db_session_id,
             &update.name,
         )
-        .await;
+        .await
+        {
+            send_state_not_saved(sender, &envelope.id, "the profile", &error);
+        }
     }
     super::reply_and_broadcast(
         app_state,
         sender,
         &envelope.id,
         feature_id,
-        WsSessionAction::ProfileChanged,
-        ProfileChangedPayload {
+        &WsSessionEvent::ProfileChanged(ProfileChangedPayload {
             provider,
-            model,
+            model: effective
+                .as_ref()
+                .and_then(|config| config.model.clone())
+                .or(model),
             profile: update.name,
-        },
+            effective,
+        }),
     )
     .await;
 }

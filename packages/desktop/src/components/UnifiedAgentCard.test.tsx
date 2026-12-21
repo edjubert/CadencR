@@ -1,6 +1,6 @@
 import { render } from "@/test-utils";
 import type { UnifiedAgentEntry } from "@/api/generated";
-import type { AgentBlockData } from "@/components/AgentBlock";
+import type { AgentBlockData } from "@/types/agent-block";
 import { createSessionEntry } from "@/stores/ws-session-types";
 import { useWsSessionStore } from "@/stores/ws-session-store";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,10 +39,6 @@ vi.mock("@/contexts/ResolvedModelContext", () => ({
   useResolvedModelContext: () => ({
     resolveProvider: () => "claude_code",
     resolveModel: () => "claude-opus-4-5",
-    resolveModelThinkingEffort: () => undefined,
-    setModelThinkingEffort: () => undefined,
-    handleProviderChange: () => undefined,
-    handleModelChange: () => undefined,
   }),
 }));
 
@@ -124,8 +120,26 @@ describe("UnifiedAgentCard ws-session hydration", () => {
     // from `session-status-store`; this seed is overwritten the moment
     // WS turn events arrive.
     expect(session?.lifecycle).toEqual({ phase: "active" });
-    expect(session?.currentModelId).toBe("model-a");
-    expect(session?.currentProviderId).toBe("codex_cli");
+    expect(session?.currentSelection).toEqual({ providerId: "codex_cli", modelId: "model-a" });
+  });
+
+  it("preserves an empty session while its initial connection is opening", () => {
+    const opening = { ...createSessionEntry(), isConnecting: true };
+    useWsSessionStore.setState({ sessions: { "ws-feature-7": opening } });
+
+    render(
+      <UnifiedAgentCard
+        entry={makeEntry({ status: "running", model: "stale-model", runtimeProvider: "codex_cli" })}
+        index={0}
+        isActive={false}
+        onActivate={vi.fn()}
+        onExcludeAgent={vi.fn()}
+      />,
+    );
+
+    expect(useWsSessionStore.getState().sessions["ws-feature-7"]).toBe(opening);
+    expect(opening.persistedLoaded).toBe(false);
+    expect(opening.currentSelection).toBeNull();
   });
 
   it("does not overwrite live WS state when the session is already loaded", () => {
@@ -154,7 +168,7 @@ describe("UnifiedAgentCard ws-session hydration", () => {
           persistedLoaded: true,
           pendingPermission: livePermission,
           pendingRequestId: "live-1",
-          currentModelId: "live-model",
+          currentSelection: { providerId: "claude_code", modelId: "live-model" },
           hasFileChanges: false,
         },
       },
@@ -189,7 +203,10 @@ describe("UnifiedAgentCard ws-session hydration", () => {
     expect(session?.pendingPermission).toBe(livePermission);
     expect(session?.pendingRequestId).toBe("live-1");
     expect(session?.lifecycle).toEqual({ phase: "active" });
-    expect(session?.currentModelId).toBe("live-model");
+    expect(session?.currentSelection).toEqual({
+      providerId: "claude_code",
+      modelId: "live-model",
+    });
     expect(session?.hasFileChanges).toBe(false);
   });
 });

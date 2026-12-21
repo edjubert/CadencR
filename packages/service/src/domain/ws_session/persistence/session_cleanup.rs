@@ -1,3 +1,6 @@
+use super::WsSessionPersistence;
+use sqlx::SqlitePool;
+
 impl WsSessionPersistence {
     pub async fn delete_session_static(
         pool: &SqlitePool,
@@ -49,17 +52,19 @@ impl WsSessionPersistence {
         Ok((feature_id, agent_type))
     }
 
-    pub async fn cleanup_stale_sessions(pool: &SqlitePool) {
+    /// Pause the sessions a dead process left `running`. Takes any executor
+    /// so the startup capture can run it in its own transaction.
+    pub async fn cleanup_stale_sessions<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    ) -> Result<(), sqlx::Error> {
         let now = chrono::Utc::now().to_rfc3339();
-        if let Err(error) = sqlx::query(
+        sqlx::query(
             "UPDATE agent_sessions SET status = 'paused', ended_at = ? WHERE status = 'running'",
         )
         .bind(&now)
-        .execute(pool)
-        .await
-        {
-            error!(%error, "failed to clean up stale sessions");
-        }
+        .execute(executor)
+        .await?;
+        Ok(())
     }
 }
 
@@ -90,7 +95,7 @@ mod session_cleanup_tests {
                 has_file_changes INTEGER NOT NULL DEFAULT 0,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
                 output_tokens INTEGER NOT NULL DEFAULT 0,
-                context_window INTEGER NOT NULL DEFAULT 200000,
+                context_window INTEGER,
                 started_at TEXT,
                 ended_at TEXT
             )"#,
@@ -148,12 +153,16 @@ mod session_cleanup_tests {
 
         let mut p1 = WsSessionPersistence::new(pool.clone(), 1);
         let id1 = p1.find_or_create_session(None, None).await.unwrap();
-        WsSessionPersistence::mark_running_static(&pool, id1).await;
+        WsSessionPersistence::mark_running_static(&pool, id1)
+            .await
+            .unwrap();
 
         let mut p2 = WsSessionPersistence::new(pool.clone(), 2);
         p2.find_or_create_session(None, None).await.unwrap();
 
-        WsSessionPersistence::cleanup_stale_sessions(&pool).await;
+        WsSessionPersistence::cleanup_stale_sessions(&pool)
+            .await
+            .unwrap();
 
         let rows: Vec<(String,)> = sqlx::query_as("SELECT status FROM agent_sessions ORDER BY id")
             .fetch_all(&pool)
@@ -171,13 +180,17 @@ mod session_cleanup_tests {
         p.persist_user_message("hello", uuid::Uuid::new_v4())
             .await
             .unwrap();
-        WsSessionPersistence::mark_paused_static(&pool, id).await;
-        sqlx::query("INSERT INTO session_runtime_ids (session_id, runtime_session_id) VALUES (?, ?)")
-            .bind(id)
-            .bind("archived-session")
-            .execute(&pool)
+        WsSessionPersistence::mark_paused_static(&pool, id)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO session_runtime_ids (session_id, runtime_session_id) VALUES (?, ?)",
+        )
+        .bind(id)
+        .bind("archived-session")
+        .execute(&pool)
+        .await
+        .unwrap();
         let result = WsSessionPersistence::delete_session_static(&pool, id).await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap().0, 1);
@@ -204,7 +217,6 @@ mod session_cleanup_tests {
                 .await
                 .unwrap();
         assert!(archived_ids.is_empty());
-
     }
 
     #[tokio::test]
@@ -212,7 +224,9 @@ mod session_cleanup_tests {
         let pool = setup_test_db().await;
         let mut p = WsSessionPersistence::new(pool.clone(), 1);
         let id = p.find_or_create_session(None, None).await.unwrap();
-        WsSessionPersistence::mark_running_static(&pool, id).await;
+        WsSessionPersistence::mark_running_static(&pool, id)
+            .await
+            .unwrap();
 
         let result = WsSessionPersistence::delete_session_static(&pool, id).await;
         assert!(result.is_err());

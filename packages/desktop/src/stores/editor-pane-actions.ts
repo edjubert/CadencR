@@ -1,10 +1,15 @@
 import type { EditorLeaf, EditorSet, EditorStore } from "./editor-store-types";
-import { defaultPaneState, nextPaneId, updateFeature } from "./editor-helpers";
+import { needsProtection, defaultPaneState, nextPaneId, updateFeature } from "./editor-helpers";
 import { findAdjacentEditorLeaf, getEditorLeaves, removeLeaf, splitLeaf } from "./editor-tree";
 
 type EditorPaneActions = Pick<
   EditorStore,
-  "toggleSidebar" | "splitEditorPane" | "removeEditorPane" | "navigatePane" | "setActivePane"
+  | "toggleSidebar"
+  | "hideSidebarBesideAgent"
+  | "splitEditorPane"
+  | "removeEditorPane"
+  | "navigatePane"
+  | "setActivePane"
 >;
 
 export function createEditorPaneActions(set: EditorSet): EditorPaneActions {
@@ -16,6 +21,18 @@ export function createEditorPaneActions(set: EditorSet): EditorPaneActions {
         return updateFeature(state, featureId, {
           ...feature,
           sidebarVisible: !feature.sidebarVisible,
+          sidebarAutoHidden: false,
+        });
+      }),
+
+    hideSidebarBesideAgent: (featureId) =>
+      set((state) => {
+        const feature = state.features[featureId];
+        if (!feature?.sidebarVisible) return state;
+        return updateFeature(state, featureId, {
+          ...feature,
+          sidebarVisible: false,
+          sidebarAutoHidden: true,
         });
       }),
 
@@ -39,6 +56,7 @@ export function createEditorPaneActions(set: EditorSet): EditorPaneActions {
         const feature = state.features[featureId];
         if (!feature) return state;
 
+        if (feature.panes[paneId]?.tabs.some(needsProtection)) return state;
         // Don't remove the last pane
         const leaves = getEditorLeaves(feature.splitTree);
         if (leaves.length <= 1) return state;

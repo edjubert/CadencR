@@ -3,6 +3,7 @@ import { CodeBlockHeader } from "@/components/CodeBlockHeader";
 
 interface CodeBlockShellProps {
   language: string;
+  icon?: ReactNode;
   code: string;
   showTerminalButton?: boolean;
   onSendToTerminal?: (command: string) => void;
@@ -16,6 +17,7 @@ export function CodeBlockShell({ children, ...header }: CodeBlockShellProps) {
   return (
     <div
       data-code-block
+      data-season-surface="code"
       className="my-1 rounded-md border border-border bg-muted/50 overflow-hidden group/codeblock"
     >
       <CodeBlockHeader {...header} />

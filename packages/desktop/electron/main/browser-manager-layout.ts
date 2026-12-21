@@ -1,5 +1,6 @@
 import type { BrowserBounds } from "./browser-types";
 import type { BrowserWindow } from "electron";
+import { browserPageBounds } from "../../src/shared/browser-responsive";
 
 export interface BrowserWindowOffset {
   x: number;
@@ -51,6 +52,23 @@ export function contentOffset(win: BrowserWindow | null): BrowserWindowOffset {
 }
 
 /**
+ * Renderer placeholder rect (zoomed CSS px from `getBoundingClientRect`) →
+ * window DIP for `WebContentsView.setBounds`. `zoomFactor` is the renderer's
+ * page zoom as measured with the rect; it falls back to the window's own.
+ */
+export function rendererBoundsToWindow(
+  win: BrowserWindow | null,
+  bounds: BrowserBounds,
+  zoomFactor?: number,
+): { bounds: BrowserBounds; factor: number } {
+  const factor = zoomFactor ?? win?.webContents.getZoomFactor() ?? 1;
+  return {
+    bounds: windowRelativeBounds(scaleBounds(bounds, factor), contentOffset(win)),
+    factor,
+  };
+}
+
+/**
  * Off-screen position for a view that should be hidden, preserving its size so
  * the page doesn't reflow to a 1px box on every toggle. Sizing matters because
  * we move a view off-screen *while it is still visible* (a hidden
@@ -67,13 +85,11 @@ export function offscreenBounds(bounds: BrowserBounds): BrowserBounds {
 }
 
 export function browserBounds(bounds: BrowserBounds, devtoolsOpen: boolean): BrowserBounds {
-  return devtoolsOpen
-    ? { ...bounds, height: Math.max(1, Math.floor(bounds.height * 0.62)) }
-    : bounds;
+  return browserPageBounds(bounds, devtoolsOpen);
 }
 
 export function devtoolsBounds(bounds: BrowserBounds): BrowserBounds {
-  const top = Math.floor(bounds.height * 0.62);
+  const top = browserPageBounds(bounds, true).height;
   return {
     x: bounds.x,
     y: bounds.y + top,

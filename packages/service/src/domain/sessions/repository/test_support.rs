@@ -9,6 +9,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 
 use super::super::models::*;
+use super::latest_todos_query::{TODO_TOOLS_INDEX, TODO_TOOL_NAMES_SQL};
 
 pub(super) async fn setup_test_db() -> SqlitePool {
     let pool = SqlitePoolOptions::new()
@@ -56,11 +57,17 @@ pub(super) async fn setup_test_db() -> SqlitePool {
             permission_mode TEXT,
                 codex_permission_mode TEXT DEFAULT 'default',
             pending_permission TEXT,
+            turn_started_at_ms INTEGER,
+            turn_waiting_ms INTEGER NOT NULL DEFAULT 0,
+            turn_waiting_since_ms INTEGER,
+            turn_models TEXT,
+            reported_model TEXT,
             input_tokens INTEGER,
             output_tokens INTEGER,
             context_window INTEGER,
             was_compacted INTEGER NOT NULL DEFAULT 0,
-            draft_prompt TEXT
+            draft_prompt TEXT,
+            message_revision INTEGER NOT NULL DEFAULT 0
         )"#,
     )
     .execute(&pool)
@@ -71,6 +78,7 @@ pub(super) async fn setup_test_db() -> SqlitePool {
         r#"CREATE TABLE IF NOT EXISTS agent_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id INTEGER NOT NULL,
+            role TEXT NOT NULL DEFAULT 'assistant',
             message_uuid TEXT,
             delivery_state TEXT,
             content TEXT NOT NULL DEFAULT '',
@@ -80,13 +88,62 @@ pub(super) async fn setup_test_db() -> SqlitePool {
             parent_tool_use_id TEXT,
             created_at TEXT,
             model TEXT
+            ,content_revision INTEGER NOT NULL DEFAULT 0
         )"#,
     )
     .execute(&pool)
     .await
     .unwrap();
 
+    // Mirrors the migrated schema the repository relies on: todo reads name
+    // this partial index with `INDEXED BY`, and hydration always reads origins.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX {TODO_TOOLS_INDEX} ON agent_messages(session_id, id) \
+         WHERE message_type = 'tool_call' AND tool_name IN {TODO_TOOL_NAMES_SQL}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS agent_message_origins (
+            message_id INTEGER PRIMARY KEY,
+            origin_kind TEXT NOT NULL,
+            source_session_id INTEGER,
+            source_feature_id INTEGER,
+            source_project_id INTEGER,
+            source_message_id INTEGER,
+            note TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "CREATE TRIGGER agent_messages_content_revision
+         AFTER UPDATE OF content ON agent_messages
+         WHEN NEW.content IS NOT OLD.content
+         BEGIN
+           UPDATE agent_sessions SET message_revision = message_revision + 1 WHERE id = NEW.session_id;
+           UPDATE agent_messages SET content_revision =
+             (SELECT message_revision FROM agent_sessions WHERE id = NEW.session_id)
+           WHERE id = NEW.id;
+         END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
     pool
+}
+
+pub(super) async fn insert_feature(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("INSERT INTO features (title) VALUES ('f') RETURNING id")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 pub(super) async fn insert_session(pool: &SqlitePool, feature_id: i64, status: &str) -> i64 {
@@ -189,6 +246,8 @@ pub(super) fn make_root_block(id_num: i64) -> AgentBlock {
         created_at: None,
         model: None,
         truncated_content: None,
+        full_content_bytes: None,
+        last_message_id: None,
         origin: None,
     }
 }

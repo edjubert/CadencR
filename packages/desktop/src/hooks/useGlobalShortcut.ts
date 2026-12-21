@@ -1,17 +1,12 @@
-import { matchesKeyboardEvent, parseHotkey } from "@tanstack/hotkeys";
 import { useEffect, useRef } from "react";
-import { expandCharacterHotkey } from "@/lib/shortcuts/character-hotkeys";
+import { useWorkspaceActivity } from "@/components/workspace-pool/workspace-activity";
+import { compileHotkeyMatcher } from "@/lib/shortcuts/match";
+import { isRecordingShortcut } from "@/lib/shortcuts/recording";
+import { shellOwnsKeyEvent } from "@/lib/shortcuts/shell-keys";
 
 interface GlobalShortcutOptions {
   /** When false, the listener is not attached. Default: true. */
   enabled?: boolean;
-}
-
-function normalizeTanStackShortcut(shortcut: string): string {
-  return shortcut
-    .split("+")
-    .map((part) => part.trim())
-    .join("+");
 }
 
 /**
@@ -37,28 +32,21 @@ export function useGlobalShortcut(
 
   const enabledRef = useRef(true);
   enabledRef.current = options?.enabled ?? true;
+  // A workspace kept mounted but hidden (see `WorkspacePool`) handles no key.
+  const activity = useWorkspaceActivity();
 
   const shortcutKey = Array.isArray(shortcut) ? shortcut.join("|") : (shortcut as string);
 
   useEffect(() => {
-    const combos = Array.isArray(shortcut) ? shortcut : [shortcut as string];
-    const variants = combos.flatMap((combo) =>
-      expandCharacterHotkey(normalizeTanStackShortcut(combo)).map((variant) => ({
-        ...variant,
-        parsed: parseHotkey(variant.hotkey),
-      })),
-    );
+    const matches = compileHotkeyMatcher(shortcut);
     const handler = (e: KeyboardEvent) => {
-      if (!enabledRef.current) return;
-      const matches = variants.some((variant) => {
-        if (variant.exactKeys && !variant.exactKeys.includes(e.key)) return false;
-        return matchesKeyboardEvent(e, variant.parsed);
-      });
-      if (matches) callbackRef.current(e);
+      if (!enabledRef.current || !activity.isActive() || isRecordingShortcut()) return;
+      if (shellOwnsKeyEvent(e)) return;
+      if (matches(e)) callbackRef.current(e);
     };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
     // shortcutKey is a stable join of the combo list, so the effect re-runs
     // only when the registered combos actually change.
-  }, [shortcutKey]);
+  }, [activity, shortcutKey]);
 }

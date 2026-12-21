@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import {
   memo,
   useCallback,
@@ -25,16 +26,13 @@ import {
   selectionSnapshotToMarkdown,
   type SelectionSnapshot,
 } from "@/lib/selection-to-markdown";
-import {
-  ClipboardCopyIcon,
-  FileTextIcon,
-  GitBranchIcon,
-  MailIcon,
-  MessageSquareIcon,
-  RotateCcwIcon,
-} from "lucide-react";
-import { type AgentBlockData } from "../AgentBlock";
+import { ClipboardCopyIcon, FileTextIcon, GitBranchIcon, RotateCcwIcon } from "lucide-react";
+import type { AgentBlockData } from "@/types/agent-block";
 import { useMessageBranchActions } from "./use-message-branch-actions";
+import { useTouchSafeTriggerProps } from "@/hooks/useTouchSafeTriggerProps";
+import { COPY_AS_FORMATS } from "./CopyAsMenu";
+import { FileLinkContextMenuItems } from "./FileLinkContextMenuItems";
+import { fileLinkTargetAt, type FileLinkTarget } from "@/components/markdown/file-link-target";
 
 type CopyScope = "selection-or-block" | "block";
 
@@ -86,6 +84,9 @@ function applySavedRanges(
  * Wrapping the per-item Virtuoso row (rather than the scroller itself)
  * keeps `block` correctly bound: Virtuoso recycles DOM nodes, so a single
  * outer trigger would drift across blocks during scroll.
+ *
+ * Touch devices get no menu (see `useTouchSafeTriggerProps`); the copy
+ * formats they need live on the message action rows (`CopyAsMenu`).
  */
 function AgentStreamContextMenu({
   block,
@@ -97,6 +98,9 @@ function AgentStreamContextMenu({
   const savedSelectionRef = useRef<SelectionSnapshot | null>(null);
   const isRestoringRef = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  // The file link the menu opened on, if any: the menu then leads with it.
+  const [fileLink, setFileLink] = useState<FileLinkTarget | null>(null);
+  const triggerProps = useTouchSafeTriggerProps();
 
   function captureOnRightMouseDown(e: ReactMouseEvent<HTMLDivElement>) {
     if (e.button !== 2) return;
@@ -151,10 +155,18 @@ function AgentStreamContextMenu({
   // message id and gates on session liveness.
   return (
     <ContextMenu onOpenChange={setMenuOpen}>
-      <ContextMenuTrigger asChild>
-        <div onMouseDownCapture={captureOnRightMouseDown}>{children}</div>
+      <ContextMenuTrigger asChild {...triggerProps}>
+        <div
+          onMouseDownCapture={captureOnRightMouseDown}
+          // Read off the event that opens the menu, so a Ctrl+click or the
+          // keyboard's menu key names the link it opened on, not the last one.
+          onContextMenu={(e) => setFileLink(fileLinkTargetAt(e.target))}
+        >
+          {children}
+        </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
+        {fileLink && <FileLinkContextMenuItems target={fileLink} />}
         <AgentStreamMenuItems branchingEnabled={branchingEnabled} block={block} copy={copy} />
       </ContextMenuContent>
     </ContextMenu>
@@ -166,6 +178,7 @@ const AgentStreamMenuItems = memo(function AgentStreamMenuItems({
   block,
   copy,
 }: AgentStreamMenuItemsProps) {
+  const { t } = useUiTranslation();
   return (
     <>
       <ContextMenuActionItem
@@ -173,40 +186,30 @@ const AgentStreamMenuItems = memo(function AgentStreamMenuItems({
         shortcutKeys={["mod", "c"]}
         onSelect={() => copy("plain", "selection-or-block")}
       >
-        Copy
+        {t("conversation.stream.agentStreamContextMenu.copy", "Copy")}
       </ContextMenuActionItem>
       <ContextMenuSub>
-        <ContextMenuSubActionTrigger icon={ClipboardCopyIcon}>Copy as</ContextMenuSubActionTrigger>
+        <ContextMenuSubActionTrigger icon={ClipboardCopyIcon}>
+          {t("conversation.stream.agentStreamContextMenu.copyAs", "Copy as")}
+        </ContextMenuSubActionTrigger>
         <ContextMenuSubContent>
-          <ContextMenuActionItem
-            icon={FileTextIcon}
-            onSelect={() => copy("markdown", "selection-or-block")}
-          >
-            Markdown
-          </ContextMenuActionItem>
-          <ContextMenuActionItem
-            icon={MessageSquareIcon}
-            onSelect={() => copy("slack", "selection-or-block")}
-          >
-            Slack mrkdwn
-          </ContextMenuActionItem>
-          <ContextMenuActionItem
-            icon={ClipboardCopyIcon}
-            onSelect={() => copy("plain", "selection-or-block")}
-          >
-            Plain text
-          </ContextMenuActionItem>
-          <ContextMenuActionItem
-            icon={MailIcon}
-            onSelect={() => copy("email", "selection-or-block")}
-          >
-            Email
-          </ContextMenuActionItem>
+          {COPY_AS_FORMATS.map(({ format, label, icon }) => (
+            <ContextMenuActionItem
+              key={format}
+              icon={icon}
+              onSelect={() => copy(format, "selection-or-block")}
+            >
+              {label}
+            </ContextMenuActionItem>
+          ))}
         </ContextMenuSubContent>
       </ContextMenuSub>
       <ContextMenuSeparator />
       <ContextMenuActionItem icon={FileTextIcon} onSelect={() => copy("markdown", "block")}>
-        Copy block as Markdown
+        {t(
+          "conversation.stream.agentStreamContextMenu.copyBlockAsMarkdown",
+          "Copy block as Markdown",
+        )}
       </ContextMenuActionItem>
       {branchingEnabled && <AgentStreamBranchItems block={block} />}
     </>
@@ -218,16 +221,17 @@ const AgentStreamBranchItems = memo(function AgentStreamBranchItems({
 }: {
   block: AgentBlockData;
 }) {
+  const { t } = useUiTranslation();
   const { canBranch, rewind, fork } = useMessageBranchActions(block);
   if (!canBranch) return null;
   return (
     <>
       <ContextMenuSeparator />
       <ContextMenuActionItem icon={RotateCcwIcon} onSelect={rewind}>
-        Rewind to here
+        {t("conversation.stream.agentStreamContextMenu.rewindToHere", "Rewind to here")}
       </ContextMenuActionItem>
       <ContextMenuActionItem icon={GitBranchIcon} onSelect={fork}>
-        Fork from here
+        {t("conversation.stream.agentStreamContextMenu.forkFromHere", "Fork from here")}
       </ContextMenuActionItem>
     </>
   );

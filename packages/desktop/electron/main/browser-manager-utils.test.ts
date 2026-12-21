@@ -6,8 +6,10 @@ import {
   externalAutomationMatches,
   isElementPayload,
   metadataFor,
+  profileFromSelection,
   pushBounded,
   reclaimFocusForShortcut,
+  reclaimRendererFocus,
 } from "./browser-manager-utils";
 import type { BrowserShortcut } from "./browser-types";
 
@@ -70,16 +72,56 @@ describe("browser-manager-utils", () => {
       id: "tab-1",
       url: "about:blank",
       devToolsOpen: false,
+      pinned: false,
+      suspended: false,
+      zoomPercent: 100,
       scopeId: 7,
     });
   });
 
-  describe("reclaimFocusForShortcut", () => {
-    function fakeWindow(): { win: BrowserWindow; focus: ReturnType<typeof vi.fn> } {
-      const focus = vi.fn();
-      return { win: { webContents: { focus } } as unknown as BrowserWindow, focus };
-    }
+  it("resolves profile selections without changing the persistent default partition", () => {
+    const normal = profileFromSelection("default");
+    const prefixedNormal = profileFromSelection("persistent:default");
+    const firstPrivate = profileFromSelection("fresh");
+    const secondPrivate = profileFromSelection("fresh");
 
+    expect(normal).toEqual({ id: "default", label: "default", mode: "persistent" });
+    expect(prefixedNormal).toEqual(normal);
+    expect(firstPrivate.mode).toBe("fresh");
+    expect(secondPrivate.mode).toBe("fresh");
+    expect(firstPrivate.id).not.toBe(secondPrivate.id);
+  });
+
+  function fakeWindow(state: { destroyed?: boolean; focused?: boolean } = {}): {
+    win: BrowserWindow;
+    focus: ReturnType<typeof vi.fn>;
+  } {
+    const focus = vi.fn();
+    const win = {
+      isDestroyed: () => state.destroyed ?? false,
+      webContents: { focus, isFocused: () => state.focused ?? false },
+    };
+    return { win: win as unknown as BrowserWindow, focus };
+  }
+
+  describe("reclaimRendererFocus", () => {
+    it("hands keyboard focus back to the renderer from a guest view", () => {
+      const { win, focus } = fakeWindow();
+      reclaimRendererFocus(win);
+      expect(focus).toHaveBeenCalledOnce();
+    });
+
+    it("leaves an already focused or destroyed window alone", () => {
+      for (const state of [{ focused: true }, { destroyed: true }]) {
+        const { win, focus } = fakeWindow(state);
+        reclaimRendererFocus(win);
+        expect(focus).not.toHaveBeenCalled();
+      }
+      expect(() => reclaimRendererFocus(null)).not.toThrow();
+    });
+  });
+
+  describe("reclaimFocusForShortcut", () => {
     it("reclaims renderer focus for pane switches that leave the browser", () => {
       for (const shortcut of [
         "pane-agent",
@@ -93,14 +135,21 @@ describe("browser-manager-utils", () => {
       }
     });
 
-    it("leaves focus alone for shortcuts that stay in the browser", () => {
+    it("reclaims renderer focus for browser chrome controls", () => {
+      for (const shortcut of ["find", "focus-url"] as BrowserShortcut[]) {
+        const { win, focus } = fakeWindow();
+        reclaimFocusForShortcut(win, shortcut);
+        expect(focus).toHaveBeenCalledOnce();
+      }
+    });
+
+    it("leaves focus alone for shortcuts handled by the guest page", () => {
       for (const shortcut of [
         "pane-browser",
         "reload",
         "zoom-in",
         "zoom-out",
         "new-tab",
-        "focus-url",
       ] as BrowserShortcut[]) {
         const { win, focus } = fakeWindow();
         reclaimFocusForShortcut(win, shortcut);

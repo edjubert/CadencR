@@ -105,6 +105,9 @@ mod tests {
 
     #[tokio::test]
     async fn provider_message_identity_closes_history_live_overlap() {
+        let _guard = crate::domain::usage_stats::pending::TEST_TASKS_LOCK
+            .lock()
+            .await;
         let pool = pool().await;
         let attribution = UsageAttribution {
             provider_id: "opencode".into(),
@@ -120,9 +123,11 @@ mod tests {
             }],
         );
         live_usage.correlate_event_id(
-            Some(crate::domain::usage_stats::provider_message_event_id(
-                "msg-1",
-            )),
+            || {
+                Some(crate::domain::usage_stats::provider_message_event_id(
+                    "msg-1",
+                ))
+            },
             None,
         );
         record_runtime_usage(&pool, 1, Some(attribution), live_usage).await;
@@ -155,6 +160,9 @@ mod tests {
 
     #[tokio::test]
     async fn imported_provider_message_identity_suppresses_later_live_replay() {
+        let _guard = crate::domain::usage_stats::pending::TEST_TASKS_LOCK
+            .lock()
+            .await;
         let pool = pool().await;
         let day = repository::end_day(&pool).await.unwrap();
         let batch = ImportBatch {
@@ -180,9 +188,11 @@ mod tests {
             }],
         );
         replay.correlate_event_id(
-            Some(crate::domain::usage_stats::provider_message_event_id(
-                "msg-1",
-            )),
+            || {
+                Some(crate::domain::usage_stats::provider_message_event_id(
+                    "msg-1",
+                ))
+            },
             None,
         );
         record_runtime_usage(

@@ -1,9 +1,11 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { useCallback, useState } from "react";
 import { FolderOpen, CheckCircle2, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCreateProject, getListProjectsQueryKey, type Project } from "@/api/generated";
 import { Button } from "@/components/ui/button";
+import { projectNameFromPath } from "@/hooks/useAddProjectAtPath";
 import { desktopBridge } from "@/lib/desktop-bridge";
 import { NewProjectOnboardingDialog } from "@/components/NewProjectOnboardingDialog";
 import { useNewProjectOnboarding } from "@/lib/project-onboarding";
@@ -15,10 +17,8 @@ import type { OnboardingStepProps } from "../OnboardingOverlay";
  * Step 3 — pick a folder on disk and turn it into a Cadencr project.
  *
  * Mirrors the "New Project" flow in `CommandPalette.tsx` (desktop folder
- * dialog → `useCreateProject`). We don't extract a shared helper yet because
- * the surrounding mutation/UI plumbing differs (loading state, toast, inline
- * confirmation chip); if a third caller appears we should hoist the few lines
- * of folder→{name,path} logic.
+ * dialog → `useCreateProject`), keeping its own mutation for the inline
+ * loading state and confirmation chip; the folder → name rule is shared.
  */
 export function ChooseWorkspaceStep({
   isPersisting,
@@ -26,6 +26,7 @@ export function ChooseWorkspaceStep({
   onBack,
   onSkipStep,
 }: OnboardingStepProps) {
+  const { t } = useUiTranslation();
   const queryClient = useQueryClient();
   const [createdProject, setCreatedProject] = useState<Project | null>(null);
   const { onboardingProject, maybeOnboard, close: closeOnboarding } = useNewProjectOnboarding();
@@ -40,8 +41,12 @@ export function ChooseWorkspaceStep({
         maybeOnboard({ id: project.id, name: project.name });
       },
       onError: (err: unknown) => {
-        const message = apiErrorMessage(err, "Unknown error");
-        toast.error(`Could not create project: ${message}`);
+        const message = apiErrorMessage(err, t("common.unknownError", "Unknown error"));
+        toast.error(
+          t("onboarding.workspace.createError", "Could not create project: {{message}}", {
+            message,
+          }),
+        );
       },
     },
   });
@@ -49,8 +54,7 @@ export function ChooseWorkspaceStep({
   const pickFolder = useCallback(async () => {
     const folder = await desktopBridge.pickDirectory();
     if (typeof folder !== "string") return;
-    const name = folder.split("/").filter(Boolean).pop() ?? folder;
-    createProjectMutation.mutate({ data: { name, path: folder } });
+    createProjectMutation.mutate({ data: { name: projectNameFromPath(folder), path: folder } });
   }, [createProjectMutation]);
 
   const isCreating = createProjectMutation.isPending;
@@ -65,10 +69,14 @@ export function ChooseWorkspaceStep({
       className="flex flex-col gap-6"
     >
       <header className="space-y-2">
-        <h2 className="text-2xl font-semibold tracking-tight">Choose a project folder</h2>
+        <h2 className="text-2xl font-semibold tracking-tight">
+          {t("onboarding.workspace.title", "Choose a project folder")}
+        </h2>
         <p className="text-sm text-muted-foreground">
-          Cadencr works on a folder on your machine. Pick the repository you want to use for your
-          first session — you can add more later.
+          {t(
+            "onboarding.workspace.description",
+            "Cadencr works on a folder on your machine. Pick the repository you want to use for your first session — you can add more later.",
+          )}
         </p>
       </header>
 
@@ -79,12 +87,11 @@ export function ChooseWorkspaceStep({
       />
 
       <OnboardingFooter
-        primaryLabel="Continue"
-        onPrimary={onAdvance}
+        primaryLabel={t("common.continue", "Continue")}
         primaryDisabled={primaryDisabled}
         onBack={onBack}
         onSkipStep={onSkipStep}
-        skipStepLabel="Do this later"
+        skipStepLabel={t("onboarding.workspace.later", "Do this later")}
       />
 
       {onboardingProject ? (
@@ -110,6 +117,7 @@ function FolderPickerCard({
   isCreating: boolean;
   onPickFolder: () => void;
 }) {
+  const { t } = useUiTranslation();
   return (
     <div className="rounded-md border border-border bg-muted/30 p-4 flex items-center gap-3">
       <FolderOpen className="size-5 text-muted-foreground" />
@@ -125,7 +133,9 @@ function FolderPickerCard({
             </code>
           </div>
         ) : (
-          <span className="text-muted-foreground">No folder selected yet.</span>
+          <span className="text-muted-foreground">
+            {t("onboarding.workspace.noFolder", "No folder selected yet.")}
+          </span>
         )}
       </div>
       <Button
@@ -138,12 +148,12 @@ function FolderPickerCard({
         {isCreating ? (
           <>
             <Loader2 className="size-3 animate-spin" />
-            Creating…
+            {t("onboarding.workspace.creating", "Creating…")}
           </>
         ) : createdProject ? (
-          "Choose another"
+          t("onboarding.workspace.another", "Choose another")
         ) : (
-          "Choose folder…"
+          t("onboarding.workspace.chooseFolder", "Choose folder…")
         )}
       </Button>
     </div>

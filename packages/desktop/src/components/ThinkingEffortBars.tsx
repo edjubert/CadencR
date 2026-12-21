@@ -1,3 +1,4 @@
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { memo, type ReactNode } from "react";
 import { thinkingEffortLabel, type ThinkingEffortLevel } from "@/shared/thinking-effort";
 import { cn } from "@/lib/utils";
@@ -8,6 +9,8 @@ interface ThinkingEffortBarsProps {
   onChange?: (value?: ThinkingEffortLevel) => void;
   className?: string;
   compact?: boolean;
+  /** `neutral`: ink-colored bars for the composer's instrument row. */
+  tone?: "violet" | "neutral";
 }
 
 export const ThinkingEffortBars = memo(function ThinkingEffortBars({
@@ -16,7 +19,9 @@ export const ThinkingEffortBars = memo(function ThinkingEffortBars({
   onChange,
   className,
   compact = false,
+  tone = "violet",
 }: ThinkingEffortBarsProps): ReactNode {
+  const { t } = useUiTranslation();
   if (levels.length === 0) return null;
 
   const selectedIndex = value ? levels.indexOf(value) : -1;
@@ -25,7 +30,7 @@ export const ThinkingEffortBars = memo(function ThinkingEffortBars({
     <div
       className={cn(compact ? "flex items-center gap-0.5" : "flex items-center gap-1", className)}
       role="radiogroup"
-      aria-label="Thinking effort"
+      aria-label={t("conversation.composer.thinkingEffortBars.thinkingEffort", "Thinking effort")}
     >
       {levels.map((level, index) => {
         const label = thinkingEffortLabel(level);
@@ -36,9 +41,16 @@ export const ThinkingEffortBars = memo(function ThinkingEffortBars({
           <span
             className={cn(
               "block w-1.5 rounded-full transition-colors",
-              selected ? "bg-violet-300" : "bg-violet-200/20",
+              tone === "neutral"
+                ? selected
+                  ? "bg-foreground/75"
+                  : "bg-foreground/15"
+                : selected
+                  ? "bg-violet-300"
+                  : "bg-violet-200/20",
+              tone === "neutral" && "w-1",
             )}
-            style={{ height }}
+            style={{ height: tone === "neutral" ? height - 4 : height }}
           />
         );
 

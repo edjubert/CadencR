@@ -23,10 +23,14 @@ pub fn pty_foreground_active(handle: &Arc<PtyHandle>) -> bool {
 }
 
 pub fn foreground_command_counts_by_feature(manager: &PtyManager) -> HashMap<i64, i64> {
+    let handles: Vec<Arc<PtyHandle>> = manager
+        .terminals
+        .iter()
+        .map(|entry| Arc::clone(entry.value()))
+        .collect();
     let mut counts = HashMap::new();
-    for entry in manager.terminals.iter() {
-        let handle = entry.value();
-        if pty_foreground_active(handle) {
+    for handle in handles {
+        if pty_foreground_active(&handle) {
             *counts.entry(handle.feature_id).or_insert(0) += 1;
         }
     }
@@ -56,7 +60,7 @@ fn foreground_process_group(handle: &PtyHandle) -> Option<i32> {
         let master = handle.master.lock().unwrap_or_else(|e| e.into_inner());
         let fd = master.as_raw_fd()?;
         let pgrp = unsafe { libc::tcgetpgrp(fd) };
-        return (pgrp > 0).then_some(pgrp);
+        (pgrp > 0).then_some(pgrp)
     }
     #[cfg(not(unix))]
     {

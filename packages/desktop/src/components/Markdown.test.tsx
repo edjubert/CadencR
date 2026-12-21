@@ -1,8 +1,21 @@
+import { createMockApiFeature } from "@/test-fixtures";
 import { StrictMode } from "react";
-import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@/test-utils";
+import { beforeEach, describe, it, expect, vi } from "vitest";
+import { render, screen, fireEvent, createTestQueryClient } from "@/test-utils";
+import { getGetFeatureQueryKey, getGetProjectSettingsQueryKey } from "@/api/generated";
+import { fragmentToMarkdown } from "@/lib/selection-to-markdown";
 import { LinkRoutingContext, type LinkRouting } from "./links/LinkRoutingContext";
 import { Markdown } from "./Markdown";
+import { MarkdownImageProvider } from "./markdown-image";
+import { useOpenDiffInEditor } from "./diff/OpenDiffInEditorContext";
+import { LARGE_CODE_LINE_THRESHOLD } from "./markdown/LargeCodeBlock";
+import { rejectApiRequests } from "@/test/reject-api-requests";
+
+beforeEach(rejectApiRequests);
+
+vi.mock("./diff/OpenDiffInEditorContext", () => ({
+  useOpenDiffInEditor: vi.fn(),
+}));
 
 const words = (count: number): string =>
   Array.from({ length: count }, (_, i) => `word${i}`).join(" ");
@@ -39,6 +52,12 @@ describe("Markdown", () => {
   });
 
   it("opens a serialized conversation reference when its full label is clicked", async () => {
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(
+      getGetFeatureQueryKey(42),
+      createMockApiFeature({ id: 42, project_id: 3 }),
+    );
+    queryClient.setQueryData(getGetProjectSettingsQueryKey(3), []);
     const activateConversation = vi.fn(async () => undefined);
     const routing: LinkRouting = {
       activate: vi.fn(),
@@ -49,12 +68,35 @@ describe("Markdown", () => {
       <LinkRoutingContext.Provider value={routing}>
         <Markdown content="Read [@@Cadencr / Prompt references](cadencr-conversation:feature/42)" />
       </LinkRoutingContext.Provider>,
+      { queryClient },
     );
 
     const link = screen.getByRole("link", { name: "@@Cadencr / Prompt references" });
     expect(link).toHaveAttribute("href", "cadencr-conversation:feature/42");
     await user.click(link);
     expect(activateConversation).toHaveBeenCalledWith(42);
+  });
+
+  it("leads a conversation reference with its project's badge, outside the copied label", () => {
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(
+      getGetFeatureQueryKey(42),
+      createMockApiFeature({ id: 42, project_id: 3 }),
+    );
+    queryClient.setQueryData(getGetProjectSettingsQueryKey(3), [{ key: "color", value: "e11d48" }]);
+    render(<Markdown content="Read [@@Cadencr / Work](cadencr-conversation:feature/42)" />, {
+      queryClient,
+    });
+
+    const link = screen.getByRole("link", { name: "@@Cadencr / Work" });
+    const badge = link.previousElementSibling?.firstElementChild;
+    expect(badge).toHaveStyle({ backgroundColor: "#e11d48" });
+
+    const range = document.createRange();
+    range.selectNodeContents(link.parentElement!);
+    expect(fragmentToMarkdown(range.cloneContents())).toBe(
+      "Read [@@Cadencr / Work](cadencr-conversation:feature/42)",
+    );
   });
 
   it("keeps serialized conversation references literal inside code", () => {
@@ -110,6 +152,20 @@ describe("Markdown", () => {
     expect(screen.getByText("some output")).toBeInTheDocument();
   });
 
+  it("keeps ordinary fences highlighted and routes threshold-sized fences to the bounded viewer", () => {
+    const ordinary = render(<Markdown content={"```typescript\nconst x = 1;\n```"} />);
+    expect(ordinary.container.querySelector("code.hljs")).toBeInTheDocument();
+    ordinary.unmount();
+
+    const code = Array.from(
+      { length: LARGE_CODE_LINE_THRESHOLD },
+      (_, index) => `line ${index}`,
+    ).join("\n");
+    const large = render(<Markdown content={`\`\`\`typescript\n${code}\n\`\`\``} />);
+    expect(screen.getByText(/large code — virtualized for performance/i)).toBeInTheDocument();
+    expect(large.container.querySelector("code.hljs")).not.toBeInTheDocument();
+  });
+
   it("renders inline raw HTML", () => {
     render(<Markdown content={"Press <kbd>Ctrl</kbd> to continue"} />);
     const kbd = document.querySelector("kbd");
@@ -123,6 +179,42 @@ describe("Markdown", () => {
     expect(screen.getByText("More")).toBeInTheDocument();
     expect(screen.getByText("Hidden")).toBeInTheDocument();
   });
+
+  it.each(["Before", "<b>Before</b>"])(
+    "keeps incomplete images pending until their URL is complete after %s",
+    (prefix) => {
+      const Renderer = vi.fn(({ src }: { src?: string }) => <img src={src} alt="Loaded diagram" />);
+      const renderImage = (suffix: string) => (
+        <MarkdownImageProvider value={Renderer}>
+          <Markdown content={`${prefix} ![diagram](${suffix}`} isStreaming />
+        </MarkdownImageProvider>
+      );
+      const { container, rerender } = render(renderImage("https://exampl"));
+      expect(screen.getByLabelText("Loading image")).toBeInTheDocument();
+      expect(container.querySelector("img")).toBeNull();
+      expect(Renderer).not.toHaveBeenCalled();
+
+      rerender(renderImage("https://example.com/diagram.png)"));
+      expect(screen.queryByLabelText("Loading image")).not.toBeInTheDocument();
+      expect(screen.getByAltText("Loaded diagram")).toHaveAttribute(
+        "src",
+        "https://example.com/diagram.png",
+      );
+    },
+  );
+
+  it.each(["Before", "<b>Before</b>"])("does not activate incomplete links after %s", (prefix) => {
+    render(<Markdown content={`${prefix} [pending](https://exampl`} isStreaming />);
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it.each(["streamdown:other", "STREAMDOWN:other", "javascript:alert(1)"])(
+    "does not allow %s through the image sentinel exception",
+    (src) => {
+      const { container } = render(<Markdown content={`<img src="${src}" alt="blocked">`} />);
+      expect(container.querySelector("img")).not.toHaveAttribute("src", src);
+    },
+  );
 
   it("strips dangerous HTML (script tags and event handlers)", () => {
     render(
@@ -140,9 +232,52 @@ describe("Markdown", () => {
     expect(screen.getByText("click me")).not.toHaveAttribute("href", "javascript:alert(1)");
   });
 
+  it("unwraps <picture> so only the <img> loads, and drops the link's external mark", () => {
+    const { container } = render(
+      <Markdown
+        content={
+          '<h2><a href="https://example.com/retrigger"><picture>' +
+          '<source media="(prefers-color-scheme: dark)" srcset="https://example.com/dark.svg">' +
+          '<img alt="Retrigger" src="https://example.com/light.svg" align="right">' +
+          "</picture></a>Confidence Score: 5/5</h2>"
+        }
+      />,
+    );
+    const link = screen.getByRole("link", { name: "Retrigger" });
+    expect(container.querySelector("picture, source")).toBeNull();
+    expect(link.querySelector("img")).toHaveAttribute("src", "https://example.com/light.svg");
+    expect(link.querySelector("svg")).toBeNull();
+    expect(link).toHaveAttribute("data-image-link", "true");
+  });
+
+  it("keeps the external mark on a plain web link", () => {
+    render(<Markdown content="[docs](https://example.com/docs)" />);
+    const link = screen.getByRole("link", { name: "docs" });
+    expect(link.querySelector("svg")).not.toBeNull();
+    expect(link).not.toHaveAttribute("data-image-link");
+  });
+
+  it("keeps the external mark on an icon-and-text link", () => {
+    render(
+      <Markdown content='<a href="https://example.com/fix"><img alt="" src="https://example.com/i.svg"> Fix in Cursor</a>' />,
+    );
+    const link = screen.getByRole("link", { name: /Fix in Cursor/ });
+    expect(link.querySelector("svg")).not.toBeNull();
+    expect(link).not.toHaveAttribute("data-image-link");
+  });
+
   it("applies custom className", () => {
     const { container } = render(<Markdown content="text" className="custom-class" />);
     expect(container.firstChild).toHaveClass("custom-class");
+  });
+
+  it("wraps overly long unbroken tokens by default and allows callers to override wrapping", () => {
+    const { container, rerender } = render(<Markdown content="text" />);
+    expect(container.firstChild).toHaveClass("wrap-break-word");
+
+    rerender(<Markdown content="text" className="wrap-normal" />);
+    expect(container.firstChild).toHaveClass("wrap-normal");
+    expect(container.firstChild).not.toHaveClass("wrap-break-word");
   });
 
   it("preprocesses PLAN_START/PLAN_END markers", () => {
@@ -183,13 +318,8 @@ describe("Markdown", () => {
       expect(container.querySelectorAll("[data-sd-animate]")).toHaveLength(0);
     });
 
-    // Streamdown's stock `stagger` (40ms) delays word N of a re-parse by
-    // `N * 40ms` with `animation-fill-mode: both` — the word is invisible until
-    // then. Measured against the unconfigured component: a 40-word block hides
-    // its tail for 1560ms, an 80-word block for 3160ms, and it keeps scaling
-    // with the message. That is the "text disappears then reappears" and
-    // "animation is too slow" report. See `STREAM_ANIMATION` for why the
-    // bookkeeping that is supposed to exempt already-shown words does not.
+    // Even with upstream's StrictMode fix, queued animation delays would hide
+    // the tail of a large burst. Every newly received word must be visible now.
     it("never holds a word behind an animation delay", () => {
       const { container } = render(<Markdown content={words(60)} isStreaming />);
       const spans = animatedSpans(container);
@@ -211,10 +341,57 @@ describe("Markdown", () => {
       expect(grown.filter((span) => span.style.getPropertyValue("--sd-delay") !== "")).toEqual([]);
     });
 
-    // The app mounts in `StrictMode`, whose double-invoke consumes the
-    // render-phase bookkeeping Streamdown uses to tell new words from old, so
-    // every word reads as new on every re-parse. With no stagger that is
-    // invisible; with one it is the worst case above.
+    // The reveal animates the text color, not opacity: an opacity animation
+    // gives each word in flight its own compositor layer.
+    it("fades words in through the reveal keyframes, not Streamdown's opacity fade", () => {
+      const { container } = render(<Markdown content="alpha beta" isStreaming />);
+      const spans = animatedSpans(container);
+      expect(spans.length).toBeGreaterThan(0);
+      for (const span of spans) {
+        expect(span.style.getPropertyValue("--sd-animation")).toBe("sd-cadencr-reveal");
+      }
+      expect(container.firstElementChild).toHaveClass("stream-reveal");
+    });
+
+    it("shows the first chunk of a reply at once and fades the next ones", () => {
+      const { container, rerender } = render(
+        <Markdown content="LEDGERMARK opens" isStreaming instantFirstChunk />,
+      );
+      const root = container.firstElementChild;
+      expect(root).toHaveAttribute("data-reveal-instant");
+      const firstWord = animatedSpans(container)[0];
+
+      rerender(<Markdown content="LEDGERMARK opens the reply" isStreaming instantFirstChunk />);
+      expect(root).not.toHaveAttribute("data-reveal-instant");
+      // The first words keep their span, so dropping the attribute never
+      // replays their reveal.
+      expect(animatedSpans(container)[0]).toBe(firstWord);
+    });
+
+    it("waits for the first non-empty content before showing it at once", () => {
+      const { container, rerender } = render(<Markdown content="" isStreaming instantFirstChunk />);
+      const root = container.firstElementChild;
+      expect(root).not.toHaveAttribute("data-reveal-instant");
+      rerender(<Markdown content="first" isStreaming instantFirstChunk />);
+      expect(root).toHaveAttribute("data-reveal-instant");
+    });
+
+    it("fades every chunk of a block that does not open the reply", () => {
+      const { container } = render(<Markdown content="later block" isStreaming />);
+      expect(container.firstElementChild).not.toHaveAttribute("data-reveal-instant");
+    });
+
+    it("drops the reveal hooks once the block settles", () => {
+      const { container, rerender } = render(
+        <Markdown content="done" isStreaming instantFirstChunk />,
+      );
+      rerender(<Markdown content="done" instantFirstChunk />);
+      const root = container.firstElementChild;
+      expect(root).not.toHaveAttribute("data-reveal-instant");
+      expect(root).not.toHaveClass("stream-reveal");
+    });
+
+    // StrictMode must retain the same immediate reveal behavior.
     it("stays delay-free under StrictMode's double render", () => {
       const { container } = render(
         <StrictMode>
@@ -224,6 +401,53 @@ describe("Markdown", () => {
       const spans = animatedSpans(container);
       expect(spans.length).toBeGreaterThan(20);
       expect(spans.filter((span) => span.style.getPropertyValue("--sd-delay") !== "")).toEqual([]);
+    });
+  });
+
+  describe("file references", () => {
+    it("renders a file:line reference as a clickable link", () => {
+      render(<Markdown content="see src/main.rs:42 for details" />);
+      expect(screen.getByText("src/main.rs:42")).toBeInTheDocument();
+    });
+
+    it("opens the file at the referenced line on click", () => {
+      const openInEditor = vi.fn();
+      vi.mocked(useOpenDiffInEditor).mockReturnValue(openInEditor);
+      render(<Markdown content="see src/main.rs:42 for details" />);
+      fireEvent.click(screen.getByText("src/main.rs:42"));
+      expect(openInEditor).toHaveBeenCalledWith("src/main.rs", 42, undefined);
+    });
+
+    // A `<` anywhere in the message routes it through rehype-sanitize, whose
+    // protocol allowlist reads `foo.ts:` or `file:` as an unknown scheme.
+    it.each([
+      ["a bare file:line link", "[main.rs](main.rs:42)", "main.rs", 42],
+      ["a file:// link", "[main.rs](file:///repo/src/main.rs)", "/repo/src/main.rs", undefined],
+      ["a Windows drive link", "[main.rs](C:/repo/main.rs:7)", "C:/repo/main.rs", 7],
+    ])("keeps %s clickable in a message that contains raw HTML", (_, link, path, line) => {
+      const openInEditor = vi.fn();
+      vi.mocked(useOpenDiffInEditor).mockReturnValue(openInEditor);
+      render(<Markdown content={`Returns Vec<T>, see ${link}`} />);
+      fireEvent.click(screen.getByText("main.rs"));
+      expect(openInEditor).toHaveBeenCalledWith(path, line, undefined);
+    });
+
+    it("drops a hand-written envelope that doesn't carry a file link", () => {
+      vi.mocked(useOpenDiffInEditor).mockReturnValue(vi.fn());
+      render(<Markdown content={'<a href="cadencr-agent-file:javascript%3Aalert(1)">x</a>'} />);
+      expect(screen.getByText("x").closest("a")).not.toHaveAttribute("href");
+    });
+
+    it("still strips an unknown scheme that merely contains a slash", () => {
+      vi.mocked(useOpenDiffInEditor).mockReturnValue(vi.fn());
+      render(<Markdown content={"Vec<T> [x](vbscript:run/x.rs)"} />);
+      expect(screen.getByText("x").closest("a")).not.toHaveAttribute("href", "vbscript:run/x.rs");
+    });
+
+    it("does nothing when rendered outside an editor context", () => {
+      vi.mocked(useOpenDiffInEditor).mockReturnValue(undefined);
+      render(<Markdown content="see src/main.rs:42 for details" />);
+      expect(() => fireEvent.click(screen.getByText("src/main.rs:42"))).not.toThrow();
     });
   });
 });

@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
-import { render, screen } from "@/test-utils";
+import { screen, waitFor } from "@/test-utils";
+import { renderWithQueries, seedQuery } from "@/test-fixtures/render-with-queries";
 import { RootOverlays, type ConfirmFeatureAction } from "@/components/RootOverlays";
-import type { Feature, FeatureWorktreeInfo } from "@/api/generated";
+import { FEATURE_WORKTREES_STALE_MS } from "@/lib/sidebar-queries";
+import {
+  getGetProjectSettingsQueryKey,
+  type Feature,
+  type FeatureWorktreeInfo,
+  type Setting,
+} from "@/api/generated";
 
 const features: Feature[] = [
   {
@@ -25,20 +32,36 @@ const features: Feature[] = [
   },
 ];
 
-const { mockListFeatureWorktrees } = vi.hoisted(() => ({
+const render = renderWithQueries((client) => {
+  seedQuery<Setting[]>(client, getGetProjectSettingsQueryKey(features[0].project_id), [
+    { key: "destroy_worktree", value: "docker compose down" },
+  ]);
+});
+
+const { mockListFeatureWorktrees, routeIds } = vi.hoisted(() => ({
   mockListFeatureWorktrees: vi.fn(),
+  routeIds: { projectId: 1, featureId: 2 },
 }));
 
-vi.mock("@/api/generated", () => ({
+// The overlays read the open conversation from the route themselves.
+vi.mock("@/hooks/useRouteFeatureIds", () => ({
+  useRouteFeatureIds: () => routeIds,
+  useRouteProjectId: () => routeIds.projectId,
+}));
+
+vi.mock("@/api/generated", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/api/generated")>()),
+  useGetFeatureArchivePreview: vi.fn(() => ({
+    data: { parent_ids: [], descendant_ids: [], has_relations: false },
+    isLoading: false,
+    error: null,
+  })),
   useListFeatureWorktrees: mockListFeatureWorktrees,
-  useDeleteWorktree: vi.fn(() => ({ mutateAsync: vi.fn() })),
-  useDeleteFeatureBranch: vi.fn(() => ({ mutateAsync: vi.fn() })),
   useCheckBranchDelete: vi.fn(() => ({
     data: { branch: "feature/one", target_branch: "main", merged: true },
     isLoading: false,
   })),
   useGetGitStatus: vi.fn(() => ({ data: undefined, isLoading: false })),
-  useKillTerminalSessions: vi.fn(() => ({ mutateAsync: vi.fn() })),
   useListFeatureActivity: vi.fn(() => ({ data: [] })),
 }));
 
@@ -50,16 +73,35 @@ vi.mock("@/components/KeyboardShortcutsModal", () => ({
   KeyboardShortcutsModal: () => null,
 }));
 
+vi.mock("@/components/editor/PluginEditorPresenceKeeper", () => ({
+  PluginEditorPresenceKeeper: () => null,
+}));
+vi.mock("@/components/plugin-tabs/PluginTabPresenceKeeper", () => ({
+  PluginTabPresenceKeeper: () => null,
+}));
+
 vi.mock("@/components/UnifiedAgentsShortcut", () => ({
   UnifiedAgentsShortcut: () => null,
 }));
 
-vi.mock("@/components/PostUpdateChangelogDialog", () => ({
-  PostUpdateChangelogDialog: () => null,
+vi.mock("@/components/LaunchDialogs", () => ({
+  LaunchDialogs: () => null,
 }));
 
 vi.mock("@/components/theme/ThemeDrawer", () => ({
   ThemeDrawer: () => null,
+}));
+
+vi.mock("@/components/season/SeasonEffects", () => ({
+  SeasonEffects: () => null,
+}));
+
+vi.mock("@/components/ArchiveCleanupNotices", () => ({
+  ArchiveCleanupNotices: () => null,
+}));
+
+vi.mock("@/components/ArchiveCleanupDialog", () => ({
+  ArchiveCleanupDialog: () => null,
 }));
 
 vi.mock("sonner", () => ({
@@ -69,23 +111,21 @@ vi.mock("sonner", () => ({
   },
 }));
 
-function renderRootOverlays(confirmAction: ConfirmFeatureAction, onArchiveFeature = vi.fn()) {
+function renderRootOverlays(
+  confirmAction: ConfirmFeatureAction,
+  onArchiveFeature = vi.fn().mockResolvedValue({ archived_ids: [1] }),
+  activeProjectId = 1,
+) {
+  routeIds.projectId = activeProjectId;
   render(
     <RootOverlays
       commandPaletteOpen={false}
       setCommandPaletteOpen={vi.fn()}
-      activeProjectId={1}
-      activeFeatureId={2}
       confirmAction={confirmAction}
       setConfirmAction={vi.fn()}
       onArchiveFeature={onArchiveFeature}
       onDeleteFeature={vi.fn()}
-      appClose={{
-        showConfirm: false,
-        setShowConfirm: vi.fn(),
-        confirmAndClose: vi.fn(),
-        runningAgents: [],
-      }}
+      appClose={{ request: null, agents: [], cancel: vi.fn(), close: vi.fn() }}
     />,
   );
   return onArchiveFeature;
@@ -93,6 +133,7 @@ function renderRootOverlays(confirmAction: ConfirmFeatureAction, onArchiveFeatur
 
 describe("RootOverlays", () => {
   beforeEach(() => {
+    mockListFeatureWorktrees.mockClear();
     mockListFeatureWorktrees.mockReturnValue({ data: [] });
   });
 
@@ -102,7 +143,10 @@ describe("RootOverlays", () => {
 
     await user.click(screen.getByRole("button", { name: /archive/i }));
 
-    expect(onArchiveFeature).toHaveBeenCalledWith(1);
+    expect(onArchiveFeature).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ include_parent: false, include_descendants: false }),
+    );
   });
 
   it("hides worktree removal when archiving a feature attached to the main worktree", () => {
@@ -134,5 +178,37 @@ describe("RootOverlays", () => {
 
     expect(screen.queryByText("Remove worktree")).not.toBeInTheDocument();
     expect(screen.queryByText("Remove branch")).not.toBeInTheDocument();
+  });
+
+  it("sends the cleanup with the confirmed feature after the active route changes", async () => {
+    const user = userEvent.setup();
+    mockListFeatureWorktrees.mockReturnValue({
+      data: [
+        {
+          feature_id: 1,
+          live: true,
+          worktree_path: "/repo/feature",
+          worktree_branch: "feature/one",
+          is_default_branch: false,
+          is_main_worktree: false,
+          directory_exists: true,
+          branch_exists: true,
+        } satisfies FeatureWorktreeInfo,
+      ],
+    });
+    const onArchive = vi.fn().mockResolvedValue({ archived_ids: [1], cleanup: {} });
+    renderRootOverlays({ action: "archive", feature: features[0] }, onArchive, 2);
+    expect(mockListFeatureWorktrees).toHaveBeenLastCalledWith(
+      { project_id: 1 },
+      { query: { enabled: true, staleTime: FEATURE_WORKTREES_STALE_MS } },
+    );
+    expect(
+      screen.getByText(/run the project's destroy commands inside the worktree first/i),
+    ).toBeInTheDocument();
+    await user.click(screen.getByText("Remove worktree"));
+    await user.click(screen.getByRole("button", { name: /archive/i }));
+    await waitFor(() =>
+      expect(onArchive).toHaveBeenCalledWith(1, expect.objectContaining({ remove_worktree: true })),
+    );
   });
 });

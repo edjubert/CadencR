@@ -1,11 +1,17 @@
-import { useEffect, useRef, type ReactElement, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type ReactElement, type RefObject } from "react";
 import { EditorFuzzyShortcut } from "@/components/editor/EditorFuzzyShortcut";
-import { OpenDiffInEditorProvider } from "@/components/diff/OpenDiffInEditorContext";
+import {
+  OpenDiffInEditorProvider,
+  type OpenDiffInEditor,
+} from "@/components/diff/OpenDiffInEditorContext";
 import { LinkRoutingProvider } from "@/components/links/LinkRoutingProvider";
 import { FeatureContentSearchShortcut } from "@/components/FeatureContentSearchShortcut";
+import { FeatureGitStatusSync } from "@/components/FeatureGitStatusSync";
 import { FeatureTopBar } from "@/components/FeatureTopBar";
 import { FeatureLayoutProvider } from "@/components/feature-layout/FeatureLayoutContext";
 import { FeatureLayoutShell } from "@/components/feature-layout/FeatureLayoutShell";
+import { PluginTabAddMenu } from "@/components/plugin-tabs/PluginTabAddMenu";
+import { pluginTabsAvailable } from "@/lib/plugin-tabs/availability";
 import type { TabKind } from "@/stores/feature-layout-schema";
 import {
   getFocusedTab,
@@ -21,6 +27,7 @@ import {
   useWsSessionEffects,
   useWsSessionShortcuts,
 } from "@/components/WebSocketSessionFeatureBlockHooks";
+import { useCliPendingFileOpen } from "@/components/useCliPendingFileOpen";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import {
   focusTabTrigger,
@@ -99,10 +106,11 @@ function useRequestedTabFocus({
 interface SessionFeatureViewProps {
   props: WebSocketSessionFeatureBlockProps & { layoutFeatureId: number };
   data: ReturnType<typeof useSessionFeatureData>;
+  gitMetadataEnabled: boolean;
   refs: ReturnType<typeof useSessionRefs>;
   tabs: ReturnType<typeof useFeatureBlockTabs>;
   sectionRef: RefObject<HTMLElement | null>;
-  openDiffFileInEditor: ReturnType<typeof useOpenDiffFileInEditor>;
+  openDiffFileInEditor: OpenDiffInEditor;
   promptDropTargetId: string;
   agentDropZone: ReturnType<typeof useSessionPromptDropZone>["agentDropZone"];
   splitsEnabled: boolean;
@@ -111,6 +119,7 @@ interface SessionFeatureViewProps {
 function SessionFeatureView({
   props,
   data,
+  gitMetadataEnabled,
   refs,
   tabs,
   sectionRef,
@@ -127,6 +136,16 @@ function SessionFeatureView({
     hotkeysEnabled = true,
     onActivate,
   } = props;
+  const { terminal, editor } = refs;
+  // Stable, so the memo'd tab strip and phone tab bar skip stream re-renders.
+  const activateTerminal = useCallback(
+    () => requestAnimationFrame(() => terminal.current?.activate()),
+    [terminal],
+  );
+  const activateEditor = useCallback(
+    () => requestAnimationFrame(() => editor.current?.focusActiveEditor()),
+    [editor],
+  );
   return (
     <LinkRoutingProvider scopeId={featureId}>
       <OpenDiffInEditorProvider onOpenFileInEditor={openDiffFileInEditor}>
@@ -143,6 +162,7 @@ function SessionFeatureView({
           onDrop={agentDropZone.onDrop}
           className="group/agent-section flex h-full min-h-0 flex-col outline-none"
         >
+          <FeatureGitStatusSync featureId={featureId} enabled={gitMetadataEnabled} />
           {!embedded && (
             <FeatureContentSearchShortcut
               featureId={featureId}
@@ -176,12 +196,16 @@ function SessionFeatureView({
             splitsEnabled={splitsEnabled}
             hotkeysEnabled={hotkeysEnabled}
             mountInactiveTabs={false}
-            onTerminalActivate={() =>
-              requestAnimationFrame(() => refs.terminal.current?.activate())
+            // Splits are off only in the phone layout and in embedded cards:
+            // the phone's conversation tabs sit in a bottom bar.
+            tabPlacement={!embedded && !splitsEnabled ? "bottom" : "top"}
+            rootStripActions={
+              splitsEnabled && pluginTabsAvailable() ? (
+                <PluginTabAddMenu featureId={layoutFeatureId} projectId={projectId} />
+              ) : undefined
             }
-            onEditorActivate={() =>
-              requestAnimationFrame(() => refs.editor.current?.focusActiveEditor())
-            }
+            onTerminalActivate={activateTerminal}
+            onEditorActivate={activateEditor}
           />
         </section>
       </OpenDiffInEditorProvider>
@@ -206,31 +230,29 @@ export function WebSocketSessionFeatureBlock(
 function WebSocketSessionFeatureBody(
   props: WebSocketSessionFeatureBlockProps & { layoutFeatureId: number },
 ): ReactElement {
-  const {
-    sessionId,
-    cwd,
-    featureId,
-    projectId,
-    layoutFeatureId,
-    embedded = false,
-    hotkeysEnabled = true,
-    requestedFocusTab,
-  } = props;
+  const { sessionId, cwd, featureId, projectId, layoutFeatureId } = props;
+  const { embedded = false, hotkeysEnabled = true, requestedFocusTab } = props;
   const isMobile = useIsMobile();
   const splitsEnabled = !embedded && !isMobile;
-  const layoutState = useFeatureLayoutStore(selectFeatureLayout(layoutFeatureId));
+  // Primitive slices only: the whole layout state changes on every pane focus
+  // and resize, and this block renders the entire workspace.
+  const layoutOf = selectFeatureLayout(layoutFeatureId);
+  const focusedTabId = useFeatureLayoutStore((s) => getFocusedTab(layoutOf(s)) ?? "agent");
+  const gitVisible = useFeatureLayoutStore((s) => isTabVisible(layoutOf(s), "git"));
+  const agentVisible = useFeatureLayoutStore((s) => isTabVisible(layoutOf(s), "agent"));
   const requestedFocusPending = useRequestedFeatureFocus(layoutFeatureId, requestedFocusTab);
-  const focusedTabId = getFocusedTab(layoutState) ?? "agent";
   const readiness = useNonAgentTabReadiness({
     embedded,
+    featureId,
     focusedTabId,
     requestedFocusTab,
+    requestedFocusPending,
     sessionId,
   });
 
-  const gitVisible = isTabVisible(layoutState, "git");
+  const gitMetadataEnabled = readiness.workEnabled && (!embedded || gitVisible);
   const data = useSessionFeatureData(sessionId, cwd, featureId, projectId, {
-    gitMetadataEnabled: readiness.workEnabled && (!embedded || gitVisible),
+    gitMetadataEnabled,
     projectLookupEnabled: readiness.workEnabled,
   });
   const controls = useSessionControls(sessionId, featureId, projectId, data.effectiveCwd, {
@@ -239,12 +261,14 @@ function WebSocketSessionFeatureBody(
   });
   const refs = useSessionRefs();
   const sectionRef = useRef<HTMLElement>(null);
-  const openDiffFileInEditor = useOpenDiffFileInEditor({
-    featureId,
-    layoutFeatureId,
-    rootPath: data.effectiveCwd || data.projectPath || cwd,
-    refs,
-  });
+  const { openInPlace: openDiffFileInEditor, openBesideAgent: openAgentFileInEditor } =
+    useOpenDiffFileInEditor({
+      featureId,
+      layoutFeatureId,
+      rootPath: data.effectiveCwd || data.projectPath || cwd,
+      refs,
+    });
+  useCliPendingFileOpen(featureId, !embedded, openDiffFileInEditor);
 
   const { sendFromGitTab } = useSessionFeatureActions({ layoutFeatureId, controls, refs });
 
@@ -281,16 +305,21 @@ function WebSocketSessionFeatureBody(
     data,
     controls,
     refs,
-    layoutState,
+    agentVisible,
     tabReady: readiness.tabReady,
+    pluginTabsReady: readiness.workEnabled,
     hotkeysEnabled,
     sendFromGitTab,
+    openAgentFileInEditor,
+    pluginTabsEnabled: !embedded,
+    openingPreview: !embedded,
   });
 
   return (
     <SessionFeatureView
       props={props}
       data={data}
+      gitMetadataEnabled={gitMetadataEnabled}
       refs={refs}
       tabs={tabs}
       sectionRef={sectionRef}
@@ -337,10 +366,10 @@ function SessionFeatureTopBar({
       projectId={projectId}
       mode="session"
       className={embedded ? "" : "shrink-0"}
-      wsWorktreeStatus={embedded ? data.worktreeStatus : data.session?.worktreeStatus}
-      wsWorktreeBranch={embedded ? data.worktreeBranch : data.session?.worktreeBranch}
-      wsWorktreeSetupOutput={data.session?.worktreeSetupOutput}
-      wsWorktreeError={data.session?.worktreeError}
+      wsWorktreeStatus={embedded ? data.worktreeStatus : data.session.worktreeStatus}
+      wsWorktreeBranch={embedded ? data.worktreeBranch : data.session.worktreeBranch}
+      wsWorktreeSetupOutput={data.session.worktreeSetupOutput}
+      wsWorktreeError={data.session.worktreeError}
       onRetryWorktreeSetup={data.handleRetryWorktreeSetup}
       showCustomActions={!embedded}
       showSidebarChrome={!embedded}

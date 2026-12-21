@@ -1,24 +1,34 @@
+// @vitest-environment jsdom
+// happy-dom does not compute the terminal stripe's logical border shorthand.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { buildUserMessageContent } from "@/types/agent-types";
 import { UserMessageBlock } from "./UserMessageBlock";
 
-const { navigate, useGetFeature } = vi.hoisted(() => ({
-  navigate: vi.fn(),
-  useGetFeature: vi.fn(),
-}));
-
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
-vi.mock("@/api/generated", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/api/generated")>()),
-  useGetFeature,
-}));
-
 describe("UserMessageBlock", () => {
-  beforeEach(() => {
-    navigate.mockReset();
-    useGetFeature.mockReturnValue({ data: undefined, isError: false, isLoading: false });
+  it.each([
+    [undefined, true],
+    ["received_agent", true],
+    ["pending_agent", false],
+    ["delivery_unknown", false],
+    ["delivery_failed", false],
+  ] as const)("preserves the delivery tone for %s in Terminal", (deliveryState, striped) => {
+    const sheet = document.createElement("style");
+    sheet.textContent = readFileSync(join(process.cwd(), "src/theme-terminal.css"), "utf8");
+    document.head.append(sheet);
+    document.documentElement.dataset.chassis = "terminal";
+    try {
+      render(<UserMessageBlock content="hello" deliveryState={deliveryState} />);
+      const style = getComputedStyle(screen.getByTestId("user-message-bubble"));
+      expect(style.getPropertyValue("border-inline-start").includes("--message-stripe")).toBe(
+        striped,
+      );
+    } finally {
+      delete document.documentElement.dataset.chassis;
+      sheet.remove();
+    }
   });
 
   it("uses provider-neutral copy for pending receipt state", () => {
@@ -58,59 +68,18 @@ describe("UserMessageBlock", () => {
     );
   });
 
-  it("renders the resolved source feature title as a clickable conversation link", async () => {
-    const user = userEvent.setup();
-    useGetFeature.mockReturnValue({
-      data: { id: 45, project_id: 6, title: "Investigate flaky tests" },
-      isError: false,
-      isLoading: false,
-    });
-    render(
-      <UserMessageBlock
-        content="please investigate"
-        origin={{
-          originKind: "session_generated",
-          sourceSessionId: 123,
-          sourceFeatureId: 45,
-          sourceProjectId: 6,
-          sourceMessageId: 789,
-          note: "spawned helper",
-          createdAt: "2026-06-18T12:00:00Z",
-        }}
-      />,
-    );
+  it("sets the sender tab above the bubble", () => {
+    render(<UserMessageBlock content="relance les gates" senderTab={<span>From an agent</span>} />);
 
-    expect(screen.getByText("Sent by")).toBeInTheDocument();
-    const title = screen.getByRole("button", {
-      name: "Open conversation Investigate flaky tests",
-    });
-    expect(title).toHaveTextContent("“Investigate flaky tests”");
-    expect(screen.queryByText(/Feature 45/)).toBeNull();
-
-    await user.click(title);
-    expect(navigate).toHaveBeenCalledWith({
-      to: "/projects/$projectId/features/$featureId",
-      params: { projectId: "6", featureId: "45" },
-    });
+    const tab = screen.getByTestId("user-message-sender-tab");
+    expect(tab).toHaveTextContent("From an agent");
+    expect(tab.nextElementSibling).toBe(screen.getByTestId("user-message-bubble"));
   });
 
-  it("renders a non-clickable session fallback when the feature title is unavailable", () => {
-    render(
-      <UserMessageBlock
-        content="please investigate"
-        origin={{
-          originKind: "session_generated",
-          sourceSessionId: 123,
-          sourceFeatureId: 45,
-          sourceProjectId: 6,
-          sourceMessageId: 789,
-          createdAt: "2026-06-18T12:00:00Z",
-        }}
-      />,
-    );
+  it("renders no tab for a message the person typed", () => {
+    render(<UserMessageBlock content="hello" />);
 
-    expect(screen.getByText("Session 123")).toBeInTheDocument();
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByTestId("user-message-sender-tab")).toBeNull();
   });
 
   it("renders non-image attachment filenames instead of image previews", () => {
@@ -127,5 +96,14 @@ describe("UserMessageBlock", () => {
 
     expect(screen.getByText("requirements.pdf")).toBeInTheDocument();
     expect(screen.queryByRole("img")).toBeNull();
+  });
+
+  it("offers its bubble — not the full-width row — as a season-mode snow surface", () => {
+    render(<UserMessageBlock content="hello" />);
+
+    expect(screen.getByTestId("user-message-bubble")).toHaveAttribute(
+      "data-season-surface",
+      "user-bubble",
+    );
   });
 });

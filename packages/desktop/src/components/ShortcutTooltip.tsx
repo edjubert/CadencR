@@ -1,13 +1,16 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, useEffect, useRef, useState } from "react";
 
 import { KbdShortcut } from "@/components/KbdShortcut";
 import { focusFollowedKeyboardNavigation } from "@/lib/focus-navigation";
+import { useUiTranslation } from "@/lib/i18n/ui";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { cn } from "@/lib/utils";
 
 interface ShortcutTooltipProps {
   label: string;
+  /** Richer bubble body than `label`, which still names the tooltip for assistive tech. */
+  content?: ReactNode;
   keys?: string[];
   children: ReactNode;
   /** Align tooltip to the right edge instead of centering */
@@ -23,6 +26,8 @@ interface ShortcutTooltipProps {
    * `above`/`alignLeft`/`alignRight`.
    */
   toRight?: boolean;
+  /** Render the bubble to the left of the trigger (a rail on the right edge). */
+  toLeft?: boolean;
   /** Additional class name for the wrapper div */
   className?: string;
   /**
@@ -41,15 +46,18 @@ interface ShortcutTooltipProps {
  */
 export function ShortcutTooltip({
   label,
+  content,
   keys,
   children,
   alignRight,
   alignLeft,
   above,
   toRight,
+  toLeft,
   className,
   disabled,
 }: ShortcutTooltipProps) {
+  const { t } = useUiTranslation();
   const [visible, setVisible] = useState(false);
   const suppressUntilLeaveRef = useRef(false);
   const isMobile = useIsMobile();
@@ -60,12 +68,24 @@ export function ShortcutTooltip({
     suppressUntilLeaveRef.current = true;
   }, [disabled]);
 
-  function handleMouseEnter(): void {
+  function show(): void {
     if (disabled || isMobile || suppressUntilLeaveRef.current) return;
     setVisible(true);
   }
 
-  function handleMouseLeave(): void {
+  /**
+   * Decided per pointer, not per device: a finger never opens the bubble, even
+   * on a screen that also has a mouse or trackpad (an iPad with a trackpad, a
+   * touchscreen laptop). A tap fires a compatibility mouseenter and no
+   * mouseleave, so listening to mouse events would open the bubble and leave it
+   * stuck.
+   */
+  function handlePointerEnter(event: PointerEvent<HTMLDivElement>): void {
+    if (event.pointerType === "touch") return;
+    show();
+  }
+
+  function hide(): void {
     suppressUntilLeaveRef.current = false;
     setVisible(false);
   }
@@ -77,10 +97,10 @@ export function ShortcutTooltip({
    */
   function handleFocus(): void {
     if (!focusFollowedKeyboardNavigation()) return;
-    handleMouseEnter();
+    show();
   }
 
-  const side = toRight ? "right" : above ? "top" : "bottom";
+  const side = toRight ? "right" : toLeft ? "left" : above ? "top" : "bottom";
   const align = alignRight ? "end" : alignLeft ? "start" : "center";
 
   return (
@@ -89,16 +109,23 @@ export function ShortcutTooltip({
         <TooltipTrigger asChild>
           <div
             className={cn("relative inline-flex", className)}
-            onMouseEnter={handleMouseEnter}
-            onMouseLeave={handleMouseLeave}
+            onPointerEnter={handlePointerEnter}
+            onPointerLeave={hide}
             onFocus={handleFocus}
-            onBlur={handleMouseLeave}
+            onBlur={hide}
           >
             {children}
           </div>
         </TooltipTrigger>
-        <TooltipContent side={side} align={align} aria-label={`${label} tooltip`}>
-          <span>{label}</span>
+        <TooltipContent
+          side={side}
+          align={align}
+          aria-label={t("shell.shortcutTooltip.accessibleLabel", "{{label}} tooltip", { label })}
+          // `open` is controlled: Radix's Esc dismissal must close it here, or a
+          // keyboard-opened tooltip would swallow every Esc while focus stays put.
+          onEscapeKeyDown={hide}
+        >
+          {content ?? <span>{label}</span>}
           {keys?.length ? <KbdShortcut keys={keys} size="sm" /> : null}
         </TooltipContent>
       </Tooltip>

@@ -1,7 +1,9 @@
-import type { AgentBlockData } from "@/components/AgentBlock";
-import type { DisplayItem } from "@/components/agentStreamDisplay";
+import type { AgentBlockData } from "@/types/agent-block";
+import type { DisplayItem } from "@/types/agent-stream";
+import { displayItemBlocks } from "@/lib/agent-stream-display";
 import { DEFAULT_BASH_LINES } from "@/components/BashBlock";
 import { extractBashCommand, extractBashOutput, extractBashResultOutput } from "@/lib/tool-adapter";
+import { isVisualArtifactCarrier } from "@/lib/visual-artifact";
 
 /** Keep only the last `max` lines — tool output renders collapsed to its tail. */
 function lastLines(text: string, max: number): string {
@@ -43,8 +45,8 @@ export interface ConversationMatch {
  * display list before it reaches search (`useAgentStreamData`), so they can't
  * make up the difference on their own.
  *
- * Dividers and turn summaries carry no user-authored prose, so they're
- * excluded.
+ * Dividers, turn summaries and model switches carry no user-authored prose,
+ * so they're excluded.
  */
 export function blockSearchableText(
   block: AgentBlockData,
@@ -52,10 +54,15 @@ export function blockSearchableText(
 ): string {
   switch (block.type) {
     case "turn_summary":
+    case "model_switch":
     case "compact_divider":
     case "clear_divider":
+    case "turn_interrupted":
       return "";
     case "tool_call": {
+      // A visual call draws its visual in a sandboxed frame no search reaches,
+      // never its arguments: matching its HTML would count what isn't shown.
+      if (isVisualArtifactCarrier(block)) return "";
       const command = extractBashCommand(block.toolArgs);
       const inlineOutput = extractBashOutput(block.toolArgs);
       // Only the provider-normalized Bash tool resolves its text from the
@@ -78,11 +85,15 @@ export function blockSearchableText(
   }
 }
 
-function blocksOf(item: DisplayItem): AgentBlockData[] {
-  return item.kind === "flow" ? item.blocks : [item.block];
+function blocksOf(item: DisplayItem): readonly AgentBlockData[] {
+  return displayItemBlocks(item);
 }
 
-function countOccurrences(haystackLower: string, needleLower: string): number {
+export function normalizeConversationQuery(query: string): string {
+  return query.trim().toLowerCase();
+}
+
+export function countConversationOccurrences(haystackLower: string, needleLower: string): number {
   if (!needleLower) return 0;
   let count = 0;
   let from = 0;
@@ -100,21 +111,22 @@ function countOccurrences(haystackLower: string, needleLower: string): number {
  * Matching is case-insensitive and literal (no regex). An empty or
  * whitespace-only query yields no matches.
  *
- * Cost is O(total transcript length); callers only run it while the search bar
- * is open and debounce the query, so it never touches the streaming hot path.
+ * This full-scan helper is kept for one-shot callers and focused matching
+ * tests. The streaming search hook uses `ConversationSearchIndex` instead, so
+ * unchanged blocks do not get rescanned or rematerialized on every chunk.
  */
 export function computeConversationMatches(
   items: readonly DisplayItem[],
   query: string,
   toolResultMap?: ReadonlyMap<string, AgentBlockData>,
 ): ConversationMatch[] {
-  const needle = query.trim().toLowerCase();
+  const needle = normalizeConversationQuery(query);
   if (!needle) return [];
 
   const matches: ConversationMatch[] = [];
   for (let rowIndex = 0; rowIndex < items.length; rowIndex += 1) {
     for (const block of blocksOf(items[rowIndex])) {
-      const occurrences = countOccurrences(
+      const occurrences = countConversationOccurrences(
         blockSearchableText(block, toolResultMap).toLowerCase(),
         needle,
       );

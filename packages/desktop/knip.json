@@ -1,39 +1,22 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
-    "electron.vite.config.ts",
-    "electron/main/index.ts",
-    "electron/preload/index.ts",
     "src/App.tsx",
     "src/routes/**/*.tsx"
   ],
   "project": [
     "electron/**/*.{ts,tsx}",
-    "src/**/*.{ts,tsx}"
+    "src/**/*.{ts,tsx,css}"
   ],
   "ignoreBinaries": [
-    "oxlint",
+    "clang",
     "oxfmt",
-    "vitest",
-    "tsc",
-    "knip",
-    "orval",
-    "electron-vite",
-    "electron-builder",
-    "security",
-    "spctl",
-    "xcrun"
+    "spctl"
   ],
   "ignoreDependencies": [
     "autoprefixer",
     "postcss",
-    "oxlint",
-    "tailwindcss",
-    "@vitest/coverage-v8",
-    "orval",
-    "@fontsource-variable/inter",
-    "electron-builder",
-    "tw-animate-css"
+    "visual-lib"
   ],
   "tags": [
     "+@public"

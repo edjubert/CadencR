@@ -1,17 +1,30 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { DndContext, DragOverlay } from "@dnd-kit/core";
 
 import { useFeatureLayoutHotkeys } from "@/hooks/useFeatureLayoutHotkeys";
 import { useFeatureLayoutHydration } from "@/hooks/useFeatureLayoutHydration";
 import { useFeatureLayoutPersistence } from "@/hooks/useFeatureLayoutPersistence";
+import { useAgentBrowserActivityListener } from "@/lib/auto-layout/agent-browser-activity";
+import { useAutoLayoutTarget } from "@/lib/auto-layout/useAutoLayoutTarget";
 import {
   getFocusedTab,
+  isAgentAlone,
   selectFeatureLayout,
   useFeatureLayoutStore,
+  useLayoutFullscreenStore,
 } from "@/stores/feature-layout-store";
-import { flatLayoutState } from "@/stores/feature-layout-schema";
+import { ROOT_LEAF_ID, flatLayoutState } from "@/stores/feature-layout-schema";
+import {
+  getPluginTabs,
+  getTopEdgeLeafIds,
+  restrictLayoutToTabs,
+} from "@/stores/feature-layout-tree";
 
 import { DragChip } from "./DragChip";
+import { FullscreenToggle } from "./FullscreenToggle";
+import { LayoutShortcutBindings } from "./LayoutShortcutBindings";
+import type { TabPlacement } from "./PaneChrome";
+import { useStableTabIds } from "./feature-tabs";
 import { SplitTreeRenderer } from "./SplitTreeRenderer";
 import { TabContentRegistry } from "./TabContentRegistry";
 import type { DragSource, FeatureTabActivationHandlers, FeatureTabs } from "./types";
@@ -23,6 +36,13 @@ interface FeatureLayoutShellProps extends FeatureTabActivationHandlers {
   splitsEnabled?: boolean;
   hotkeysEnabled?: boolean;
   mountInactiveTabs?: boolean;
+  /**
+   * Extra controls for the root pane's trailing strip area, before the auto
+   * layout toggle (the custom-tab "+" menu).
+   */
+  rootStripActions?: ReactNode;
+  /** Where the root pane's tabs sit: the phone layout puts them in a bottom bar. */
+  tabPlacement?: TabPlacement;
 }
 
 /**
@@ -31,7 +51,16 @@ interface FeatureLayoutShellProps extends FeatureTabActivationHandlers {
  *   - Tab content registry (mounts every tab body once, portals it).
  *   - Layout hydration on mount (`useFeatureLayoutHydration`).
  *   - Keyboard shortcuts (preserves Mod+Shift+A/T/G/E).
+ *   - Auto layout registration (splits only) and the agent browser listener.
+ *   - Fullscreen mode (splits only): the flat view of the focused tab, as
+ *     with splits off, over a stored layout left untouched.
+ *   - The saved layouts' user-bound shortcuts.
  *   - The split-tree renderer.
+ *
+ * Renders from a *view* of the stored layout limited to the tabs `tabs`
+ * defines (`restrictLayoutToTabs`): a placed plugin tab whose plugin is
+ * unavailable is hidden but keeps its place in the store, so re-enabling the
+ * plugin brings it back where it was. Store mutations act on the raw layout.
  */
 export function FeatureLayoutShell({
   featureId,
@@ -41,6 +70,8 @@ export function FeatureLayoutShell({
   splitsEnabled = true,
   hotkeysEnabled = true,
   mountInactiveTabs = true,
+  rootStripActions,
+  tabPlacement,
 }: FeatureLayoutShellProps): ReactNode {
   useFeatureLayoutHydration(featureId, { enabled: splitsEnabled });
   useFeatureLayoutPersistence(featureId, { enabled: splitsEnabled });
@@ -49,6 +80,10 @@ export function FeatureLayoutShell({
     onEditorActivate,
     enabled: hotkeysEnabled,
   });
+  const shellRef = useRef<HTMLDivElement>(null);
+  const { fullscreen, viewSplits } = useFullscreenView(splitsEnabled);
+  useAutoLayoutTarget(featureId, shellRef, viewSplits);
+  useAgentBrowserActivityListener();
 
   const layoutState = useFeatureLayoutStore(selectFeatureLayout(featureId));
   // Wherever splits are off (mobile, embedded cards) we substitute a flat
@@ -58,10 +93,35 @@ export function FeatureLayoutShell({
   // re-arm its `setVisitedTabs` effect every render — which is what drove the
   // mobile "Maximum update depth exceeded" (#185) crash. See that component.
   const effectiveLayout = useMemo(
-    () => (splitsEnabled ? layoutState : flatLayoutState(getFocusedTab(layoutState) ?? "agent")),
-    [layoutState, splitsEnabled],
+    () =>
+      viewSplits
+        ? layoutState
+        : flatLayoutState(
+            getFocusedTab(layoutState) ?? "agent",
+            getPluginTabs(layoutState.splitRoot),
+          ),
+    [layoutState, viewSplits],
   );
-  const splitRoot = effectiveLayout.splitRoot;
+  // Same #185 rule: the ids are identity-stable (callers rebuild `tabs` every
+  // render), and the view is `effectiveLayout` itself when nothing is hidden.
+  const availableTabIds = useStableTabIds(tabs);
+  const visibleLayout = useMemo(
+    () => restrictLayoutToTabs(effectiveLayout, new Set(availableTabIds)),
+    [availableTabIds, effectiveLayout],
+  );
+  const splitRoot = visibleLayout.splitRoot;
+  // The agent alone on screen, its pop panes folded: it gets margins (see
+  // `[data-agent-solo]` in feature-panes.css). Any open split keeps every pixel.
+  const agentSolo = isAgentAlone(visibleLayout);
+  const topEdge = getTopEdgeLeafIds(splitRoot);
+  // The root pane sits in the page's top-left corner and paints it itself, so
+  // the rail chassis need not clip the page to its rounded corner (see
+  // rail-page-corner.css).
+  const rootPaneInCorner = topEdge[0] === ROOT_LEAF_ID;
+  // A floating card shares the top edge with the root pane: the root's tab
+  // strip lines up with the card's, under the card's top gutter
+  // (feature-panes.css).
+  const rootBesideTopCard = topEdge.length > 1 && topEdge.includes(ROOT_LEAF_ID);
 
   const [activeSource, setActiveSource] = useState<DragSource | null>(null);
   const dnd = useFeatureDnd({
@@ -81,12 +141,17 @@ export function FeatureLayoutShell({
       <TabContentRegistry
         featureId={featureId}
         tabs={tabs}
-        layoutState={effectiveLayout}
+        layoutState={visibleLayout}
         mountVisibleOnly={!mountInactiveTabs}
       />
       <div
+        ref={shellRef}
         data-feature-layout-shell
         data-has-floating-pane={splitRoot.type === "split" ? "true" : undefined}
+        data-agent-solo={agentSolo || undefined}
+        data-layout-fullscreen={fullscreen || undefined}
+        data-root-pane-corner={rootPaneInCorner || undefined}
+        data-root-beside-top-card={rootBesideTopCard || undefined}
         className="relative h-full min-h-0 flex-1 overflow-hidden"
       >
         <SplitTreeRenderer
@@ -96,12 +161,37 @@ export function FeatureLayoutShell({
           tabs={tabs}
           onTerminalActivate={onTerminalActivate}
           onEditorActivate={onEditorActivate}
-          splitsEnabled={splitsEnabled}
+          splitsEnabled={viewSplits}
+          rootStripActions={
+            splitsEnabled ? withFullscreenToggle(rootStripActions, fullscreen) : rootStripActions
+          }
+          tabPlacement={tabPlacement}
         />
       </div>
+      {splitsEnabled && hotkeysEnabled && <LayoutShortcutBindings featureId={featureId} />}
       <DragOverlay dropAnimation={null}>
         {activeSource ? <DragChip tab={activeSource.tab} tabs={tabs} /> : null}
       </DragOverlay>
     </DndContext>
+  );
+}
+
+/**
+ * Fullscreen mode (splits only) shows the flat view of the focused tab, as with
+ * splits off. Hydration and persistence keep running on the stored layout,
+ * which the view never edits; auto layout stands down (`viewSplits`) so the
+ * layout found on leaving is the one left.
+ */
+function useFullscreenView(splitsEnabled: boolean): { fullscreen: boolean; viewSplits: boolean } {
+  const fullscreen = useLayoutFullscreenStore((s) => s.active) && splitsEnabled;
+  return { fullscreen, viewSplits: splitsEnabled && !fullscreen };
+}
+
+function withFullscreenToggle(actions: ReactNode, fullscreen: boolean): ReactNode {
+  return (
+    <>
+      {actions}
+      <FullscreenToggle active={fullscreen} />
+    </>
   );
 }

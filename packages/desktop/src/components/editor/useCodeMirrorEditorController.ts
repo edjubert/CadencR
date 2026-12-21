@@ -1,9 +1,11 @@
+import type { UiTranslator } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Compartment } from "@codemirror/state";
+import { Compartment, type Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { useGetBlame, useGetFeatureWorkingDir, useReadFile } from "@/api/generated";
-import { useDebouncedSetting } from "@/hooks/useDebouncedSetting";
+import { useSetting } from "@/hooks/useSetting";
 import { useEditorLanguage } from "@/hooks/useEditorLanguage";
+import { useQueryErrorToast } from "@/hooks/useQueryErrorToast";
 import { useScopedShortcut } from "@/hooks/useShortcut";
 import { setGitGutterBaseline } from "@/lib/editor/git-gutter/git-gutter-extension";
 import { useGitGutter } from "@/lib/editor/git-gutter/useGitGutter";
@@ -11,14 +13,16 @@ import { getPreviewKind } from "@/lib/file-language";
 import { useLsp } from "@/lib/lsp/useLsp";
 import { useEditorStore } from "@/stores/editor-store";
 import { scrollToEditorLine } from "./editor-lines";
-import { registerSave, unregisterSave } from "./editorSaveRegistry";
+import { registerSave } from "./editorSaveRegistry";
 import { gitBlameExtension } from "./git-blame-extension";
 import { getLanguageExtension } from "./language-extensions";
 import { useEditorFormat } from "./useEditorFormat";
+import { useEditorTabPosition } from "./useEditorTabPosition";
 import { useEditorSave } from "./useEditorSave";
 import { useLargeFileMode } from "./useLargeFileMode";
 
 export interface CodeMirrorEditorProps {
+  background?: boolean;
   filePath: string;
   projectId: number;
   paneId: string;
@@ -36,11 +40,18 @@ export interface CodeMirrorEditorProps {
 
 const AUTO_SAVE_DELAY_MS = 1500;
 
+function blameUnavailable(t: UiTranslator): string {
+  return t(
+    "workspace.editor.useCodeMirrorEditorController.blameUnavailable",
+    "Git blame unavailable",
+  );
+}
+
 function useEditorFileData(props: CodeMirrorEditorProps) {
   const language = useEditorLanguage(props.projectId, props.filePath);
-  const { value: vimModeSetting } = useDebouncedSetting("editor_vim_mode");
-  const { value: autoSaveSetting } = useDebouncedSetting("editor_auto_save");
-  const { value: gitBlameSetting } = useDebouncedSetting("editor_git_blame");
+  const { value: vimModeLevelSetting } = useSetting("editor_vim_mode_level");
+  const { value: autoSaveSetting } = useSetting("editor_auto_save");
+  const { value: gitBlameSetting } = useSetting("editor_git_blame");
   const fileQuery = useReadFile(
     {
       project_id: props.projectId,
@@ -73,7 +84,11 @@ function useEditorFileData(props: CodeMirrorEditorProps) {
     featureId: props.featureId,
     paneId: props.paneId,
     editorLanguageId: language.languageId,
-    enabled: !largeFile.largeMode,
+    explicitPlainText:
+      language.languageId === "plaintext" &&
+      (language.preference !== "auto" ||
+        language.inheritedLanguageId !== language.detectedLanguageId),
+    enabled: !largeFile.largeMode && !language.isLoading && !language.loadError,
   });
   const isBlameEnabled = (gitBlameSetting ?? "false") === "true";
   const blame = useGetBlame(
@@ -90,19 +105,22 @@ function useEditorFileData(props: CodeMirrorEditorProps) {
       },
     },
   );
+  useQueryErrorToast(blame, blameUnavailable, `git-blame:${props.featureId}:${props.filePath}`);
   const gitGutter = useGitGutter({
     projectId: props.projectId,
     featureId: props.featureId,
     filePath: props.filePath,
     enabled: !largeFile.largeMode,
   });
+  const vimModeLevel = vimModeLevelSetting ?? "0";
   return {
     blame,
     fileQuery,
     gitGutter,
     isAutoSaveEnabled: (autoSaveSetting ?? "false") === "true",
     isBlameEnabled,
-    isVimEnabled: (vimModeSetting ?? "false") === "true",
+    // Level 1 keeps using @replit/codemirror-vim, unchanged from before this setting split.
+    isVimEnabled: vimModeLevel === "1",
     language,
     largeFile,
     lsp,
@@ -146,15 +164,14 @@ interface BufferLifecycleInput {
   save: ReturnType<typeof useEditorSave>["save"];
   clearPendingGoToLine: ReturnType<typeof useEditorStore.getState>["clearPendingGoToLine"];
   pendingGoToLine: number | undefined;
-  setDirty: ReturnType<typeof useEditorStore.getState>["setDirty"];
+  pendingGoToColumn: number | undefined;
 }
 
 function useBufferLifecycle(input: BufferLifecycleInput) {
   const { props } = input;
   useEffect(() => {
-    registerSave(props.paneId, props.filePath, input.save);
-    return () => unregisterSave(props.paneId, props.filePath);
-  }, [input.save, props.filePath, props.paneId]);
+    return registerSave(props, input.save);
+  }, [input.save, props.featureId, props.filePath, props.paneId]);
   useEffect(
     () => () => {
       if (input.autoSaveTimerRef.current) clearTimeout(input.autoSaveTimerRef.current);
@@ -162,17 +179,15 @@ function useBufferLifecycle(input: BufferLifecycleInput) {
     [input.autoSaveTimerRef],
   );
   useEffect(() => {
-    input.setDirty(props.featureId, props.paneId, props.filePath, false);
-  }, [input.setDirty, props.featureId, props.filePath, props.paneId]);
-  useEffect(() => {
     if (!input.editorView || !input.data.fileQuery.data || input.pendingGoToLine == null) return;
-    scrollToEditorLine(input.editorView, input.pendingGoToLine);
+    scrollToEditorLine(input.editorView, input.pendingGoToLine, input.pendingGoToColumn);
     input.clearPendingGoToLine(props.featureId, props.paneId, props.filePath);
   }, [
     input.clearPendingGoToLine,
     input.data.fileQuery.data,
     input.editorView,
     input.pendingGoToLine,
+    input.pendingGoToColumn,
     props.featureId,
     props.filePath,
     props.paneId,
@@ -187,22 +202,10 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
   autoSaveEnabledRef.current = data.isAutoSaveEnabled;
   const blameCompartment = useRef(new Compartment());
   const lspCompartment = useRef(new Compartment());
-  const setDirty = useEditorStore((state) => state.setDirty);
   const setCursorPosition = useEditorStore((state) => state.setCursorPosition);
   const clearPendingGoToLine = useEditorStore((state) => state.clearPendingGoToLine);
-  const cursorPosition = useEditorStore(
-    (state) =>
-      state.features[props.featureId]?.panes[props.paneId]?.tabs.find(
-        (candidate) => candidate.filePath === props.filePath,
-      )?.cursorPosition,
-  );
-  const pendingGoToLine = useEditorStore(
-    (state) =>
-      state.features[props.featureId]?.panes[props.paneId]?.tabs.find(
-        (candidate) => candidate.filePath === props.filePath,
-      )?.pendingGoToLine,
-  );
-  const { beforeWrite } = useEditorFormat({
+  const { cursorPosition, pendingGoToLine, pendingGoToColumn } = useEditorTabPosition(props);
+  const { beforeWrite, isFormatting } = useEditorFormat({
     projectId: props.projectId,
     featureId: props.featureId,
     filePath: props.filePath,
@@ -215,22 +218,26 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
     paneId: props.paneId,
     filePath: props.filePath,
     content: data.fileQuery.data?.content,
+    revision: data.fileQuery.data?.revision,
     viewRef,
     beforeWrite,
   });
-  const handleChange = useCallback((): void => {
-    if (data.largeFile.largeMode) return;
-    setDirty(props.featureId, props.paneId, props.filePath, true);
-    if (!autoSaveEnabledRef.current) return;
-    if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
-    autoSaveTimerRef.current = setTimeout(() => void saveState.saveQuiet(), AUTO_SAVE_DELAY_MS);
-  }, [data.largeFile.largeMode, props, saveState.saveQuiet, setDirty]);
+  const handleChange = useCallback(
+    (doc: Text): void => {
+      if (data.largeFile.largeMode) return;
+      if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+      if (!saveState.onDocChange(doc) || !autoSaveEnabledRef.current) return;
+      autoSaveTimerRef.current = setTimeout(() => void saveState.saveQuiet(), AUTO_SAVE_DELAY_MS);
+    },
+    [data.largeFile.largeMode, saveState.onDocChange, saveState.saveQuiet],
+  );
   const handleEditorViewChange = useCallback(
     (view: EditorView | null): void => {
       setEditorView(view);
+      if (view) saveState.onDocChange(view.state.doc);
       props.onEditorViewChange?.(props.paneId, view);
     },
-    [props],
+    [props, saveState.onDocChange],
   );
   const cursorExtension = useMemo(
     () =>
@@ -252,13 +259,15 @@ function useEditorBuffer(props: CodeMirrorEditorProps, data: EditorFileData) {
     editorView,
     viewRef,
     autoSaveTimerRef,
-    save: saveState.save,
+    save: saveState.saveForClose,
     clearPendingGoToLine,
     pendingGoToLine,
-    setDirty,
+    pendingGoToColumn,
   });
   return {
     autoSavedVisible: saveState.autoSavedVisible,
+    saveState,
+    isFormatting,
     blameCompartment,
     cursorExtension,
     cursorPosition: cursorPosition ?? { line: 1, col: 1 },
@@ -280,7 +289,10 @@ function useEditorPreview(
 ) {
   const [content, setContent] = useState<string | null>(null);
   const kind = getPreviewKind(props.filePath);
-  const supported = kind !== null && !data.largeFile.largeMode;
+  // The table is virtualized and its parse is capped (100k rows × 200
+  // columns) behind a loading state, so a CSV keeps its preview in large-file
+  // mode — where a big export needs it most.
+  const supported = kind !== null && (kind === "csv" || !data.largeFile.largeMode);
   const toggle = useCallback((): void => {
     if (!supported) return;
     setContent((previous) =>
@@ -295,7 +307,7 @@ function useEditorPreview(
       toggle();
     },
     "editor",
-    { enabled: supported },
+    { enabled: supported && !props.background },
   );
   return useMemo(
     () => ({

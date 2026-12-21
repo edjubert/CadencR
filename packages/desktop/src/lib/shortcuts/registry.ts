@@ -22,11 +22,15 @@ export type { Shortcut, ShortcutKey } from "./types";
 export type { ShortcutScope, ShortcutScopeId } from "./scopes";
 export type { ShortcutId } from "./entries";
 
+/** The source copy for consumers without a UI translator, including the docs site. */
+export function englishShortcutText(_key: string, defaultValue: string): string {
+  return defaultValue;
+}
+
 /**
- * Duplicate-id check. Combo collisions within a scope (e.g. ⌘⏎ for both
- * `agent-send` and `agent-maximize`) are tolerated — they're deliberate
- * focus-dependent dual purposes — but two entries sharing an `id` would
- * make the resolver pick whichever appears first. Dev-only so a bad PR
+ * Duplicate-id check. Combo collisions within a scope are tolerated when
+ * they're deliberate state-dependent dual purposes, but two entries sharing
+ * an `id` would make the resolver pick whichever appears first. Dev-only so a bad PR
  * fails CI rather than shipping silent ambiguity; tree-shaken in prod.
  */
 if (import.meta.env.DEV) {
@@ -46,6 +50,3 @@ export const SHORTCUTS_BY_SCOPE: ReadonlyArray<{ scope: ShortcutScope; items: Sh
     scope,
     items: SHORTCUTS.filter((s) => s.scope === scope.id),
   })).filter((g) => g.items.length > 0);
-
-/** Total shortcut count — also constant, used by the modal's "n of N" badge. */
-export const TOTAL_SHORTCUTS = SHORTCUTS_BY_SCOPE.reduce((acc, g) => acc + g.items.length, 0);

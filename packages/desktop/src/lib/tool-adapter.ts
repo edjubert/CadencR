@@ -1,15 +1,13 @@
 import {
+  type ApplyPatchPreview,
   extractApplyPatchPreviewPartial,
   extractApplyPatchPreviewsPartial,
   isApplyPatchToolName,
 } from "@/lib/apply-patch";
 import { parseToolArgsObject, stringArg } from "@/lib/tool-args";
+import { toRelativePath } from "@/lib/utils";
 
-export interface InlineDiffPreview {
-  filePath: string;
-  oldContent: string;
-  newContent: string;
-}
+export type InlineDiffPreview = ApplyPatchPreview;
 
 const FILE_CHANGE_TOOLS = new Set(["Write", "Edit", "NotebookEdit", "ApplyPatch"]);
 const TASK_TODO_TOOLS = new Set(["TaskCreate", "TaskUpdate"]);
@@ -33,6 +31,10 @@ export function isTaskTodoTool(toolName: string | undefined): boolean {
 export function extractBashOutput(toolArgs?: string): string | undefined {
   const args = parseToolArgsObject(toolArgs);
   if (!args) return undefined;
+  return extractBashOutputFromArgs(args);
+}
+
+export function extractBashOutputFromArgs(args: Record<string, unknown>): string | undefined {
   if (typeof args.aggregatedOutput === "string") return args.aggregatedOutput;
   const directStreams = combineOutputStreams(args.stdout, args.stderr);
   if (directStreams !== undefined) return directStreams;
@@ -72,6 +74,35 @@ export function extractBashCommand(toolArgs?: string): string | undefined {
 
 export function extractBashCommandFromArgs(args: Record<string, unknown>): string | undefined {
   return commandValue(args.command) ?? commandValue(args.cmd);
+}
+
+/** `/bin/zsh -lc '<command>'`: how some runtimes report the command they ran. */
+const LOGIN_SHELL_WRAPPER = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh\s+-l?c\s+'((?:[^']|'\\'')*)'$/s;
+
+/**
+ * The command as the agent wrote it, for one-line summaries: a login-shell
+ * wrapper around it is dropped. The full Bash block keeps the raw command.
+ */
+export function displayShellCommand(command: string): string {
+  const wrapped = LOGIN_SHELL_WRAPPER.exec(command.trim());
+  return wrapped ? wrapped[1].replace(/'\\''/g, "'") : command;
+}
+
+/** A detail (path, pattern, …) for a one-line summary: workspace-relative, on one line. */
+export function oneLineDetail(
+  detail: string | undefined,
+  basePath: string | undefined,
+): string | undefined {
+  if (!detail) return undefined;
+  return toRelativePath(detail, basePath).replace(/\s+/g, " ").trim();
+}
+
+/** A shell command for a one-line summary: unwrapped, workspace-relative, on one line. */
+export function oneLineShellCommand(
+  command: string | undefined,
+  basePath: string | undefined,
+): string | undefined {
+  return command ? oneLineDetail(displayShellCommand(command), basePath) : undefined;
 }
 
 export function isStructuredBashPayload(toolArgs?: string): boolean {
@@ -124,7 +155,11 @@ export function extractTaskOutput(toolArgs?: string): string | undefined {
 
 export function extractToolStatus(toolArgs?: string): string | undefined {
   const args = parseToolArgsObject(toolArgs);
-  if (!args) return undefined;
+  return args ? toolStatusOf(args) : undefined;
+}
+
+/** The lower-cased `status` of already parsed tool arguments. */
+export function toolStatusOf(args: Record<string, unknown>): string | undefined {
   const status = args.status ?? args[LEGACY_OPENCODE_STATUS_KEY];
   return typeof status === "string" ? status.toLowerCase() : undefined;
 }
@@ -153,7 +188,10 @@ export function isToolCallRunning(toolArgs?: string): boolean {
 }
 
 export function isToolCallError(toolArgs?: string): boolean {
-  const status = extractToolStatus(toolArgs);
+  return isFailedToolStatus(extractToolStatus(toolArgs));
+}
+
+export function isFailedToolStatus(status: string | undefined): boolean {
   return status === "failed" || status === "error";
 }
 

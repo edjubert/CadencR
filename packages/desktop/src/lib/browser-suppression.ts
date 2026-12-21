@@ -1,5 +1,5 @@
 import { useLayoutEffect } from "react";
-import { desktopBridge } from "@/lib/desktop-bridge";
+import { desktopBridge, isDesktopShell } from "@/lib/desktop-bridge";
 
 /**
  * The embedded browser is a native `WebContentsView` that always paints above
@@ -24,7 +24,7 @@ function sync(): void {
 /** Suppress the native browser view for as long as the caller is mounted. */
 export function useSuppressBrowserView(active = true): void {
   useLayoutEffect(() => {
-    if (!active) return;
+    if (!active || !isDesktopShell()) return;
     openCount += 1;
     sync();
     return () => {
@@ -32,4 +32,15 @@ export function useSuppressBrowserView(active = true): void {
       sync();
     };
   }, [active]);
+}
+
+/**
+ * Render inside an overlay's Radix `Content` (a dropdown menu; not a Select,
+ * which keeps its content mounted while closed): Radix mounts that subtree
+ * only while open, so the native view is hidden for exactly that window. Putting the hook in the overlay's own wrapper instead
+ * would suppress forever — a controlled `open={x}` root stays mounted.
+ */
+export function SuppressBrowserViewWhileOpen(): null {
+  useSuppressBrowserView();
+  return null;
 }

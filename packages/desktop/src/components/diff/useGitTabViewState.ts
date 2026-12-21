@@ -1,3 +1,4 @@
+import { translateUi } from "@/lib/i18n/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -6,11 +7,11 @@ import {
   useGetFeatureSettings,
   useSetFeatureSetting,
 } from "@/api/generated";
-import { useDebouncedSetting } from "@/hooks/useDebouncedSetting";
+import { useSetting } from "@/hooks/useSetting";
 import { apiErrorMessage } from "@/lib/api-errors";
 import type { GitViewMode } from "./GitTabToggle";
 
-const GIT_VIEW_MODE_SETTING = "git_view_mode";
+export const GIT_VIEW_MODE_SETTING = "git_view_mode";
 const GIT_SIDEBAR_COLLAPSED_SETTING = "git_sidebar_collapsed";
 
 export function isGitViewMode(value: string | undefined): value is GitViewMode {
@@ -73,7 +74,18 @@ export function useGitTabViewState(
         queryClient.invalidateQueries({ queryKey: getGetFeatureSettingsQueryKey(featureId) });
       },
       onError: (error: unknown) => {
-        toast.error(`Could not save Git view setting: ${apiErrorMessage(error, "Unknown error")}`);
+        toast.error(
+          translateUi(
+            "workspace.git.useGitTabViewState.couldNotSaveGitViewSettingError",
+            "Could not save Git view setting: {{error}}",
+            {
+              error: apiErrorMessage(
+                error,
+                translateUi("workspace.git.useGitTabViewState.unknownError", "Unknown error"),
+              ),
+            },
+          ),
+        );
       },
     },
   });
@@ -98,7 +110,7 @@ export function useGitTabViewState(
     value: persistedFileListCollapsed,
     setValue: persistFileListCollapsed,
     isLoading: isFileListCollapseLoading,
-  } = useDebouncedSetting(GIT_SIDEBAR_COLLAPSED_SETTING, 0);
+  } = useSetting(GIT_SIDEBAR_COLLAPSED_SETTING);
   const fileListCollapsed = persistedFileListCollapsed === "true";
   const setFileListCollapsed = useCallback(
     (collapsed: boolean): void => {

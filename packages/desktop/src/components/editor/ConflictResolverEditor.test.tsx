@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@/test-utils";
+import { retryUnlessRefusedForSize } from "@/lib/api-errors";
 
 const mocks = vi.hoisted(() => ({
   query: {
@@ -11,11 +12,15 @@ const mocks = vi.hoisted(() => ({
     refetch: vi.fn(),
   },
   stage: vi.fn(),
+  fileContent: vi.fn(),
 }));
 
 vi.mock("@/api/generated", () => ({
   ConflictKind: { dd: "dd", du: "du", ud: "ud", uu: "uu" },
-  useGetFileContent: () => mocks.query,
+  useGetFileContent: (params: unknown, options: unknown) => {
+    mocks.fileContent(params, options);
+    return mocks.query;
+  },
 }));
 vi.mock("@/components/diff/useGitFileIndexActions", () => ({
   useGitFileIndexActions: () => ({
@@ -44,6 +49,7 @@ function renderResolver(kind: "uu" | "dd" | "du" | "ud" = "uu") {
       paneId="main"
       projectId={2}
       filePath="conflict.ts"
+      gitFilePath="packages/app/conflict.ts"
       conflictKind={kind}
     />,
   );
@@ -70,6 +76,15 @@ describe("ConflictResolverEditor", () => {
     };
     renderResolver();
     expect(screen.getByText("Writable resolver for conflict.ts: result")).toBeInTheDocument();
+    // Git reads the checkout-root path; the editor keeps its own path.
+    expect(mocks.fileContent).toHaveBeenCalledWith(
+      {
+        feature_id: 1,
+        file_path: "packages/app/conflict.ts",
+        mode: "uncommitted",
+      },
+      expect.anything(),
+    );
   });
 
   it("opens a large text Result because the marker resolver does not run a comparison diff", () => {
@@ -98,7 +113,7 @@ describe("ConflictResolverEditor", () => {
     const { user } = renderResolver();
     expect(screen.getByText(/Binary content cannot be resolved safely/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Stage" }));
-    expect(mocks.stage).toHaveBeenCalledWith("conflict.ts", { conflicted: true });
+    expect(mocks.stage).toHaveBeenCalledWith("packages/app/conflict.ts", { conflicted: true });
   });
 
   it.each(["dd", "du", "ud"] as const)(
@@ -115,7 +130,7 @@ describe("ConflictResolverEditor", () => {
       const { user } = renderResolver(kind);
       expect(screen.getByText(/worktree result is deleted/i)).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "Stage deletion" }));
-      expect(mocks.stage).toHaveBeenCalledWith("conflict.ts", { conflicted: true });
+      expect(mocks.stage).toHaveBeenCalledWith("packages/app/conflict.ts", { conflicted: true });
     },
   );
 
@@ -126,5 +141,17 @@ describe("ConflictResolverEditor", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("worktree result unavailable");
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(mocks.query.refetch).toHaveBeenCalledOnce();
+  });
+});
+
+describe("ConflictResolverEditor file fetch", () => {
+  it("does not retry a file refused for its size", () => {
+    renderResolver();
+    expect(mocks.fileContent).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        query: expect.objectContaining({ retry: retryUnlessRefusedForSize }),
+      }),
+    );
   });
 });

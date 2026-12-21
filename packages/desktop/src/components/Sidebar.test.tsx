@@ -1,8 +1,21 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@/test-utils";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
+import { act, render, screen, waitFor, fireEvent } from "@/test-utils";
+import { rejectApiRequests } from "@/test/reject-api-requests";
+import { DEFAULT_SIDEBAR_CONFIG } from "@/lib/sidebar-config";
+import { useSidebarConfigStore } from "@/stores/sidebar-config-store";
+import { useSidebarFilterStore } from "@/stores/sidebar-filter-store";
+import { formatCompactCombo } from "@/lib/shortcuts/format";
+import { getRegistryShortcut } from "@/lib/shortcuts/resolve";
 import { Sidebar } from "./Sidebar";
+import { collectSidebarNavItems } from "@/hooks/useSidebarKeyboardNavigation";
+
+import type { Feature, RemoteStatus } from "@/api/generated";
+import { PLATFORM_IS_MAC } from "@/lib/shortcuts/format";
 
 const mockNavigate = vi.fn();
+let mockPinnedFeatures: Feature[] = [];
+
+beforeEach(rejectApiRequests);
 
 let mockLocation: { pathname: string; search?: Record<string, unknown> } = {
   pathname: "/",
@@ -10,9 +23,16 @@ let mockLocation: { pathname: string; search?: Record<string, unknown> } = {
 
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => mockNavigate,
-  useRouterState: () => ({
-    location: mockLocation,
-  }),
+  useRouterState: (options?: {
+    select?: (state: {
+      location: { pathname: string; search?: Record<string, unknown> };
+    }) => unknown;
+  }) => {
+    const state = {
+      location: mockLocation,
+    };
+    return options?.select ? options.select(state) : state;
+  },
   Link: ({ children, to }: { children: unknown; to: string }) => {
     const React = require("react");
     return React.createElement("a", { href: to }, children);
@@ -41,8 +61,13 @@ vi.mock("@/hooks/useTheme", () => ({
   }),
 }));
 
-// Keep the workspace-settings plumbing (useDebouncedSetting → useGetWorkspaceSetting)
-// out of the ProjectTree render tree pulled in by the sidebar.
+// The provider reads every display option via useQueries, independently of
+// useGetWorkspaceSetting. Keep the real provider and its store subscription.
+vi.mock("@/hooks/useSidebarSettings", async (original) => ({
+  ...(await original<typeof import("@/hooks/useSidebarSettings")>()),
+  useSidebarSettings: () => ({ config: DEFAULT_SIDEBAR_CONFIG, isFetched: true }),
+}));
+
 vi.mock("@/lib/project-onboarding", () => ({
   useNewProjectOnboarding: () => ({
     onboardingProject: null,
@@ -56,7 +81,40 @@ vi.mock("@/lib/project-onboarding", () => ({
   }),
 }));
 
-vi.mock("../api/generated", () => ({
+// Keep the generated per-project keys and polling options used by useQueries.
+function withEmptySidebarLists(api: typeof import("../api/generated")) {
+  function emptyList<Args extends unknown[]>(options: (...args: Args) => object) {
+    return (...args: Args) => ({ ...options(...args), queryFn: async () => [] });
+  }
+  return {
+    ...api,
+    getListFeaturesQueryOptions: emptyList(api.getListFeaturesQueryOptions),
+    getListFeatureWorktreesQueryOptions: emptyList(api.getListFeatureWorktreesQueryOptions),
+    getListFeatureActivityQueryOptions: emptyList(api.getListFeatureActivityQueryOptions),
+  };
+}
+
+vi.mock("../api/generated", async (importOriginal) => ({
+  ...withEmptySidebarLists(await importOriginal<typeof import("../api/generated")>()),
+  getManagedThemes: async () => [],
+  remoteStatus: async (): Promise<RemoteStatus> => ({
+    enabled: false,
+    connected_devices: 0,
+    devices: [],
+    audit_tail: [],
+    lan_urls: [],
+    pairing_state: "none",
+  }),
+  useGetArchivedFeatureCount: () => ({ data: { count: 0 } }),
+  useGetFeature: () => ({ data: undefined }),
+  useGetWorkspaceSetting: vi.fn(() => ({ data: { value: "true" }, isLoading: false })),
+  useArchiveFeature: vi.fn(() => ({ mutateAsync: vi.fn() })),
+  useGetFeatureArchivePreview: vi.fn(() => ({
+    data: { parent_ids: [], descendant_ids: [], has_relations: false },
+    isLoading: false,
+    isFetching: false,
+    error: null,
+  })),
   useListProjects: vi.fn(() => ({
     data: [{ id: 1, name: "My Project", path: "/my-project" }],
   })),
@@ -64,7 +122,7 @@ vi.mock("../api/generated", () => ({
   useDeleteProject: vi.fn(() => ({ mutate: vi.fn() })),
   getListProjectsQueryKey: vi.fn(() => ["projects"]),
   useListFeatures: vi.fn(() => ({ data: [] })),
-  useListPinnedFeatures: vi.fn(() => ({ data: [] })),
+  useListPinnedFeatures: vi.fn(() => ({ data: mockPinnedFeatures })),
   useListFeatureActivity: vi.fn(() => ({ data: [], error: null })),
   useListFeaturePorts: vi.fn(() => ({ data: [], error: null })),
   useCreateFeature: vi.fn(() => ({ mutate: vi.fn() })),
@@ -86,7 +144,6 @@ vi.mock("../api/generated", () => ({
     error: null,
   })),
   useGetGitStatus: vi.fn(() => ({ data: undefined, isLoading: false })),
-  getListFeaturesQueryKey: vi.fn((id: number) => ["features", "list", id]),
   getGetFeatureQueryKey: (id: number) => ["features", "detail", id],
   getGetFeatureSettingsQueryKey: (id: number) => ["features", "settings", id],
   useSetProjectSetting: vi.fn(() => ({ mutate: vi.fn() })),
@@ -131,23 +188,26 @@ vi.mock("@/components/SidebarContext", () => ({
   }),
 }));
 
+const SEARCH_TITLE = `Search (${formatCompactCombo(getRegistryShortcut("command-palette").keys)})`;
+const COLLAPSE_TITLE = `Collapse sidebar (${formatCompactCombo(
+  getRegistryShortcut("toggle-sidebar").keys,
+)})`;
+
 describe("Sidebar", () => {
   beforeEach(() => {
     mockNavigate.mockClear();
+    mockPinnedFeatures = [];
     mockSetCollapsed.mockClear();
     mockSidebarCollapsed = false;
     mockLogoSrc = "dracula-logo.svg";
     mockLocation = { pathname: "/" };
   });
 
-  it("renders the app name", () => {
+  it("renders the app name, logo and version on the home route", () => {
     render(<Sidebar onSearch={() => {}} />);
     expect(screen.getByText("Cadencr")).toBeInTheDocument();
-  });
-
-  it("renders the logo", () => {
-    render(<Sidebar onSearch={() => {}} />);
     expect(screen.getByAltText("Cadencr")).toBeInTheDocument();
+    expect(screen.getByText("v1.2.3")).toBeInTheDocument();
   });
 
   it("keeps the full sidebar mounted but inaccessible while collapsing", () => {
@@ -178,16 +238,11 @@ describe("Sidebar", () => {
     expect(screen.getByText("Settings")).toBeInTheDocument();
   });
 
-  it("renders collapse sidebar button", () => {
-    render(<Sidebar onSearch={() => {}} />);
-    expect(screen.getByTitle("Collapse sidebar (⌘B)")).toBeInTheDocument();
-  });
-
   it("calls setCollapsed when collapse button is clicked", async () => {
     const { default: userEvent } = await import("@testing-library/user-event");
     const user = userEvent.setup();
     render(<Sidebar onSearch={() => {}} />);
-    await user.click(screen.getByTitle("Collapse sidebar (⌘B)"));
+    await user.click(screen.getByTitle(COLLAPSE_TITLE));
     expect(mockSetCollapsed).toHaveBeenCalledWith(true);
   });
 
@@ -196,13 +251,13 @@ describe("Sidebar", () => {
     const user = userEvent.setup();
     const onSearch = vi.fn();
     render(<Sidebar onSearch={onSearch} />);
-    await user.click(screen.getByTitle("Search (⌘K)"));
+    await user.click(screen.getByTitle(SEARCH_TITLE));
     expect(onSearch).toHaveBeenCalledTimes(1);
   });
 
   it("shows an inactive search shortcut hint while terminal focus is active", async () => {
     render(<Sidebar onSearch={() => {}} />);
-    expect(screen.getByTitle("Search (⌘K)")).toBeInTheDocument();
+    expect(screen.getByTitle(SEARCH_TITLE)).toBeInTheDocument();
 
     const terminal = document.createElement("div");
     terminal.dataset.focusZone = "terminal";
@@ -217,26 +272,38 @@ describe("Sidebar", () => {
     await waitFor(() => {
       expect(screen.getByTitle("Search unavailable while terminal is focused")).toBeInTheDocument();
     });
-    expect(screen.getByText("--")).toBeInTheDocument();
+    expect(screen.getByText("-")).toBeInTheDocument();
 
     outsideButton.focus();
 
     await waitFor(() => {
-      expect(screen.getByTitle("Search (⌘K)")).toBeInTheDocument();
+      expect(screen.getByTitle(SEARCH_TITLE)).toBeInTheDocument();
     });
 
     terminal.remove();
     outsideButton.remove();
   });
 
+  it("filters as the user types only once type-to-filter is on", () => {
+    onTestFinished(() => {
+      useSidebarConfigStore.setState({ config: DEFAULT_SIDEBAR_CONFIG });
+      useSidebarFilterStore.getState().close();
+    });
+    render(<Sidebar onSearch={() => {}} />);
+    const collapse = screen.getByTitle(COLLAPSE_TITLE);
+    fireEvent.keyDown(collapse, { key: "f" });
+    expect(screen.queryByRole("textbox", { name: "Filter conversations" })).not.toBeInTheDocument();
+
+    act(() =>
+      useSidebarConfigStore.setState({ config: { ...DEFAULT_SIDEBAR_CONFIG, typeToFilter: true } }),
+    );
+    fireEvent.keyDown(collapse, { key: "f" });
+    expect(screen.getByRole("textbox", { name: "Filter conversations" })).toHaveValue("f");
+  });
+
   it("renders ProjectTree with projects", () => {
     render(<Sidebar onSearch={() => {}} />);
     expect(screen.getByText("My Project")).toBeInTheDocument();
-  });
-
-  it("renders app version", () => {
-    render(<Sidebar onSearch={() => {}} />);
-    expect(screen.getByText("v1.2.3")).toBeInTheDocument();
   });
 
   it("pads its surface by the safe-area insets so the rail reaches the screen edges", () => {
@@ -250,11 +317,6 @@ describe("Sidebar", () => {
     expect(aside.className).toContain("pl-[env(safe-area-inset-left)]");
   });
 
-  it("renders without crashing on any route", () => {
-    render(<Sidebar onSearch={() => {}} />);
-    expect(screen.getByText("Cadencr")).toBeInTheDocument();
-  });
-
   it("renders on ws-session route with search params", () => {
     mockLocation = {
       pathname: "/ws-session/abc123",
@@ -262,5 +324,76 @@ describe("Sidebar", () => {
     };
     render(<Sidebar onSearch={() => {}} />);
     expect(screen.getByText("Cadencr")).toBeInTheDocument();
+  });
+});
+
+describe("collectSidebarNavItems", () => {
+  it("keeps virtual sections as logical boundaries instead of recycled children", () => {
+    const sidebar = document.createElement("aside");
+    sidebar.innerHTML = `
+      <button data-nav-item id="before"></button>
+      <div data-virtual-nav-list id="virtual"><button data-nav-item id="recycled"></button></div>
+      <button data-nav-item id="after"></button>
+    `;
+    expect(collectSidebarNavItems(sidebar).map((element) => element.id)).toEqual([
+      "before",
+      "virtual",
+      "after",
+    ]);
+  });
+
+  it("excludes rows inside an aria-hidden ancestor (closing CollapsibleSection)", () => {
+    const sidebar = document.createElement("aside");
+    sidebar.innerHTML = `
+      <button data-nav-item id="before"></button>
+      <div aria-hidden="true"><button data-nav-item id="closing"></button></div>
+      <button data-nav-item id="after"></button>
+    `;
+    expect(collectSidebarNavItems(sidebar).map((element) => element.id)).toEqual([
+      "before",
+      "after",
+    ]);
+  });
+});
+
+describe("shared sidebar number navigation", () => {
+  it("numbers pinned and project rows together and disables both while collapsed", () => {
+    mockSidebarCollapsed = false;
+    mockLocation = { pathname: "/" };
+    mockNavigate.mockClear();
+    mockPinnedFeatures = [
+      {
+        id: 42,
+        project_id: 1,
+        title: "Pinned navigation",
+        runtime_provider: "codex_cli",
+      } as Feature,
+    ];
+    const { container, rerender } = render(<Sidebar onSearch={vi.fn()} />);
+    const modifier = PLATFORM_IS_MAC ? { metaKey: true } : { ctrlKey: true };
+    const modKey = PLATFORM_IS_MAC ? "Meta" : "Control";
+    fireEvent.keyDown(window, { key: modKey, ...modifier });
+    const badges = [
+      ...container.querySelectorAll('[data-nav-shortcut-badge][data-visible="true"]'),
+    ];
+    expect(badges.map((el) => el.textContent)).toEqual(["1", "2"]);
+    expect(badges[0].closest('[data-nav-type="feature"]')).toHaveAttribute("data-nav-id", "42");
+    expect(badges[1].closest('[data-nav-type="project"]')).not.toBeNull();
+    fireEvent.keyDown(window, { key: "1", ...modifier });
+    expect(mockNavigate).toHaveBeenCalledWith(
+      expect.objectContaining({ search: expect.objectContaining({ featureId: 42 }) }),
+    );
+    const project = container.querySelector<HTMLElement>('[data-nav-type="project"]')!;
+    const click = vi.spyOn(project, "click");
+    fireEvent.keyDown(window, { key: "2", ...modifier });
+    expect(click).toHaveBeenCalledOnce();
+    mockSidebarCollapsed = true;
+    rerender(<Sidebar onSearch={vi.fn()} />);
+    fireEvent.keyDown(window, { key: modKey, ...modifier });
+    fireEvent.keyDown(window, { key: "2", ...modifier });
+    expect(click).toHaveBeenCalledOnce();
+    expect(container.querySelector('[data-nav-shortcut-badge][data-visible="true"]')).toBeNull();
+    mockPinnedFeatures = [];
+    mockSidebarCollapsed = false;
   });
 });

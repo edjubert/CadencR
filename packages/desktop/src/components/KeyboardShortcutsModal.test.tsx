@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { render, screen, fireEvent } from "@/test-utils";
+import { act, render, screen, fireEvent } from "@/test-utils";
+import { uiI18n } from "@/lib/i18n/ui";
 import { KeyboardShortcutsModal } from "./KeyboardShortcutsModal";
 
 describe("KeyboardShortcutsModal", () => {
   it("renders real shortcuts from the registry — sidebar, plan approval, and git", () => {
-    render(<KeyboardShortcutsModal open onOpenChange={() => {}} />);
+    render(<KeyboardShortcutsModal open onOpenChange={() => {}} projectId={null} />);
 
     expect(screen.getByText("Open focused item")).toBeInTheDocument();
     expect(screen.getByText("Approve plan")).toBeInTheDocument();
@@ -14,7 +15,7 @@ describe("KeyboardShortcutsModal", () => {
   });
 
   it("does not render shortcuts that were removed from the codebase", () => {
-    render(<KeyboardShortcutsModal open onOpenChange={() => {}} />);
+    render(<KeyboardShortcutsModal open onOpenChange={() => {}} projectId={null} />);
     // The old, drifted modal listed several shortcuts that aren't real bindings.
     // The registry should only carry actual `useHotkeys` registrations.
     expect(screen.queryByText("Mark session agent done")).not.toBeInTheDocument();
@@ -23,7 +24,7 @@ describe("KeyboardShortcutsModal", () => {
   });
 
   it("filters by description and by combo text via the search box", () => {
-    render(<KeyboardShortcutsModal open onOpenChange={() => {}} />);
+    render(<KeyboardShortcutsModal open onOpenChange={() => {}} projectId={null} />);
     const search = screen.getByLabelText("Search shortcuts");
 
     fireEvent.change(search, { target: { value: "zoom" } });
@@ -35,8 +36,38 @@ describe("KeyboardShortcutsModal", () => {
     expect(screen.queryByText("Zoom in")).not.toBeInTheDocument();
   });
 
+  it("refreshes localized labels and search results when the language changes", async () => {
+    render(<KeyboardShortcutsModal open onOpenChange={() => {}} projectId={null} />);
+    const search = screen.getByLabelText("Search shortcuts");
+    fireEvent.change(search, { target: { value: "localized" } });
+    expect(screen.getByText("No shortcuts match “localized”.")).toBeInTheDocument();
+
+    const originalLanguage = uiI18n.language;
+    uiI18n.addResourceBundle("de", "ui", {
+      shortcuts: {
+        descriptions: { "zoom-in": "Localized zoom action" },
+        scopes: { global: { label: "Localized group" } },
+      },
+    });
+    try {
+      await act(async () => {
+        await uiI18n.changeLanguage("de");
+      });
+      expect(screen.getByRole("heading", { name: "Localized group" })).toBeInTheDocument();
+      expect(screen.getByText("Localized zoom action")).toBeInTheDocument();
+
+      fireEvent.change(search, { target: { value: "ZOOM IN" } });
+      expect(screen.getByText("Localized zoom action")).toBeInTheDocument();
+    } finally {
+      await act(async () => {
+        await uiI18n.changeLanguage(originalLanguage);
+      });
+      uiI18n.removeResourceBundle("de", "ui");
+    }
+  });
+
   it("lists and searches every Git command from the central registry", () => {
-    render(<KeyboardShortcutsModal open onOpenChange={() => {}} />);
+    render(<KeyboardShortcutsModal open onOpenChange={() => {}} projectId={null} />);
     const search = screen.getByLabelText("Search shortcuts");
 
     fireEvent.change(search, { target: { value: "git" } });

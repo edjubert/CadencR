@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { NonAgentTabReadiness } from "@/components/useAgentFirstNonAgentWork";
 import {
   claudeProfileForPrompt,
@@ -7,43 +7,116 @@ import {
   useSessionRefs,
 } from "@/components/WebSocketSessionFeatureBlockHooks";
 import { useSessionTabs } from "@/components/WebSocketSessionFeatureBlockTabs";
+import { requestAutoReveal } from "@/lib/auto-layout/auto-layout-controller";
+import { isBinaryDocumentFile, isDocumentFile } from "@/lib/document-file";
+import { openDocumentPreview } from "@/lib/open-document-preview";
+import { activateBuiltinFeatureTab, showBuiltinTab } from "@/lib/plugin-tabs/builtin-fallback";
 import { toRelativePath } from "@/lib/utils";
 import { ROOT_LEAF_ID, type TabKind } from "@/stores/feature-layout-schema";
 import {
   activateFeatureTab,
   findPaneContaining,
-  isTabVisible,
   useFeatureLayoutStore,
 } from "@/stores/feature-layout-store";
 import { useEditorStore } from "@/stores/editor-store";
+import { useOpenEditorFile } from "@/hooks/useOpenEditorFile";
+import { useEditorBackend } from "@/hooks/useEditorBackend";
 import type { OpenDiffInEditor } from "@/components/diff/OpenDiffInEditorContext";
+
+interface DiffFileOpeners {
+  /** Git tab and other surfaces: switch to the Editor where it lives. */
+  openInPlace: OpenDiffInEditor;
+  /**
+   * File references clicked in the agent conversation: with auto layout on,
+   * the Editor splits in beside the agent instead of replacing it.
+   */
+  openBesideAgent: OpenDiffInEditor;
+}
+
+/** A clicked file reference as a path relative to the feature's editor root. */
+function toProjectPath(filePath: string, rootPath: string): string {
+  return toRelativePath(filePath, rootPath).replace(/^\.\//, "");
+}
 
 export function useOpenDiffFileInEditor({
   featureId,
   layoutFeatureId,
   rootPath,
-  refs,
 }: {
   featureId: number;
   layoutFeatureId: number;
   rootPath: string;
   refs: ReturnType<typeof useSessionRefs>;
-}): OpenDiffInEditor {
-  return useCallback(
-    (filePath, lineNumber): void => {
-      const editor = useEditorStore.getState();
-      editor.initFeature(featureId);
-      const feature = useEditorStore.getState().features[featureId];
-      const paneId = feature?.activePaneId ?? "main";
-      const relativePath = toRelativePath(filePath, rootPath).replace(/^\.\//, "");
-      // Always an ordinary open; if Git reports this exact path as unmerged the
-      // resolver mounts automatically via `useAutoConflictResolution`.
-      editor.openFile(featureId, paneId, relativePath, undefined, lineNumber);
-      activateFeatureTab(layoutFeatureId, "editor");
-      requestAnimationFrame(() => refs.editor.current?.focusActiveEditor());
+}): DiffFileOpeners {
+  const openFile = useOpenEditorFile(featureId);
+  const target = useEditorBackend(featureId);
+
+  const open = useCallback(
+    (
+      filePath: string,
+      lineNumber: number | undefined,
+      column: number | undefined,
+      reveal: () => void,
+    ): void => {
+      const relativePath = toProjectPath(filePath, rootPath);
+      // External editors send binary documents to Preview.
+      if (target.kind !== "codemirror" && isBinaryDocumentFile(relativePath)) {
+        openDocumentPreview({
+          featureId,
+          layoutFeatureId,
+          filePath: relativePath,
+          source: "user-link",
+        });
+        return;
+      }
+      openFile(relativePath, lineNumber, column, reveal);
     },
-    [featureId, layoutFeatureId, refs.editor, rootPath],
+    [featureId, layoutFeatureId, openFile, rootPath, target.kind],
   );
+
+  return useMemo(
+    () => ({
+      openInPlace: (filePath, lineNumber, column) =>
+        open(filePath, lineNumber, column, () =>
+          activateBuiltinFeatureTab(layoutFeatureId, "editor"),
+        ),
+      openBesideAgent: (filePath, lineNumber, column) => {
+        // Documents clicked in the conversation go to the Preview tab, which
+        // auto layout splits in beside the agent like it does the Editor.
+        const relativePath = toProjectPath(filePath, rootPath);
+        if (isDocumentFile(relativePath)) {
+          openDocumentPreview({
+            featureId,
+            layoutFeatureId,
+            filePath: relativePath,
+            source: "user-link",
+          });
+          return;
+        }
+        open(filePath, lineNumber, column, () =>
+          revealEditorBesideAgent(featureId, layoutFeatureId),
+        );
+      },
+    }),
+    [featureId, layoutFeatureId, open, rootPath],
+  );
+}
+
+function revealEditorBesideAgent(featureId: number, layoutFeatureId: number): void {
+  // The file shows in the built-in Editor, even where a custom tab replaces it.
+  showBuiltinTab(layoutFeatureId, "editor");
+  const outcome = requestAutoReveal(layoutFeatureId, "editor", "user-link");
+  if (outcome === "declined") {
+    activateFeatureTab(layoutFeatureId, "editor");
+    return;
+  }
+  // The Editor just landed in a narrow pane beside the agent: give the file
+  // its width by tucking the tree away (session-only, the preference stays).
+  // Not on later clicks, so a tree the user reopened stays open.
+  if (outcome === "split" || outcome === "moved") {
+    useEditorStore.getState().initFeature(featureId);
+    useEditorStore.getState().hideSidebarBesideAgent(featureId);
+  }
 }
 
 interface AgentDropZone {
@@ -112,10 +185,14 @@ export function useFeatureBlockTabs(args: {
   data: ReturnType<typeof useSessionFeatureData>;
   controls: ReturnType<typeof useSessionControls>;
   refs: ReturnType<typeof useSessionRefs>;
-  layoutState: Parameters<typeof isTabVisible>[0];
+  agentVisible: boolean;
   tabReady: NonAgentTabReadiness;
+  pluginTabsReady: boolean;
   hotkeysEnabled: boolean;
   sendFromGitTab: (message: string) => void;
+  openAgentFileInEditor: OpenDiffInEditor;
+  pluginTabsEnabled: boolean;
+  openingPreview: boolean;
 }): ReturnType<typeof useSessionTabs> {
   return useSessionTabs({
     sessionId: args.sessionId,
@@ -125,10 +202,14 @@ export function useFeatureBlockTabs(args: {
     data: args.data,
     controls: args.controls,
     refs: args.refs,
-    agentVisible: isTabVisible(args.layoutState, "agent"),
+    agentVisible: args.agentVisible,
     tabReady: args.tabReady,
+    pluginTabsReady: args.pluginTabsReady,
     hotkeysEnabled: args.hotkeysEnabled,
     sendFromGitTab: args.sendFromGitTab,
+    openAgentFileInEditor: args.openAgentFileInEditor,
+    pluginTabsEnabled: args.pluginTabsEnabled,
+    openingPreview: args.openingPreview,
   });
 }
 

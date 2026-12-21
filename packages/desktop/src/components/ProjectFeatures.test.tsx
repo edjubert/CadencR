@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@/test-utils";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
+import { createEvent, fireEvent, render, screen, waitFor, within } from "@/test-utils";
 import userEvent from "@testing-library/user-event";
 import { useListFeatures } from "@/api/generated";
 import { ProjectFeatures } from "./ProjectFeatures";
@@ -8,6 +8,33 @@ import { resetMockIds } from "@/test-fixtures";
 import { ROOT_LEAF_ID } from "@/stores/feature-layout-schema";
 import { useFeatureLayoutStore } from "@/stores/feature-layout-store";
 import { useBrowserStore } from "@/stores/browser-store";
+import { useSessionStatusStore } from "@/stores/session-status-store";
+import { resetPersistedIdSets } from "@/test/persisted-id-set-mock";
+import { DEFAULT_SIDEBAR_CONFIG } from "@/lib/sidebar-config";
+import { useSidebarConfigStore } from "@/stores/sidebar-config-store";
+import { rejectApiRequests } from "@/test/reject-api-requests";
+
+beforeEach(rejectApiRequests);
+// Row focus opens menus in this suite. Conversation preloading is covered separately.
+vi.mock("@/hooks/useFeaturePrefetch", () => ({ useFeaturePrefetch: () => vi.fn() }));
+
+const mockMoveConversation = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+vi.mock("@/hooks/useManualConversationOrder", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  moveConversation: mockMoveConversation,
+}));
+
+const formFactor = vi.hoisted(() => ({ phone: false, touch: false }));
+vi.mock("@/hooks/useIsMobile", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useIsMobile: () => formFactor.phone,
+}));
+vi.mock("@/hooks/useIsTouchDevice", () => ({ useIsTouchDevice: () => formFactor.touch }));
+
+vi.mock("@/hooks/usePersistedIdSet", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  ...(await import("@/test/persisted-id-set-mock")),
+}));
 
 type UserEvent = ReturnType<typeof userEvent.setup>;
 
@@ -29,10 +56,17 @@ const mockDeleteWorktree = vi.fn();
 const mockDeleteBranch = vi.fn();
 const mockDisconnectSession = vi.fn();
 
-const { mockCopyToClipboard } = vi.hoisted(() => ({
+const { mockCopyToClipboard, mockListFeatureLabels } = vi.hoisted(() => ({
   mockCopyToClipboard: vi.fn<(text: string, successLabel: string) => Promise<void>>(() =>
     Promise.resolve(),
   ),
+  mockListFeatureLabels:
+    vi.fn<
+      (
+        params: unknown,
+        options?: unknown,
+      ) => { data: string[] | undefined; isLoading: boolean; error: Error | null }
+    >(),
 }));
 interface MockFeatureWorktreeInfo {
   feature_id: number;
@@ -111,9 +145,20 @@ const mockFeatures = [
   },
 ];
 
-vi.mock("@/api/generated", () => ({
+vi.mock("@/api/generated", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/api/generated")>()),
   FeatureStatus: { active: "active", archived: "archived" },
+  useArchiveFeature: vi.fn(() => ({ mutateAsync: vi.fn() })),
+  useGetFeatureArchivePreview: vi.fn(() => ({
+    data: { parent_ids: [], descendant_ids: [], has_relations: false },
+    isLoading: false,
+    isFetching: false,
+    error: null,
+  })),
+  // Exercise the inline archive count until the count query resolves.
+  useGetArchivedFeatureCount: () => ({ data: undefined }),
   useListFeatures: vi.fn(() => ({ data: mockFeatures })),
+  useListFeatureLabels: mockListFeatureLabels,
   useListFeaturePorts: vi.fn(() => ({ data: [], error: null })),
   useListFeatureActivity: vi.fn(() => ({
     data: [
@@ -129,10 +174,10 @@ vi.mock("@/api/generated", () => ({
     error: null,
   })),
   useUpdateFeatureLabel: vi.fn(
-    (opts?: { onSuccess?: (data: unknown, variables: unknown) => void }) => ({
+    (opts?: { mutation?: { onSuccess?: (data: unknown, variables: unknown) => void } }) => ({
       mutate: (data: unknown) => {
         mockUpdateLabel(data);
-        opts?.onSuccess?.({}, data);
+        opts?.mutation?.onSuccess?.({}, data);
       },
       isPending: false,
     }),
@@ -202,9 +247,16 @@ vi.mock("@/stores/ws-session-store", () => ({
 
 describe("ProjectFeatures", () => {
   beforeEach(() => {
+    // Fixture dates are fixed in the past: keep every conversation out of "Dormant".
+    useSidebarConfigStore.setState({
+      config: { ...DEFAULT_SIDEBAR_CONFIG, dormantAfter: "never" },
+    });
+    resetPersistedIdSets();
     resetMockIds();
     mockNavigate.mockClear();
     mockUpdateLabel.mockClear();
+    mockListFeatureLabels.mockReset();
+    mockListFeatureLabels.mockReturnValue({ data: [], isLoading: false, error: null });
     mockUpdateStatus.mockClear();
     mockUpdatePinned.mockClear();
     mockDelete.mockClear();
@@ -235,12 +287,19 @@ describe("ProjectFeatures", () => {
   });
 
   it("nests an active child and toggles its subtree without navigating", () => {
-    vi.mocked(useListFeatures).mockReturnValueOnce({
+    // Every render must see the hierarchy: toggling re-renders the list.
+    const hierarchy = {
       data: [
         mockFeatures[0],
         { ...mockFeatures[1], spawned_by_feature_id: 1, spawn_link_type: "spawned" },
       ],
-    } as ReturnType<typeof useListFeatures>);
+    } as ReturnType<typeof useListFeatures>;
+    vi.mocked(useListFeatures).mockReturnValue(hierarchy);
+    onTestFinished(() => {
+      vi.mocked(useListFeatures).mockImplementation(
+        () => ({ data: mockFeatures }) as ReturnType<typeof useListFeatures>,
+      );
+    });
 
     render(
       <ProjectFeatures
@@ -280,7 +339,56 @@ describe("ProjectFeatures", () => {
     expect(childRow).toHaveClass("bg-sidebar-accent");
   });
 
-  it("reserves the hierarchy gutter for every root feature", () => {
+  it("shows a collapsed child's activity on its parent row", () => {
+    const hierarchy = {
+      data: [
+        mockFeatures[0],
+        { ...mockFeatures[1], spawned_by_feature_id: 1, spawn_link_type: "spawned" },
+      ],
+    } as ReturnType<typeof useListFeatures>;
+    vi.mocked(useListFeatures).mockReturnValue(hierarchy);
+    useSessionStatusStore.setState({
+      bySession: { 50: { featureId: 2, status: "agent", kind: null, seq: 1 } },
+    });
+    onTestFinished(() => {
+      useSessionStatusStore.setState({ bySession: {} });
+      vi.mocked(useListFeatures).mockImplementation(
+        () => ({ data: mockFeatures }) as ReturnType<typeof useListFeatures>,
+      );
+    });
+
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    const parentRow = screen.getByText("Feature One").closest("[role=button]") as HTMLElement;
+    expect(within(parentRow).queryByLabelText("Agent working")).not.toBeInTheDocument();
+
+    fireEvent.click(within(parentRow).getByRole("button", { name: "Collapse child sessions" }));
+    expect(within(parentRow).getByLabelText("Agent working")).toBeInTheDocument();
+  });
+
+  it("narrows to the filter's matches and leaves archives out", () => {
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+        filterMatch={new Set([2])}
+      />,
+    );
+    expect(screen.getByText("Feature Two")).toBeInTheDocument();
+    expect(screen.queryByText("Feature One")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Archived \(/)).not.toBeInTheDocument();
+  });
+
+  // jsdom has no layout: real spacing (including an empty leaf gutter) needs the running app.
+  it("keeps the hierarchy control before the content of every root feature", () => {
     vi.mocked(useListFeatures).mockReturnValueOnce({
       data: [
         mockFeatures[0],
@@ -303,8 +411,8 @@ describe("ProjectFeatures", () => {
     const parentGutter = parentRow?.querySelector("[data-feature-hierarchy-gutter]");
     const leafGutter = leafRow?.querySelector("[data-feature-hierarchy-gutter]");
 
-    expect(parentGutter).toHaveClass("w-2");
-    expect(leafGutter).toHaveClass("w-2");
+    expect(parentRow?.firstElementChild).toBe(parentGutter);
+    expect(leafRow?.firstElementChild).toBe(leafGutter);
     expect(
       within(parentGutter as HTMLElement).getByRole("button", {
         name: "Collapse child sessions",
@@ -434,6 +542,25 @@ describe("ProjectFeatures", () => {
     // Feature One should have active styling
     const featureEl = screen.getByText("Feature One").closest("[role=button]");
     expect(featureEl).toHaveClass("bg-sidebar-accent");
+  });
+
+  it("only lets the active feature hold season-mode snow", () => {
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={1}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    const active = screen.getByText("Feature One").closest("[role=button]");
+    expect(active).toHaveAttribute("data-season-surface", "feature-1");
+    expect(active).not.toHaveAttribute("data-season-inert");
+
+    // The other rows stay snow surfaces by name but are inert: no snow stays on them.
+    const inactive = screen.getByText("Feature Two").closest("[role=button]");
+    expect(inactive).toHaveAttribute("data-season-surface", "feature-2");
+    expect(inactive).toHaveAttribute("data-season-inert");
   });
 
   it("navigates to feature on click", async () => {
@@ -601,6 +728,103 @@ describe("ProjectFeatures", () => {
     await user.type(input, "QA{Enter}");
 
     expect(mockUpdateLabel).toHaveBeenCalledWith({ id: 1, data: { label: "QA" } });
+    expect(screen.queryByText("Set feature label")).not.toBeInTheDocument();
+  });
+
+  it("suggests labels that only archived conversations use, without listing those", async () => {
+    const user = userEvent.setup();
+    mockListFeatureLabels.mockReturnValue({
+      data: ["Blocked", "Shipped"],
+      isLoading: false,
+      error: null,
+    });
+    vi.mocked(useListFeatures).mockClear();
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    expect(mockListFeatureLabels).not.toHaveBeenCalled();
+
+    await openLabelEditor(user, "Feature One");
+
+    expect(mockListFeatureLabels).toHaveBeenLastCalledWith({ project_id: 1 }, expect.anything());
+    await user.clear(screen.getByDisplayValue("Review"));
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Blocked",
+      "Shipped",
+    ]);
+
+    await user.click(screen.getByRole("option", { name: "Shipped" }));
+    expect(mockUpdateLabel).toHaveBeenCalledWith({ id: 1, data: { label: "Shipped" } });
+    for (const [params, options] of vi.mocked(useListFeatures).mock.calls) {
+      expect(params?.include_archived).not.toBe(true);
+      if (params?.archived_only) expect(options?.query?.enabled).toBe(false);
+    }
+  });
+
+  it("selects the current label when the editor opens, so typing replaces it", async () => {
+    const user = userEvent.setup();
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+
+    await openLabelEditor(user, "Feature One");
+    const input = screen.getByDisplayValue<HTMLInputElement>("Review");
+    await waitFor(() => expect(input).toHaveFocus());
+    await waitFor(() =>
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, "Review".length]),
+    );
+
+    await user.keyboard("QA{Enter}");
+    expect(mockUpdateLabel).toHaveBeenCalledWith({ id: 1, data: { label: "QA" } });
+  });
+
+  it("shows that the label suggestions are loading", async () => {
+    const user = userEvent.setup();
+    mockListFeatureLabels.mockReturnValue({ data: undefined, isLoading: true, error: null });
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+
+    await openLabelEditor(user, "Feature One");
+
+    expect(screen.getByText("Loading existing labels…")).toBeInTheDocument();
+  });
+
+  it("keeps the labels it has when refreshing them failed, and says so", async () => {
+    const user = userEvent.setup();
+    mockListFeatureLabels.mockReturnValue({
+      data: ["Review"],
+      isLoading: false,
+      error: new Error("Service unreachable"),
+    });
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+
+    await openLabelEditor(user, "Feature One");
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Service unreachable");
+    expect(screen.getByRole("option", { name: "Review" })).toBeInTheDocument();
   });
 
   it("opens the active feature label editor with Cmd+Shift+L", () => {
@@ -630,9 +854,11 @@ describe("ProjectFeatures", () => {
     );
 
     await openLabelEditor(user, "Feature One");
+    await waitFor(() => expect(screen.getByDisplayValue("Review")).toHaveFocus());
     await user.keyboard("{Enter}");
 
     expect(mockUpdateLabel).not.toHaveBeenCalled();
+    expect(screen.queryByText("Set feature label")).not.toBeInTheDocument();
   });
 
   it("opens the label editor popover from the context menu", async () => {
@@ -873,5 +1099,168 @@ describe("ProjectFeatures", () => {
     expect(shouldIgnoreFeatureRowKeyDown(input)).toBe(true);
     expect(shouldIgnoreFeatureRowKeyDown(textbox)).toBe(true);
     expect(shouldIgnoreFeatureRowKeyDown(plainRowTarget)).toBe(false);
+  });
+});
+
+describe("ProjectFeatures manual reordering", () => {
+  const rowOf = (title: string): HTMLElement => {
+    const row = screen.getByText(title).closest<HTMLElement>("[role=button]");
+    if (!row) throw new Error(`Row not found: ${title}`);
+    return row;
+  };
+  const dataTransfer = () =>
+    ({
+      setData: vi.fn(),
+      setDragImage: vi.fn(),
+      effectAllowed: "",
+      dropEffect: "",
+    }) as unknown as DataTransfer;
+  /** Over the lower half of a 20px row; happy-dom drops `clientY` from the init. */
+  const dragOver = (row: HTMLElement, transfer: DataTransfer): boolean => {
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ top: 0, height: 20 } as DOMRect);
+    const event = createEvent.dragOver(row, { dataTransfer: transfer });
+    Object.defineProperty(event, "clientY", { value: 15 });
+    return fireEvent(row, event);
+  };
+
+  beforeEach(() => {
+    useSidebarConfigStore.setState({
+      config: { ...DEFAULT_SIDEBAR_CONFIG, dormantAfter: "never" },
+    });
+    resetPersistedIdSets();
+    mockMoveConversation.mockClear();
+    mockListFeatureWorktrees.mockReturnValue({ data: [] });
+    const hierarchy = {
+      data: [
+        mockFeatures[0],
+        { ...mockFeatures[1], spawned_by_feature_id: 1, spawn_link_type: "spawned" },
+        { ...mockFeatures[2], spawned_by_feature_id: 1, spawn_link_type: "spawned" },
+        { ...mockFeatures[3], status: "active", title: "Other Root" },
+      ],
+    } as ReturnType<typeof useListFeatures>;
+    vi.mocked(useListFeatures).mockReturnValue(hierarchy);
+    onTestFinished(() => {
+      vi.mocked(useListFeatures).mockImplementation(
+        () => ({ data: mockFeatures }) as ReturnType<typeof useListFeatures>,
+      );
+    });
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+  });
+
+  it("drops a root among the project's roots", () => {
+    const transfer = dataTransfer();
+    fireEvent.dragStart(rowOf("Feature One"), { dataTransfer: transfer });
+    expect(dragOver(rowOf("Other Root"), transfer)).toBe(false);
+    fireEvent.drop(rowOf("Other Root"), { dataTransfer: transfer });
+    expect(mockMoveConversation).toHaveBeenCalledWith([1, 4], 1, {
+      targetId: 4,
+      position: "after",
+    });
+  });
+
+  it("keeps a child among its parent's children", () => {
+    const transfer = dataTransfer();
+    fireEvent.dragStart(rowOf("Feature Two"), { dataTransfer: transfer });
+    // Another root refuses it: a child never leaves its parent.
+    expect(dragOver(rowOf("Other Root"), transfer)).toBe(true);
+    fireEvent.drop(rowOf("Other Root"), { dataTransfer: transfer });
+    expect(mockMoveConversation).not.toHaveBeenCalled();
+
+    fireEvent.dragStart(rowOf("Feature Two"), { dataTransfer: transfer });
+    expect(dragOver(rowOf("Session One"), transfer)).toBe(false);
+    fireEvent.drop(rowOf("Session One"), { dataTransfer: transfer });
+    expect(mockMoveConversation).toHaveBeenCalledWith([2, 3], 2, {
+      targetId: 3,
+      position: "after",
+    });
+  });
+});
+
+describe("ProjectFeatures on the phone layout", () => {
+  beforeEach(() => {
+    useSidebarConfigStore.setState({
+      config: { ...DEFAULT_SIDEBAR_CONFIG, dormantAfter: "never" },
+    });
+    mockUpdatePinned.mockClear();
+    mockNavigate.mockClear();
+    formFactor.phone = true;
+    formFactor.touch = true;
+    onTestFinished(() => {
+      formFactor.phone = false;
+      formFactor.touch = false;
+    });
+  });
+
+  function renderList() {
+    render(
+      <ProjectFeatures
+        projectId={1}
+        projectPath="/test/path"
+        activeFeatureId={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    const row = screen.getByText("Feature One").closest("[role=button]");
+    if (!(row instanceof HTMLElement)) throw new Error("row not found");
+    return row;
+  }
+
+  function swipeLeft(row: HTMLElement): void {
+    const at = (clientX: number) => ({ touches: [{ clientX, clientY: 100 }] });
+    fireEvent.touchStart(row, at(250));
+    fireEvent.touchMove(row, at(235));
+    fireEvent.touchMove(row, at(130));
+    fireEvent.touchEnd(row, { touches: [] });
+  }
+
+  it("gives the title the row: Pin and Archive move to the swipe tray", () => {
+    const row = renderList();
+    expect(row.querySelector(".sidebar-row-actions")).toBeNull();
+    const tray = row.querySelector("[data-row-swipe-tray]");
+    if (!(tray instanceof HTMLElement)) throw new Error("tray not found");
+    // Each action names the conversation it acts on.
+    expect(within(tray).getByRole("button", { name: "Pin “Feature One”" })).toBeInTheDocument();
+    expect(within(tray).getByRole("button", { name: "Archive “Feature One”" })).toBeInTheDocument();
+    expect(row).toHaveAttribute("data-row-swipe-row");
+  });
+
+  it("reveals the tray on a left swipe and pins through the same write as desktop", async () => {
+    const row = renderList();
+    swipeLeft(row);
+    const tray = row.querySelector<HTMLElement>("[data-row-swipe-tray]");
+    expect(tray?.style.getPropertyValue("--row-swipe-x")).toBe("112px");
+    fireEvent.click(within(row).getByRole("button", { name: "Pin “Feature One”" }));
+    expect(mockUpdatePinned).toHaveBeenCalledWith({ id: 1, data: { pinned: true } });
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it("archives through the archive dialog", async () => {
+    const row = renderList();
+    swipeLeft(row);
+    fireEvent.click(within(row).getByRole("button", { name: "Archive “Feature One”" }));
+    expect(await screen.findByText("Archive session?")).toBeInTheDocument();
+  });
+
+  it("keeps the hover actions in a narrow window driven by a mouse", () => {
+    formFactor.touch = false;
+    const row = renderList();
+    expect(row.querySelector(".sidebar-row-actions")).not.toBeNull();
+    expect(row.querySelector("[data-row-swipe-tray]")).toBeNull();
+    expect(row).not.toHaveAttribute("data-row-swipe-row");
+  });
+
+  it("keeps desktop rows as they were: hover actions, no tray", () => {
+    formFactor.phone = false;
+    const row = renderList();
+    expect(row.querySelector(".sidebar-row-actions")).not.toBeNull();
+    expect(row.querySelector("[data-row-swipe-tray]")).toBeNull();
+    expect(row).not.toHaveAttribute("data-row-swipe-row");
   });
 });

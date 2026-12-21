@@ -1,5 +1,7 @@
+import { executeBrowserScript } from "./browser-document-security";
 import type { WebContents } from "electron";
 import { flashHighlight } from "./browser-dom";
+import { scaleBrowserInputPoint } from "./browser-input-geometry";
 import { expectScriptResult, isRecord } from "./browser-manager-utils";
 import {
   fillTargetScript,
@@ -27,7 +29,7 @@ export async function resolveTarget(
   wc: WebContents,
   target: BrowserTarget,
 ): Promise<ResolvedTarget> {
-  const result = await wc.executeJavaScript(resolveTargetScript(target), true);
+  const result = await executeBrowserScript(wc, resolveTargetScript(target));
   return expectScriptResult<ResolvedTarget>(
     result,
     (r) => r.found === true && isRecord(r.boundingBox) && isRecord(r.center),
@@ -35,19 +37,39 @@ export async function resolveTarget(
   );
 }
 
-export async function clickTarget(wc: WebContents, target: BrowserTarget): Promise<ResolvedTarget> {
+export async function clickTarget(
+  wc: WebContents,
+  target: BrowserTarget,
+  authorize: () => void = () => undefined,
+  beforeInput: () => void = () => undefined,
+  inputScale: () => number = () => 1,
+): Promise<ResolvedTarget> {
   const resolved = await resolveTarget(wc, target);
+  authorize();
   await flashHighlight(wc, resolved.boundingBox);
+  authorize();
   const { x, y } = resolved.center;
-  wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-  wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+  const point = scaleBrowserInputPoint(x, y, inputScale());
+  beforeInput();
+  wc.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
+  wc.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
   return resolved;
 }
 
-export async function hoverTarget(wc: WebContents, target: BrowserTarget): Promise<ResolvedTarget> {
+export async function hoverTarget(
+  wc: WebContents,
+  target: BrowserTarget,
+  authorize: () => void = () => undefined,
+  inputScale: () => number = () => 1,
+): Promise<ResolvedTarget> {
   const resolved = await resolveTarget(wc, target);
+  authorize();
   await flashHighlight(wc, resolved.boundingBox);
-  wc.sendInputEvent({ type: "mouseMove", x: resolved.center.x, y: resolved.center.y });
+  authorize();
+  wc.sendInputEvent({
+    type: "mouseMove",
+    ...scaleBrowserInputPoint(resolved.center.x, resolved.center.y, inputScale()),
+  });
   return resolved;
 }
 
@@ -56,7 +78,7 @@ export async function fillTarget(
   target: BrowserTarget,
   value: string,
 ): Promise<void> {
-  const result = await wc.executeJavaScript(fillTargetScript(target, value), true);
+  const result = await executeBrowserScript(wc, fillTargetScript(target, value));
   expectScriptResult(result, (r) => r.ok === true, "Browser fill failed.");
 }
 
@@ -65,10 +87,7 @@ export async function waitFor(
   opts: { selector?: string; text?: string },
   timeoutMs: number = DEFAULT_WAIT_TIMEOUT_MS,
 ): Promise<BrowserWaitResult> {
-  const result = await wc.executeJavaScript(
-    waitForScript(opts.selector, opts.text, timeoutMs),
-    true,
-  );
+  const result = await executeBrowserScript(wc, waitForScript(opts.selector, opts.text, timeoutMs));
   return expectScriptResult<BrowserWaitResult>(
     result,
     (r) => typeof r.found === "boolean" && typeof r.elapsedMs === "number",

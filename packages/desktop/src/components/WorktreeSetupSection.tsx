@@ -1,4 +1,5 @@
-import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
+import { useUiTranslation } from "@/lib/i18n/ui";
+import type { ReactElement, ReactNode } from "react";
 import {
   CheckCircle2Icon,
   Loader2Icon,
@@ -6,25 +7,15 @@ import {
   AlertTriangleIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import { useGetFeatureSettings } from "@/api/generated";
-import { settingsArrayToMap } from "@/api/settings";
-import type { WorktreeStatus } from "@/types/workflow";
 import { Button } from "@/components/ui/button";
 import { BashBlock } from "@/components/BashBlock";
-import { useFeatureWorktreeInfo } from "@/hooks/useFeatureWorktreePath";
+import { WorktreeSetupHeader } from "@/components/WorktreeSetupHeader";
 import {
-  WorktreeSetupHeader,
-  type WorktreeSetupDisplayStatus,
-} from "@/components/WorktreeSetupHeader";
-
-type SetupStep = "naming" | "named" | "creating" | "created" | "setup" | "done" | "error";
-
-const STEP_ORDER: SetupStep[] = ["naming", "named", "creating", "created", "setup", "done"];
-
-function stepIndex(step: SetupStep): number {
-  const idx = STEP_ORDER.indexOf(step);
-  return idx >= 0 ? idx : -1;
-}
+  useWorktreeSetup,
+  type SetupStepItem,
+  type WorktreeSetupDetailsProps,
+  type WorktreeSetupInput,
+} from "@/hooks/useWorktreeSetup";
 
 function StepIcon({
   complete,
@@ -42,211 +33,43 @@ function StepIcon({
 }
 
 function LogOutput({ log }: { log: string }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <BashBlock
-      command="Setup — worktree commands"
+      command={t(
+        "conversation.worktreeSetupSection.setupWorktreeCommands",
+        "Setup — worktree commands",
+      )}
       content={log}
       bodyExtraClassName="max-h-40 overflow-y-auto"
     />
   );
 }
 
-/** Map WorktreeStatus from WS store to tRPC-style SetupStep */
-function wsStatusToStep(status: WorktreeStatus): SetupStep | null {
-  switch (status) {
-    case "idle":
-      return null;
-    case "creating":
-      return "creating";
-    case "created":
-      return "created";
-    case "setup_running":
-      return "setup";
-    case "ready":
-      return "done";
-    case "setup_error":
-      return "error";
-  }
-}
-
-/** Map raw DB worktree_setup_step values to SetupStep (DB stores "ready", UI expects "done") */
-function dbStepToSetupStep(raw: string | undefined): SetupStep | null {
-  if (!raw) return null;
-  if (raw === "ready") return "done";
-  if (raw === "setup_running") return "setup";
-  if (raw === "setup_error") return "error";
-  return raw as SetupStep;
-}
-
-interface WorktreeSetupSectionProps {
-  featureId: number;
-  projectId: number;
-  /** WS-driven worktree state (optional — when set, overrides tRPC polling) */
-  wsWorktreeStatus?: WorktreeStatus;
-  wsWorktreeBranch?: string | null;
-  wsWorktreeSetupOutput?: string[];
-  wsWorktreeError?: string | null;
-  /** Retry handler invoked from the error state UI. ws-session callers always
-   *  supply this; if omitted the retry button silently no-ops. */
-  onRetrySetup?: () => void;
-}
-
-interface SetupStepItem {
-  label: string;
-  complete: boolean;
-  active: boolean;
-  error: boolean;
-  detail?: string;
-  showLog?: boolean;
-}
-
-interface WorktreeSetupDetailsProps {
-  branch: string;
-  branchExists: boolean | null;
-  healthError: unknown;
-  isMissing: boolean;
-  steps: SetupStepItem[];
-  log: string;
-  isError: boolean;
-  setupError: string;
-  onRetrySetup?: () => void;
-}
-
-function useWorktreeSetupDisclosure(
-  featureId: number,
-  useWsMode: boolean,
-  step: SetupStep | null,
-): [boolean, () => void] {
-  const [userToggle, setUserToggle] = useState<boolean | null>(null);
-  const previousStepRef = useRef<SetupStep | null>(null);
-  const didObserveStepRef = useRef(false);
-
-  useEffect((): void => {
-    setUserToggle(null);
-    previousStepRef.current = null;
-    didObserveStepRef.current = false;
-  }, [featureId, useWsMode]);
-
-  useEffect((): void => {
-    if (!step) return;
-    const previousStep = previousStepRef.current;
-    previousStepRef.current = step;
-    if (!didObserveStepRef.current) {
-      didObserveStepRef.current = true;
-      return;
-    }
-    if (previousStep !== step && step === "error") setUserToggle(true);
-  }, [step]);
-
-  const isOpen = userToggle ?? false;
-  return [isOpen, () => setUserToggle((prev) => !(prev ?? isOpen))];
-}
-
-function buildSetupSteps(step: SetupStep, branch: string): SetupStepItem[] {
-  const currentStep = stepIndex(step);
-  const worktreeCreated = !!branch;
-  return [
-    {
-      label: "Define name",
-      complete: worktreeCreated || currentStep >= 1,
-      active: step === "naming",
-      error: false,
-    },
-    {
-      label: "Create worktree",
-      complete: worktreeCreated || currentStep >= 3,
-      active: step === "creating",
-      error: false,
-      detail: branch ? branch : undefined,
-    },
-    {
-      label: "Run setup commands",
-      complete: step === "done",
-      active: step === "setup",
-      error: step === "error",
-      showLog: true,
-    },
-  ];
-}
-
-export function WorktreeSetupSection({
-  featureId,
-  projectId,
-  wsWorktreeStatus,
-  wsWorktreeBranch,
-  wsWorktreeSetupOutput,
-  wsWorktreeError,
-  onRetrySetup,
-}: WorktreeSetupSectionProps): ReactElement | null {
-  const useWsMode = wsWorktreeStatus != null && wsWorktreeStatus !== "idle";
-  const hasWsSetupOutput = (wsWorktreeSetupOutput?.length ?? 0) > 0;
-  const shouldLoadSettings = !useWsMode || !hasWsSetupOutput;
-  const { data: settingsArray } = useGetFeatureSettings(featureId, {
-    query: { enabled: shouldLoadSettings },
-  });
-  const settings = useMemo(() => settingsArrayToMap(settingsArray), [settingsArray]);
-
-  const step = useWsMode
-    ? wsStatusToStep(wsWorktreeStatus!)
-    : dbStepToSetupStep(settings?.worktree_setup_step);
-  const branch = useWsMode ? (wsWorktreeBranch ?? "") : (settings?.worktree_branch ?? "");
-  const setupError = useWsMode ? (wsWorktreeError ?? "") : (settings?.worktree_setup_error ?? "");
-
-  const isDone = step === "done";
-  const isError = step === "error";
-  const isRunning = !!step && !isDone && !isError;
-  const health = useFeatureWorktreeInfo(featureId, projectId, isDone);
-  const isMissing = Boolean(
-    isDone && health.worktree && !health.worktree.is_main_worktree && !health.worktree.live,
-  );
-  const branchExists = health.worktree?.branch_exists ?? null;
-  const displayStatus: WorktreeSetupDisplayStatus = isMissing
-    ? "removed"
-    : health.error != null
-      ? "health-error"
-      : health.isLoading && isDone
-        ? "checking"
-        : isDone
-          ? "ready"
-          : isRunning
-            ? "running"
-            : "setup-error";
-  const [isOpen, toggleOpen] = useWorktreeSetupDisclosure(featureId, useWsMode, step);
-  const wsSetupLog = useMemo(
-    () => (isOpen && hasWsSetupOutput ? (wsWorktreeSetupOutput ?? []).join("\n") : ""),
-    [hasWsSetupOutput, isOpen, wsWorktreeSetupOutput],
-  );
-  const log = useWsMode
-    ? wsSetupLog || (settings?.worktree_setup_log ?? "")
-    : (settings?.worktree_setup_log ?? "");
-
-  if (!step) return null;
-
-  const steps = buildSetupSteps(step, branch);
-
+function WorktreeSetupFrame({ children }: { children: ReactNode }): ReactElement {
   return (
     <div className="flex flex-col bg-background" data-worktree-setup>
-      <WorktreeSetupHeader
-        branch={branch}
-        branchExists={branchExists}
-        status={displayStatus}
-        isOpen={isOpen}
-        onToggle={toggleOpen}
-      />
-      {isOpen && (
-        <WorktreeSetupDetails
-          steps={steps}
-          branch={branch}
-          branchExists={branchExists}
-          healthError={health.error}
-          isMissing={isMissing}
-          log={log}
-          isError={isError}
-          setupError={setupError}
-          onRetrySetup={onRetrySetup}
-        />
-      )}
+      {children}
     </div>
+  );
+}
+
+export function WorktreeSetupSection(props: WorktreeSetupInput): ReactElement | null {
+  const setup = useWorktreeSetup(props);
+  if (!setup) return null;
+  return (
+    <WorktreeSetupFrame>
+      <WorktreeSetupHeader {...setup.header} className="px-3 py-1.5 desktop:px-6" />
+      {setup.header.isOpen && <WorktreeSetupDetails {...setup.details} />}
+    </WorktreeSetupFrame>
+  );
+}
+
+export function WorktreeSetupDetailsPanel(props: WorktreeSetupDetailsProps): ReactElement {
+  return (
+    <WorktreeSetupFrame>
+      <WorktreeSetupDetails {...props} />
+    </WorktreeSetupFrame>
   );
 }
 
@@ -261,17 +84,23 @@ function WorktreeSetupDetails({
   setupError,
   onRetrySetup,
 }: WorktreeSetupDetailsProps): ReactElement {
+  const { t } = useUiTranslation();
   return (
-    <div className="space-y-1.5 border-t border-border/50 px-3 py-2 md:px-6">
+    <div className="space-y-1.5 border-t border-border/50 px-3 py-2 desktop:px-6">
       {isMissing && <MissingWorktreeWarning branch={branch} branchExists={branchExists} />}
       {healthError != null && (
         <div className="flex gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
           <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
-          <span>Could not verify whether the worktree and branch still exist.</span>
+          <span>
+            {t(
+              "conversation.worktreeSetupSection.couldNotVerifyWhetherTheWorktreeAnd",
+              "Could not verify whether the worktree and branch still exist.",
+            )}
+          </span>
         </div>
       )}
       {steps.map((step, index) => (
-        <WorktreeSetupStep key={step.label} index={index} log={log} step={step} />
+        <WorktreeSetupStep key={step.id} index={index} log={log} step={step} />
       ))}
       {isError && <WorktreeSetupRetry setupError={setupError} onRetrySetup={onRetrySetup} />}
     </div>
@@ -285,18 +114,43 @@ function MissingWorktreeWarning({
   branch: string;
   branchExists: boolean | null;
 }): ReactElement {
+  const { t } = useUiTranslation();
   const branchStatus =
     branchExists === true
-      ? `The branch ${branch || "recorded for this session"} still exists.`
+      ? branch
+        ? t(
+            "conversation.worktreeSetupSection.branchStillExists",
+            "The branch {{branch}} still exists.",
+            { branch },
+          )
+        : t(
+            "conversation.worktreeSetupSection.recordedBranchStillExists",
+            "The branch recorded for this session still exists.",
+          )
       : branchExists === false
-        ? `The branch ${branch || "recorded for this session"} was also removed.`
-        : "The branch status could not be determined.";
+        ? branch
+          ? t(
+              "conversation.worktreeSetupSection.branchRemoved",
+              "The branch {{branch}} was also removed.",
+              { branch },
+            )
+          : t(
+              "conversation.worktreeSetupSection.recordedBranchRemoved",
+              "The branch recorded for this session was also removed.",
+            )
+        : t(
+            "conversation.worktreeSetupSection.branchStatusUnknown",
+            "The branch status could not be determined.",
+          );
   return (
     <div className="flex gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
       <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
       <span>
-        This worktree was removed from the machine. {branchStatus} Cadencr is using the project
-        folder instead.
+        {t(
+          "conversation.worktreeSetupSection.worktreeRemoved",
+          "This worktree was removed from the machine. {{branchStatus}} Cadencr is using the project folder instead.",
+          { branchStatus },
+        )}
       </span>
     </div>
   );
@@ -341,6 +195,7 @@ function WorktreeSetupRetry({
   setupError: string;
   onRetrySetup?: () => void;
 }): ReactElement {
+  const { t } = useUiTranslation();
   return (
     <div className="flex min-w-0 items-center gap-2 pt-0.5">
       <Button
@@ -351,7 +206,7 @@ function WorktreeSetupRetry({
         onClick={onRetrySetup}
       >
         <RefreshCwIcon className="size-3" />
-        Retry
+        {t("conversation.worktreeSetupSection.retry", "Retry")}
       </Button>
       {setupError && (
         <p className="min-w-0 truncate text-xs text-red-400" title={setupError}>
